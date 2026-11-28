@@ -4,6 +4,10 @@ Future work only. Completed items belong in `CHANGELOG.md`.
 
 ## TODO
 
+### End-to-end coverage
+
+- [ ] Add comprehensive end-to-end tests covering dispatch, execution, reporting, delivery to the originating session, and persisted end-state, including failures and recovery. Exercise real core, SQLite, and supervision with controlled external boundaries, and verify installed live-Pi delivery separately.
+
 ### Repository promotion
 
 - [ ] Document how owner-managed local `SPEC.md` and `docs/DECISIONS.md` are provisioned in fresh checkouts, where these ignored files are not supplied by Git.

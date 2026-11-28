@@ -28,7 +28,7 @@ Be concise and direct. Report relevant facts, decisions, blockers, and evidence;
 
 ## 6. Test behavior
 
-Test individual module behavior and connected workflows. Do not pin editable configuration settings or prompt wording.
+Test module behavior and connected workflows through dispatch, execution, reporting, delivery, and persisted end-state. Use focused unit tests for additional branches, not as a substitute for connected workflow coverage. Do not pin editable configuration settings or prompt wording.
 
 ## 7. Report verification honestly
 
@@ -40,7 +40,7 @@ Do not overwrite unrelated user changes.
 
 ## 9. Get approval for destructive operations
 
-Show the proposed diff and ask for approval before executing destructive operations.
+After each logical change, show the Git diff for the files changed before proceeding. Include new files and deletions, and distinguish your changes from pre-existing work. Present the actual diff, not just a summary. Destructive operations still require approval before execution.
 
 ## 10. Read before changing
 
