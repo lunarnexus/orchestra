@@ -4,6 +4,10 @@ Future work only. Completed items belong in `CHANGELOG.md`.
 
 ## TODO
 
+### Repository promotion
+
+- [ ] Document how owner-managed local `SPEC.md` and `docs/DECISIONS.md` are provisioned in fresh checkouts, where these ignored files are not supplied by Git.
+
 ### Benchmark follow-up
 
 - [ ] Coordinate with the `orchestra-bench` agent on Orchestra2 metrics extraction so accepted/rejected dispatches and active/completed jobs match lifecycle evidence. Implementation and verification belong in the benchmark repository.

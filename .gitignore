@@ -9,6 +9,8 @@ dist/
 *.egg-info/
 node_modules/
 /PLAN.md
+SPEC.md
+DECISIONS.md
 state/
 logs/
 .env
