@@ -116,10 +116,74 @@ def _descendant_procs(pid: int) -> set[int]:
 def _queue_status(db: Path, job_id_like: str) -> str | None:
     if not db.exists():
         return None
-    row = sqlite3.connect(db).execute(
-        "SELECT status FROM jobs WHERE job_id LIKE ? ORDER BY created_at", (job_id_like,)
-    ).fetchone()
+    conn = sqlite3.connect(db)
+    try:
+        # The dispatcher creates the SQLite file (via the WAL pragma) before it
+        # runs ``executescript`` to create ``jobs``. Under full-suite load the
+        # readiness poll can reach the file in that pre-schema window, so gate
+        # on the table existing rather than only on the file. A missing table is
+        # "no job row yet" (pending); every other SQLite failure still propagates.
+        if conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='jobs'"
+        ).fetchone() is None:
+            return None
+        row = conn.execute(
+            "SELECT status FROM jobs WHERE job_id LIKE ? ORDER BY created_at",
+            (job_id_like,),
+        ).fetchone()
+    finally:
+        conn.close()
     return None if row is None else str(row[0])
+
+
+def test_queue_status_pending_until_jobs_table_exists(tmp_path: Path) -> None:
+    """The readiness helper must report pending while the DB has no schema yet.
+
+    Reproduces the full-suite load race deterministically: the dispatcher
+    subprocess opens the SQLite file (WAL pragma writes it) *before* the
+    ``jobs`` table is created. The helper used to gate only on ``db.exists()``
+    and then ``SELECT ... FROM jobs``, raising ``no such table: jobs`` under
+    load. This is the exact existing-but-schema-not-ready state, built
+    directly so it does not depend on machine timing.
+    """
+    db = tmp_path / "queue.db"
+    # Force a real, valid SQLite file into the pre-schema state the dispatcher
+    # leaves mid-startup: file present, WAL journal mode, but no ``jobs`` table.
+    seed = sqlite3.connect(db)
+    seed.execute("PRAGMA journal_mode = WAL")
+    seed.execute("CREATE TABLE placeholder (x INTEGER)")
+    seed.commit()
+    seed.close()
+
+    # Readiness gate: an existing DB without the jobs table is "pending", not
+    # an error and not a crash.
+    assert _queue_status(db, "%") is None
+
+    # Once the schema is ready, the same helper returns real status.
+    ready = sqlite3.connect(db)
+    ready.execute(
+        "CREATE TABLE jobs (job_id TEXT PRIMARY KEY, status TEXT NOT NULL, "
+        "created_at TEXT NOT NULL)"
+    )
+    ready.execute(
+        "INSERT INTO jobs (job_id, status, created_at) VALUES (?, ?, ?)",
+        ("r:1", "running", "2020-01-01T00:00:00+00:00"),
+    )
+    ready.commit()
+    ready.close()
+    assert _queue_status(db, "%") == "running"
+
+
+def test_queue_status_propagates_non_schema_sqlite_errors(tmp_path: Path) -> None:
+    """The readiness gate must not swallow unrelated SQLite failures.
+
+    A file that is not a valid SQLite database is a real error, distinct from
+    the missing-``jobs``-table pending case, and must still surface.
+    """
+    db = tmp_path / "not-a-db.db"
+    db.write_bytes(b"this is not a sqlite database file")
+    with pytest.raises(sqlite3.DatabaseError):
+        _queue_status(db, "%")
 
 
 def test_dispatcher_survives_connection_death(tmp_path: Path) -> None:
