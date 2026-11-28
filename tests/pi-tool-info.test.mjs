@@ -31,7 +31,10 @@ const TOOL_INFO = {
       runId: "stop only: the run id from a dispatch acknowledgement.",
     },
   },
-  command: { description: "Orchestra: /orch help|on|off|doctor|status|history|do|stop" },
+  command: {
+    description: "Orchestra: /orch help|on|off|doctor|status|history|do|stop",
+    subcommands: ["help", "on", "off", "doctor", "status", "history", "stop", "roles", "do"],
+  },
   actions: ["status", "history", "stop", "help", "doctor", "roles"],
 };
 
@@ -105,6 +108,17 @@ writeStub(join(temp, 'empty-label'), `#!${process.execPath}
 const args = process.argv.slice(2);
 if (args.includes('tool-info')) {
   process.stdout.write(JSON.stringify(${JSON.stringify(emptyLabel)}));
+}
+process.exit(0);
+`);
+
+// --- H: command.subcommands missing -> abort (schema required for autocomplete) ---
+const noSubcommands = JSON.parse(JSON.stringify(TOOL_INFO));
+delete noSubcommands.command.subcommands;
+writeStub(join(temp, 'no-subcommands'), `#!${process.execPath}
+const args = process.argv.slice(2);
+if (args.includes('tool-info')) {
+  process.stdout.write(JSON.stringify(${JSON.stringify(noSubcommands)}));
 }
 process.exit(0);
 `);
@@ -271,6 +285,26 @@ try {
     }
     assert.ok(threw, `${dir}: empty required text field must throw`);
     assert.equal(tools.size, 0, `${dir}: no tools on empty required field`);
+  }
+
+  // --- H: command.subcommands is required for native autocomplete ---
+  {
+    process.env.PATH = join(temp, 'no-subcommands');
+    const tools = new Map();
+    let threw = false;
+    try {
+      await activate({
+        on() {},
+        registerTool: (t) => tools.set(t.name, t),
+        registerCommand() {}, registerEntryRenderer() {}, appendEntry() {},
+        getActiveTools: () => [], setActiveTools() {}, sendUserMessage() {},
+      });
+    } catch (e) {
+      threw = true;
+      assert.match(String(e), /subcommands/i, 'missing command.subcommands aborts with a named cause');
+    }
+    assert.ok(threw, 'tool-info without command.subcommands must abort activation');
+    assert.equal(tools.size, 0, 'no tools when command.subcommands is missing');
   }
 
   console.log('Pi tool-info contract passed');

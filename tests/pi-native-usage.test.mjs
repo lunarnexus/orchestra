@@ -75,7 +75,7 @@ if (args.includes('tool-info')) {
   process.stdout.write(JSON.stringify({
     dispatch: { label: 'D', description: 'Submit.', params: { goal: 'g.', additionalContext: 'c.', role: 'r.', taskLabel: 'l.' } },
     status: { label: 'S', description: 'Manage.', params: { action: 'a.', limit: 'n.', runId: 'i.' } },
-    command: { description: '/orch' },
+    command: { description: '/orch', subcommands: ['help', 'on', 'off', 'doctor', 'status', 'history', 'stop', 'roles', 'do'] },
     actions: ['status', 'history', 'stop', 'help', 'doctor', 'roles'],
   }));
   process.exit(0);

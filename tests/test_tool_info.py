@@ -81,7 +81,21 @@ def test_tool_info_returns_valid_json_with_required_keys(
     assert set(info["status"]["params"].keys()) == {"action", "limit", "runId"}
 
     # command sub-keys
-    assert set(info["command"].keys()) == {"description"}
+    assert set(info["command"].keys()) == {"description", "subcommands"}
+
+    # the public /orch subcommands are centralized in core for native autocomplete
+    assert sorted(info["command"]["subcommands"]) == sorted(cli.ORCH_SUBCOMMANDS)
+    assert set(info["command"]["subcommands"]) >= {
+        "help",
+        "on",
+        "off",
+        "doctor",
+        "status",
+        "history",
+        "stop",
+        "roles",
+        "do",
+    }
 
     # actions
     assert isinstance(info["actions"], list)

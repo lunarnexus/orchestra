@@ -847,6 +847,23 @@ MANAGEMENT_HANDLERS: dict[str, Callable[[argparse.Namespace], None]] = {
     "doctor": _cmd_doctor,
 }
 
+# Public subcommands of the host slash command (the user-facing ``/orch`` entry
+# point). Canonical source for native argument autocomplete: hosts project this
+# list into their command completer rather than hardcoding a second list. It
+# includes the slash-only operations (on/off/do) the adapter maps onto core
+# operations, plus the model-callable management operations above.
+ORCH_SUBCOMMANDS: tuple[str, ...] = (
+    "help",
+    "on",
+    "off",
+    "doctor",
+    "status",
+    "history",
+    "stop",
+    "roles",
+    "do",
+)
+
 
 def _cmd_tool_info(args: argparse.Namespace) -> None:
     """Emit core tool metadata as one JSON object for host registration.
@@ -906,6 +923,7 @@ def _cmd_tool_info(args: argparse.Namespace) -> None:
                         "Orchestra orchestration: dispatch work to subagents, "
                         "track active runs, retrieve consolidated returns."
                     ),
+                    "subcommands": list(ORCH_SUBCOMMANDS),
                 },
                 "actions": list(MANAGEMENT_HANDLERS),
             },

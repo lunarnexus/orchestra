@@ -73,7 +73,21 @@ roles:
     parent_context: true
     dispatch_hint: Do the assigned work and return a concise result.
     auto_verify: false
+  badskill:
+    enabled: manual
+    harness_config: pi
+    model: "m1"
+    env: {}
+    skills: ["ZZTEST-MISSING-SKILL-DOES-NOT-EXIST"]
+    dispatch_hint: Do the assigned work and return a concise result.
+    auto_verify: false
 `;
+
+// A configured subagent skill with no SKILL.md in the loaded config: the only
+// role whose execution MUST fail for this exact, inspectable reason. The
+// missing-skill check runs at execution in the real `__run` worker, never at
+// submission, so this is the connected truthful-failure contract under test.
+const MISSING_SKILL = 'ZZTEST-MISSING-SKILL-DOES-NOT-EXIST';
 
 // A distinctive marker only present in the parent-context capture, so the test
 // can confirm a real native round-trip happened and that the task label did not
@@ -263,6 +277,95 @@ try {
     const stopNoId = await tools.get('orch_status').execute('t7d', { action: 'stop' }, undefined, undefined, ctx1);
     assert.equal(stopNoId.isError, true, 'stop without runId must be an isError tool result');
     assert.match(text(stopNoId), /runId|run id/i, 'stop relays the real core missing-run-id error');
+  }
+
+  // ---- 7e: configured subagent skill is missing -> visible truthful failure --
+  // A dispatched run whose role references a SKILL.md absent from the loaded
+  // config. The missing-skill check runs at execution in the real `__run`
+  // worker (never at submission), so the truthful connected contract is:
+  //   - the submission is truthfully ACCEPTED with a real run id (no submit-time
+  //     rejection, no fabricated success);
+  //   - the run reaches a DURABLE failed end-state (a real persisted job failure,
+  //     not a hang);
+  //   - the invalid child NEVER proceeds with the assignment (no child process
+  //     group is ever registered, and the controlled answer the child WOULD have
+  //     returned never surfaces);
+  //   - the automatic return to the ORIGINATING chat names the ACTUAL missing
+  //     skill and the real failure, addressed only to the owning session;
+  //   - the delivered report is acknowledged and the run persists to history.
+  {
+    // If the child were wrongly allowed to execute, its answer would carry this
+    // marker; its absence proves the invalid child never ran the assignment.
+    const BAD_CHILD_MARKER = 'ZZTEST-BAD-CHILD-EXECUTED-ASSIGNMENT-MUST-NOT-APPEAR';
+    host.setScenario([
+      { match: 'missing-skill journey goal', text: BAD_CHILD_MARKER },
+      { match: '*', text: 'live core answer' },
+    ]);
+
+    const steerBaseline = steers.length;
+
+    // Submission must succeed with a real accepted run id (the skill gap is an
+    // execution-time failure, not a submit-time rejection or a false success).
+    const ackC = await tools.get('orch_dispatch').execute('t7e', {
+      goal: 'missing-skill journey goal',
+      role: 'badskill',
+    }, undefined, undefined, ctx1);
+    assert.equal(ackC.isError, false, `missing-skill dispatch must be accepted: ${JSON.stringify(ackC)}`);
+    const ackCText = text(ackC);
+    const runIdC = host.trackRun(ackCText);
+    assert.ok(runIdC && ackCText.includes(runIdC), 'missing-skill dispatch reports a real accepted run id');
+
+    // The automatic return must surface this run's failure within a bounded
+    // window (a hang here fails the poll rather than the whole run).
+    await host.poll('missing-skill failure returned to the originating chat', () =>
+      steers.some((s) => s.includes(runIdC) && /missing skills/i.test(s)), 25000);
+    const failReturn = steers.slice(steerBaseline).find((s) => s.includes(runIdC) && /missing skills/i.test(s));
+    assert.ok(failReturn, 'a failure return naming the missing skill is delivered to the chat');
+
+    // Visible truthful failure: the report names the ACTUAL missing skill by
+    // identity and shows a real failed status — not configurable prose.
+    assert.ok(failReturn.includes(MISSING_SKILL), 'the returned failure names the actual missing skill');
+    assert.match(failReturn, /missing skills/i, 'the returned failure states the real missing-skills cause');
+    assert.match(failReturn, /badskill \[failed\]/, 'the failed job reports a real [failed] status (no false success)');
+
+    // The invalid child never executed the assignment: its controlled answer is
+    // absent from the entire returned report.
+    assert.ok(!failReturn.includes(BAD_CHILD_MARKER), 'the invalid child did NOT proceed with the assignment (its answer never appears)');
+
+    // Routed only to the ORIGINATING chat: every session identity in the report
+    // resolves to the owning pi:CONN1 session (no foreign-session leakage).
+    assert.match(failReturn, /\(pi:CONN1\)/, 'the failure return is addressed to the originating session');
+    const addressed = [...failReturn.matchAll(/\(pi:[^)]*\)/g)].map((m) => m[0]);
+    assert.ok(addressed.length > 0, 'the report is addressed to a session');
+    assert.ok(addressed.every((s) => s === '(pi:CONN1)'), `no foreign-session leakage in the return (addressed: ${addressed.join(',')})`);
+
+    // The chat-visible delivery is exactly what core sent over the connection.
+    const delivered = host.nativeRequests('deliver_report').filter((f) => f.arguments && typeof f.arguments.text === 'string'
+      && f.arguments.text.includes(runIdC) && f.arguments.text.includes(MISSING_SKILL));
+    assert.ok(delivered.length > 0, 'core delivered a report naming the missing skill over the connection');
+
+    // The run reaches a DURABLE terminal end-state in history (the delivered
+    // report is acknowledged where the fixture permits), and the harness failed
+    // the job BEFORE any launch, so no child process group is ever registered.
+    // Job rows are read straight from SQLite: a read-only, non-reconciling
+    // observation that never itself triggers a session return.
+    await host.poll('missing-skill run persists to a terminal end-state in history', () =>
+      host.historyRuns(CONN).includes(runIdC), 25000);
+    const jobRows = (() => {
+      const out = spawnSync(host.realPython, [
+        '-c',
+        'import sqlite3,sys,json;'
+        + 'rows=sqlite3.connect(sys.argv[1]).execute("select status, child_pgid from jobs where run_id=?", (sys.argv[2],)).fetchall();'
+        + 'print(json.dumps([[r[0], r[1]] for r in rows]))',
+        host.queueDb, runIdC,
+      ], { encoding: 'utf8' });
+      assert.equal(out.status, 0, `must read durable job rows: ${out.stderr}`);
+      return JSON.parse(out.stdout.trim());
+    })();
+    assert.ok(jobRows.length > 0, 'the run has durable job rows');
+    assert.ok(jobRows.every(([st]) => st !== 'running' && st !== 'pending'), `no job is left hanging (statuses: ${jobRows.map((r) => r[0]).join(',')})`);
+    assert.ok(jobRows.some(([st]) => st === 'failed'), 'a job persisted a real failed status');
+    assert.ok(jobRows.every(([, pgid]) => pgid === null), 'the invalid child never registered a process group (assignment never started)');
   }
 
   // ---- 8: malformed core reply -> protocol error, no bogus acceptance ------

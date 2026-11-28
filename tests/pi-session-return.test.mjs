@@ -203,6 +203,83 @@ try {
   assert.doesNotMatch(s3Steer, /one builder answer|alpha actual answer/, 'other sessions are excluded');
   assert.equal(steers.length, s3Baseline + 1, 'failure delivers once');
 
+  // --- journey 5: compaction defers delivery, then ONE consolidated report --
+  // The plugin translates the native compaction lifecycle into core host events
+  // (`session_before_compact` -> `compaction_start`, `session_compact` ->
+  // `compaction_end`); core owns the lifecycle authority to defer a *prepared*
+  // report while the native session is compacting and to release exactly one
+  // consolidated report when compaction ends. The plugin interprets nothing.
+  // This is the connected counterpart to the core-only unit test
+  // `test_compaction_defers_then_release_delivers`: here the deferral is driven
+  // by the real native event translation through the adapter, against the real
+  // dispatcher workers / SQLite / native delivery, and acknowledgements are
+  // honored in the attached session (later reports omit the deferred runs).
+  const S4 = 'pi:S4';
+  host.trackSession(S4);
+  const ctx4 = makeContext('S4');
+  await hooks.get('session_start')({}, ctx4);
+  host.resetFrames(); // isolate journey-5 delivery frames from journeys 1-4
+
+  // Compaction begins BEFORE the work is dispatched, so a ready/terminal report
+  // can only ever be withheld by the compaction gate, never by a startup race.
+  await hooks.get('session_before_compact')({}, ctx4);
+
+  host.setScenario([
+    { match: 'delta task', text: 'delta actual answer' },
+    { match: 'epsilon task', text: 'epsilon actual answer' },
+    { match: 'zeta task', text: 'zeta actual answer' },
+    { match: '*', text: 'verifier: confirmed' },
+  ]);
+  const s5Baseline = steers.length;
+  const ackD = await tools.get('orch_dispatch').execute('c6', { goal: 'delta task', role: 'plain' }, undefined, undefined, ctx4);
+  assert.equal(ackD.isError, false, `delta ack failed: ${JSON.stringify(ackD)}`);
+  const deltaRun = host.trackRun(text(ackD));
+  const ackE = await tools.get('orch_dispatch').execute('c7', { goal: 'epsilon task', role: 'plain' }, undefined, undefined, ctx4);
+  assert.equal(ackE.isError, false, `epsilon ack failed: ${JSON.stringify(ackE)}`);
+  const epsilonRun = host.trackRun(text(ackE));
+
+  // Real overlap: BOTH runs reach a durable completed end-state WHILE the native
+  // session is still compacting (compaction_end has not been forwarded). Read the
+  // durable queue by run id, never the transport, so the completed/ready overlap
+  // with active compaction is proven by persisted state.
+  await host.poll('delta+epsilon completed during compaction', () => {
+    const seen = new Set(host.historyRuns(S4));
+    return seen.has(deltaRun) && seen.has(epsilonRun);
+  });
+  // No native delivery/ack while compacting: core prepared the report but the
+  // adapter was never asked to deliver, so nothing reached origin.
+  assert.equal(
+    host.nativeRequests('deliver_report').length,
+    0,
+    'no deliver_report native_request while the native session is compacting',
+  );
+  assert.equal(steers.length, s5Baseline, 'no native delivery while compacting');
+  assert.doesNotMatch(steers.join('\n'), /delta actual answer|epsilon actual answer/, 'deferred answers do not reach origin while compacting');
+
+  // Compaction ends -> core releases ONE consolidated report through the adapter.
+  await hooks.get('session_compact')({}, ctx4);
+  await host.poll('consolidated S4 return after compaction', () => steers.some((s) => s.includes('delta actual answer')));
+  const s5Steer = steers.find((s) => s.includes('delta actual answer'));
+  assert.equal(steers.length, s5Baseline + 1, 'exactly ONE consolidated report after compaction ends');
+  assert.match(s5Steer, /delta actual answer/, 'the deferred delta answer reaches origin');
+  assert.match(s5Steer, /epsilon actual answer/, 'the deferred epsilon answer is consolidated into the SAME report');
+  assert.equal(
+    host.nativeRequests('deliver_report').length,
+    1,
+    'compaction release emits exactly one deliver_report native_request (no premature/duplicate)',
+  );
+
+  // Acknowledgement within the attached session: a NEW later run must NOT
+  // replay the compaction-deferred results. If the native receipt had not
+  // advanced the reporting watermark, this report would re-include delta/epsilon.
+  const ackZ = await tools.get('orch_dispatch').execute('c8', { goal: 'zeta task', role: 'plain' }, undefined, undefined, ctx4);
+  assert.equal(ackZ.isError, false, `zeta ack failed: ${JSON.stringify(ackZ)}`);
+  host.trackRun(text(ackZ));
+  await host.poll('S4 later return after compaction', () => steers.some((s) => s.includes('zeta actual answer')));
+  const zetaSteer = steers.find((s) => s.includes('zeta actual answer'));
+  assert.match(zetaSteer, /zeta actual answer/, 'the later run reaches origin');
+  assert.doesNotMatch(zetaSteer, /delta actual answer|epsilon actual answer/, 'compaction-deferred results acknowledged after release are never re-delivered');
+
   // Success proof: every dispatched run reached a persisted terminal end-state.
   await host.waitForCompletedEndState();
 

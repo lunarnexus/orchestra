@@ -43,6 +43,10 @@ Future work only. Completed items belong in `CHANGELOG.md`.
 
 ### Wishlist
 
+- [ ] **Review operation:** `/orch review` submits a configured review job or sequence through the normal core submission process; plugins expose the native control.
+- [ ] **Role-setting controls:** `/orch roles ROLE SETTING VALUE` updates supported role settings. Core owns validation and persistence; plugins collect inputs and display results. Existing read-only role listing remains available.
+- [ ] **Configuration controls:** `/orch config [KEY] [VALUE]` shows or updates supported runtime settings. Core owns configuration access, validation, and persistence; plugins expose native controls.
+
 - [ ] **Orchestrator prompt chains:** named files containing ordered prompts, delivered one at a time as separate turns in the same orchestrator session, retaining conversation context. Initial example: `/orch plan <request>` runs create plan → simplify/minimize → check against SPEC.md, AGENTS.md, and project rules; present the result without starting implementation. Steps structure the orchestrator's work, not mandatory subagent dispatches or queue jobs. Explore simple YAML with an input placeholder; avoid a workflow language or new scheduler. Prove separate-turn delivery and define pause/resume/cancel behavior around user questions, approvals, tool execution, and asynchronous subagent returns before implementation. Start by testing the three-prompt planning chain rather than generalizing prematurely.
 
 - [ ] **Timed wakeup:** schedule a one-shot gentle reminder in the originating session after a delay, with an optional note and cancellation. Explore a general agent tool and automatic attachment to dispatch runs, with completed work suppressing its reminder. Check core state before waking the model; deliver an available result instead of a redundant reminder. Keep reminders separate from hard-timeout enforcement. Decide scheduler ownership, restart behavior, and delivery guarantees before implementation.

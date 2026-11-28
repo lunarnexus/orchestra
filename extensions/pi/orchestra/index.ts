@@ -35,6 +35,7 @@ import type { Readable } from "node:stream";
 import { calculateCost, StringEnum, type Api, type Model, type Usage } from "@earendil-works/pi-ai";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { Text } from "@earendil-works/pi-tui";
+import type { AutocompleteItem } from "@earendil-works/pi-tui";
 import { Type } from "typebox";
 
 /** The tools a session activates or deactivates as a unit (native active set). */
@@ -75,7 +76,7 @@ interface UiCtx {
 interface ToolInfo {
   dispatch: { label: string; description: string; params: { goal: string; additionalContext: string; role: string; taskLabel: string } };
   status: { label: string; description: string; params: { action: string; limit: string; runId: string } };
-  command: { description: string };
+  command: { description: string; subcommands: string[] };
   actions: string[];
 }
 
@@ -423,6 +424,13 @@ async function loadToolInfo(): Promise<ToolInfo> {
   }
   if (!isObj(info.command)) throw new Error("tool-info.command must be an object");
   requireText(info.command, "description", "command");
+  if (
+    !Array.isArray(info.command.subcommands) ||
+    info.command.subcommands.length === 0 ||
+    !info.command.subcommands.every((s: unknown) => typeof s === "string" && s.trim().length > 0)
+  ) {
+    throw new Error("tool-info.command.subcommands must be a non-empty array of non-empty strings");
+  }
   if (
     !Array.isArray(info.actions) ||
     info.actions.length === 0 ||
@@ -818,6 +826,18 @@ export default async function orchestraExtension(pi: ExtensionAPI) {
 
   pi.registerCommand("orch", {
     description: toolInfo.command.description,
+    // Native first-token subcommand completion. The subcommand list is core-
+    // owned metadata (tool-info), never a second hardcoded adapter list. Once a
+    // space is present the host would replace the WHOLE argument remainder with
+    // the chosen value, so return null past the first token to never clobber a
+    // typed goal, run-id, or argument.
+    getArgumentCompletions: (prefix: string): AutocompleteItem[] | null => {
+      if (/\s/.test(prefix)) return null;
+      const items = toolInfo.command.subcommands
+        .filter((name) => name.startsWith(prefix))
+        .map((name) => ({ value: name, label: name }));
+      return items.length > 0 ? items : null;
+    },
     handler: async (rawArgs, ctx) => {
       const ui = ctx as unknown as UiCtx;
       const trimmed = rawArgs.trim();

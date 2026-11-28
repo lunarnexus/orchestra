@@ -15,7 +15,7 @@ const temp = mkdtempSync(join(tmpdir(), 'orchestra-nonested-'));
 const TOOL_INFO = {
   dispatch: { label: 'D', description: 'Dispatch.', params: { goal: 'g', additionalContext: 'a', role: 'r', taskLabel: 't' } },
   status: { label: 'S', description: 'Status.', params: { action: 'act', limit: 'l', runId: 'rid' } },
-  command: { description: '/orch ...' },
+  command: { description: '/orch ...', subcommands: ['help', 'on', 'off', 'doctor', 'status', 'history', 'stop', 'roles', 'do'] },
   actions: ['status', 'history', 'stop', 'help', 'doctor'],
 };
 
