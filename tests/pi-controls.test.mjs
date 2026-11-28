@@ -92,7 +92,14 @@ try {
   await host.poll('job durably running', () =>
     host.activeJobs(HOST + 'C1').some((j) => j.role === 'plain' && j.status === 'running'), 8000);
   hooks.get('agent_start')({}, ctx1);
-  await host.poll('core-pushed footer meter shows the running role', () => /running.*plain|plain.*×/i.test(footerText()));
+  // The restored footer names the running role with the v1 styled role suffix
+  // (under the passthrough fixture theme, role `plain` running 1 job renders as
+  // `Plain`), never the pre-restoration `plain ×N` filler. Assert the observable
+  // restored running-role indicator is present AND the old filler is gone.
+  await host.poll('core-pushed footer meter shows the restored running-role indicator', () => {
+    const t = footerText();
+    return /\bPlain\b/.test(t) && !t.includes('×');
+  });
 
   // --- 2: the status action is readable session status, not raw JSON ------
   const statusResult = await statusTool.execute('c2', { action: 'status' }, undefined, undefined, ctx1);

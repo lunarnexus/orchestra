@@ -51,8 +51,18 @@ if (args.includes('tool-info')) {
 
 if (args.includes('__session')) {
   record({ frame: 'session_open', parent_session: args[args.indexOf('--parent-session') + 1] || '' });
+  // A status push is the whole semantic frame. A statusFrame object is spread
+  // verbatim (so tests can supply mode/running_roles/native_session_ids); a bare
+  // statusText string is wrapped as {kind:'status',text} for legacy callers.
+  function pushStatus(scen) {
+    if (scen && scen.statusFrame && typeof scen.statusFrame === 'object') {
+      write({ kind: 'status', ...scen.statusFrame });
+    } else if (scen && typeof scen.statusText === 'string') {
+      write({ kind: 'status', text: scen.statusText });
+    }
+  }
   const scen0 = loadScenario();
-  if (typeof scen0.statusText === 'string') write({ kind: 'status', text: scen0.statusText });
+  pushStatus(scen0);
   let buf = '';
   process.stdin.setEncoding('utf8');
   process.stdin.on('data', (chunk) => {
@@ -78,7 +88,7 @@ if (args.includes('__session')) {
           if (!plan) write({ kind: 'reply', id: msg.id, error: 'operation ' + msg.operation + ' is not scripted' });
           else if (typeof plan.error === 'string') write({ kind: 'reply', id: msg.id, error: plan.error });
           else write({ kind: 'reply', id: msg.id, result: plan.result });
-          if (typeof scen.statusText === 'string') write({ kind: 'status', text: scen.statusText });
+          pushStatus(scen);
         };
         if (msg.operation === 'dispatch' && scen.dispatchDelay) setTimeout(send, scen.dispatchDelay);
         else send();

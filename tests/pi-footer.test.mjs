@@ -5,40 +5,41 @@ import { makeSessionStub, makeCtx } from './helpers/orchestra-session-stub.mjs';
 // Native footer-DISPLAY contract for the Pi translator, driven against the
 // controlled `__session` core STUB (no real core, models, live Pi, or install).
 //
-// The running-only role meter is CORE-PRODUCED text: the core pushes
-// {kind:'status', text} frames and the adapter renders them verbatim into the
-// below-editor widget. These tests prove the DISPLAY/transport contract only —
-// they never imply that the stub proves core timing. Actual core→footer
-// lifetime visibility (and the worker-exit/backstop distinction) is covered by
-// tests/pi-footer-live.test.mjs against the real core.
+// Owner-approved RESTORED v1 footer contract. The footer is composed by the
+// adapter from the SEMANTIC status frame fields — `mode` (on/off) and
+// `running_roles` (role -> positive running-job count) — never by parsing the
+// core running-only `text`. These tests prove the DISPLAY/transport contract
+// only — they never imply that the stub proves core timing. Actual core→footer
+// lifetime visibility is covered by tests/pi-footer-live.test.mjs.
 //
 // Covers, per the approved thin-adapter contract:
-//   - the running-only meter is core text displayed immediately, the adapter
-//     never derives role status (scripted builder -> verifier -> idle pushes);
+//   - the widget is gated on the semantic mode: mode off (or unknown) HIDES it;
+//   - the `(Orchestra:<mode>)` chip renders for any non-off mode;
+//   - the active-role suffix is derived from core `running_roles` counts and
+//     shown only while roles run (a novel role proves the adapter has no fixed
+//     role vocabulary — it renders whatever core reports, it does not invent);
+//   - the core running-only `text` (e.g. "no running jobs") is NEVER rendered;
 //   - `/orch status` renders the core reply TEXT, not a structured JSON envelope;
 //   - `before_agent_start` forwards the native event and asks the core for its
 //     orchestrator instructions — it never issues an adapter-side status
 //     subprocess/request of its own;
+//   - the adapter has no own timer that re-renders the footer; it only follows
+//     core pushes;
 //   - a session replacement never renders a previous session's core footer;
 //   - `session_shutdown` clears the widget and no post-close update/query occurs;
 //   - a native `hasUI:false` context is safe (no widget write, no crash).
-//
-// The obsolete "no periodic status calls ANYWHERE" assertion is NOT reasserted:
-// the approved core active-only 10s backstop exists (out of the adapter's
-// scope). Here we assert only that the Pi adapter has no own timer that would
-// re-render the footer on its own, and that the footer tracks core pushes.
 
 const stub = makeSessionStub();
 
-function scenario(meterText, extra = {}) {
+// A controlled status push. The reply map keeps `initial-mode`/`status`/
+// `orchestrator-instructions` scriptable; `statusFrame` is spread verbatim as
+// the pushed status frame (mode / running_roles / native_session_ids).
+function scen({ mode = 'on', statusFrame } = {}) {
   return {
-    'initial-mode': { result: { mode: 'on' } },
-    // An unconfigured SPSI answers the explicit operation with EMPTY instructions
-    // (core mode off / no skills); the fixture never answers unscripted
-    // operations with a generic success.
+    'initial-mode': { result: { mode } },
     'orchestrator-instructions': { result: { instructions: '' } },
-    ...extra,
-    statusText: meterText,
+    status: { result: { text: 'STATUS_TEXT' } },
+    statusFrame: { text: 'Orchestra: running builder×1', mode, ...statusFrame },
   };
 }
 
@@ -52,6 +53,24 @@ function footerOf(widgets) {
   return '';
 }
 
+// Visible role suffix under the passthrough theme (bold/dim stripped): first
+// min(count,len) chars uppercased, remainder lowercased, sorted, space-joined.
+function roleSuffix(counts) {
+  return Object.entries(counts)
+    .filter(([, c]) => c > 0)
+    .sort(([a], [b]) => a.localeCompare(b))
+    .map(([role, c]) => {
+      const n = Math.min(c, role.length);
+      return role.slice(0, n).toUpperCase() + role.slice(n).toLowerCase();
+    })
+    .join(' ');
+}
+
+// Restored v1 ALWAYS renders the usage/cost segment beside the chip. These stub
+// scenarios carry no native_session_ids and the stub ctx has no priced model, so
+// the segment is the genuine zero totals of a never-dispatched session.
+const ZU = '↑0 ↓0 R0 CH0% -$0.000';
+
 async function poll(label, fn, timeoutMs = 5000) {
   const deadline = Date.now() + timeoutMs;
   for (;;) {
@@ -62,7 +81,6 @@ async function poll(label, fn, timeoutMs = 5000) {
 }
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
-const text = (result) => (result.content ?? []).map((p) => p.text ?? '').join('\n');
 
 const hooks = new Map();
 const tools = new Map();
@@ -90,48 +108,61 @@ try {
 
   const outputText = () => entries.filter((e) => e.type === 'orchestra-output').map((e) => e.data?.text ?? '').join('\n');
   function orch(statusArgs, ctx) { return commands.get('orch').handler(statusArgs, ctx); }
+
   // Drive one fresh core status push by issuing a handled request; the stub
-  // emits its scripted statusText after each handled request frame. The push is
-  // a separate frame that lands just after the reply, so wait for the widget.
-  async function pushMeter(ctx, widgets, meterText) {
-    stub.setScenario(scenario(meterText, { status: { result: { text: 'STATUS_TEXT' } } }));
+  // re-pushes its scripted statusFrame after each handled request frame.
+  async function pushFooter(ctx, widgets, opts) {
+    stub.setScenario(scen(opts));
     entries = [];
     await orch('status', ctx);
-    await poll(`footer updated to: ${meterText}`, () => footerOf(widgets) === meterText);
+    return poll('footer updated', () => true); // handled request round-trips a status push
   }
 
-  // --- running-only meter is core text, displayed verbatim, never derived ----
+  // --- the widget is gated on the semantic mode ------------------------------
   const wA = [];
   const ctx1b = makeCtx('display-b', { widgets: wA });
-  stub.setScenario(scenario('Orchestra: running builder×1'));
+  stub.setScenario(scen({ mode: 'on', statusFrame: { running_roles: { builder: 2 } } }));
   await hooks.get('session_start')({}, ctx1b);
-  assert.equal(footerOf(wA), 'Orchestra: running builder×1',
-    'the core-pushed running-only meter is rendered verbatim into the widget');
+  assert.equal(footerOf(wA), `${ZU} (Orchestra:on) ${roleSuffix({ builder: 2 })}`,
+    'the footer shows the genuine zero-usage segment, the mode chip, and the active-role suffix derived from running_roles counts');
 
-  // A novel token proves the adapter COPIES core text instead of deriving it:
-  // no adapter-side role logic could invent "zeta-role×7".
-  await pushMeter(ctx1b, wA, 'Orchestra: running zeta-role×7');
-  assert.equal(footerOf(wA), 'Orchestra: running zeta-role×7',
-    'the footer copies whatever the core pushes; the adapter does not derive role status');
+  // A novel role proves the adapter renders whatever core reports: no adapter-side
+  // role vocabulary could produce "zeta".
+  await pushFooter(ctx1b, wA, { mode: 'on', statusFrame: { running_roles: { zeta: 3 } } });
+  await poll('footer shows novel role', () => footerOf(wA) === `${ZU} (Orchestra:on) ${roleSuffix({ zeta: 3 })}`);
+  assert.equal(footerOf(wA), `${ZU} (Orchestra:on) ${roleSuffix({ zeta: 3 })}`,
+    'a novel role from core running_roles is rendered; the adapter does not hard-code role status');
 
-  // --- scripted builder -> verifier -> idle transitions (controlled pushes) --
-  await pushMeter(ctx1b, wA, 'Orchestra: running builder×1');
-  assert.match(footerOf(wA), /builder/, 'builder phase of the scripted transition');
-  assert.doesNotMatch(footerOf(wA), /verifier/, 'running-only meter lists only running roles');
-  await pushMeter(ctx1b, wA, 'Orchestra: running verifier×1');
-  assert.match(footerOf(wA), /verifier/, 'verifier phase is shown after the core pushes it');
-  assert.doesNotMatch(footerOf(wA), /builder/, 'the previous running role is gone, not merged');
-  await pushMeter(ctx1b, wA, 'Orchestra: no running jobs');
-  assert.equal(footerOf(wA), 'Orchestra: no running jobs', 'idle meter clears the roles');
+  // --- the core running-only text is NEVER rendered --------------------------
+  await pushFooter(ctx1b, wA, { mode: 'on', statusFrame: { text: 'Orchestra: no running jobs' } });
+  await poll('idle footer = zero usage + chip', () => footerOf(wA) === `${ZU} (Orchestra:on)`);
+  assert.equal(footerOf(wA), `${ZU} (Orchestra:on)`,
+    'restored v1: no running roles -> the genuine zero-usage segment beside the chip; the generic "no running jobs" text is dropped, never rendered');
+  assert.ok(!/no running jobs|running builder/.test(footerOf(wA)),
+    'the core running-only text never appears in the restored footer');
+
+  // --- mode off hides the widget entirely ------------------------------------
+  await pushFooter(ctx1b, wA, { mode: 'off', statusFrame: { running_roles: { builder: 2 } } });
+  await poll('mode off hides widget', () => footerOf(wA) === '');
+  assert.equal(footerOf(wA), '', 'mode off clears/hides the below-editor widget even with running roles reported');
+
+  // --- role suffix present only while roles run ------------------------------
+  await pushFooter(ctx1b, wA, { mode: 'on', statusFrame: { running_roles: { verifier: 1 } } });
+  await poll('verifier role shown', () => footerOf(wA) === `${ZU} (Orchestra:on) ${roleSuffix({ verifier: 1 })}`);
+  assert.equal(footerOf(wA), `${ZU} (Orchestra:on) ${roleSuffix({ verifier: 1 })}`, 'the active-role suffix reflects the current running roles');
+  await pushFooter(ctx1b, wA, { mode: 'on', statusFrame: {} }); // roles cleared
+  await poll('roles cleared -> zero usage + chip', () => footerOf(wA) === `${ZU} (Orchestra:on)`);
+  assert.equal(footerOf(wA), `${ZU} (Orchestra:on)`, 'when no roles run, the suffix disappears and the genuine zero-usage segment + chip remain');
 
   // --- /orch status renders core reply text, not a structured JSON envelope ---
-  stub.setScenario(scenario('Orchestra: running builder×1', {
+  stub.setScenario({
+    ...scen({ mode: 'on', statusFrame: {} }),
     status: { result: { text: 'Orchestra: on\n\nThis session:\n  #1     builder     running   run deadbeef\n' } },
-  }));
+  });
   entries = [];
   await orch('status', ctx1b);
   const shown = outputText();
-  assert.match(shown, /This session:/, 'the detailed core status reply text is displayed');
+  assert.match(shown, /This session:/, 'the detailed core status reply text is displayed by /orch status');
   assert.ok(!shown.trimStart().startsWith('{'), 'no raw JSON is shown for /orch status');
   assert.doesNotMatch(shown, /"session_jobs"/, 'the structured status envelope stays out of user output');
 
@@ -143,7 +174,7 @@ try {
 
   // --- before_agent_start: forwards the event, asks core for its instructions,
   //     and never runs an adapter-side status subprocess of its own ------------
-  stub.setScenario(scenario('Orchestra: running builder×1'));
+  stub.setScenario(scen({ mode: 'on', statusFrame: {} }));
   stub.reset();
   const statusReqsBefore = stub.requests().filter((r) => r.operation === 'status').length;
   await hooks.get('before_agent_start')(
@@ -153,15 +184,14 @@ try {
   await poll('host_event frame forwarded to core',
     () => stub.frames().some((f) => f.frame === 'host_event' && f.msg.event === 'before_agent_start'));
   const instrReq = stub.requests().find((r) => r.operation === 'orchestrator-instructions');
-  assert.ok(instrReq,
-    "before_agent_start must request the core-owned 'orchestrator-instructions' operation");
-  assert.deepEqual(instrReq.arguments, {},
-    'the orchestrator-instructions request arguments must be exactly {}');
+  assert.ok(instrReq, "before_agent_start must request the core-owned 'orchestrator-instructions' operation");
+  assert.deepEqual(instrReq.arguments, {}, 'the orchestrator-instructions request arguments must be exactly {}');
   assert.equal(stub.requests().filter((r) => r.operation === 'status').length, statusReqsBefore,
     'the agent-start event triggers no independent status subprocess of the adapter');
 
   // --- the adapter has no own timer that re-renders the footer on its own -----
-  await pushMeter(ctx1b, wA, 'Orchestra: running builder×1');
+  await pushFooter(ctx1b, wA, { mode: 'on', statusFrame: { running_roles: { builder: 2 } } });
+  await poll('builder footer rendered', () => footerOf(wA) === `${ZU} (Orchestra:on) ${roleSuffix({ builder: 2 })}`);
   const rendered = footerOf(wA);
   await sleep(300); // well under the core 10s backstop; no new core request
   assert.equal(footerOf(wA), rendered,
@@ -170,12 +200,11 @@ try {
   // --- session replacement never renders the previous session's footer --------
   const wB = [];
   const ctx2 = makeCtx('display-next', { widgets: wB });
-  stub.setScenario(scenario('Orchestra: running verifier×1'));
+  stub.setScenario(scen({ mode: 'on', statusFrame: { running_roles: { verifier: 1 } } }));
   await hooks.get('session_start')({}, ctx2); // replaces ctx1b's connection
-  assert.equal(footerOf(wB), 'Orchestra: running verifier×1',
-    'the replaced-to session shows its own core footer');
-  assert.equal(footerOf(wA), 'Orchestra: running builder×1',
-    'the replaced-away session widget is untouched (stale old-core footer never re-applied)');
+  assert.equal(footerOf(wB), `${ZU} (Orchestra:on) ${roleSuffix({ verifier: 1 })}`, 'the replaced-to session shows its own footer');
+  await poll('old session footer is stable', () => footerOf(wA) === rendered);
+  assert.equal(footerOf(wA), rendered, 'the replaced-away session widget is untouched (stale footer never re-applied)');
 
   // --- shutdown clears the widget and no post-close update/query happens ------
   await hooks.get('session_shutdown')({}, ctx2);
@@ -198,7 +227,7 @@ try {
       notify: () => {},
     },
   };
-  stub.setScenario(scenario('Orchestra: running builder×1', { status: { result: { text: 'STATUS_TEXT' } } }));
+  stub.setScenario(scen({ mode: 'on', statusFrame: { running_roles: { builder: 2 } } }));
   await hooks.get('session_start')({}, ctxNoUI);
   entries = [];
   await orch('status', ctxNoUI); // emits to stdout, never a widget

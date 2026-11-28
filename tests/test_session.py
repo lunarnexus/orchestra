@@ -24,6 +24,8 @@ import yaml
 
 from orchestra import cli
 from orchestra.artifacts import Response, append
+from orchestra.config import load_orchestra_config
+from orchestra.pi_harness import worker_session_id
 from orchestra.queue import JobQueue
 from orchestra.session import (
     TIMEOUT,
@@ -573,6 +575,79 @@ def test_control_mode_valid_and_invalid(tmp_path: Path) -> None:
     queue.close()
 
 
+def test_status_frame_carries_mode_and_running_roles(tmp_path: Path) -> None:
+    """Status frame exposes structured mode + per-role running counts.
+
+    The native footer renderer needs the literal mode and the active-role
+    counts as data (v1 rebuilt the bold/dim role suffix from these). Both must
+    come from the same authoritative evaluation snapshot that already renders
+    the text meter: mode reflects the live control mode, running_roles counts
+    only currently RUNNING owned jobs by role.
+    """
+    _config_dir(tmp_path)
+    queue = JobQueue(tmp_path / "state" / "queue.db")
+    queue.add_job(run_id="r1", parent_session=SESSION, role="builder", model="m1")
+    queue.claim_next(global_limit=4, per_session_limit=2, dispatcher_token="t")
+    send = _RecordingSend()
+    rt = SessionRuntime(
+        queue=queue,
+        parent_session=SESSION,
+        state_dir=tmp_path / "state",
+        prompts=REAL_PROMPTS,
+        send=send,
+        mode="off",
+    )
+    rt.request_evaluation()
+
+    frames = send.by_kind("status")
+    assert frames, "evaluation emits a status frame"
+    frame = frames[-1]
+    assert frame["mode"] == "off"
+    assert frame["running_roles"] == {"builder": 1}
+    # Existing text-mode fields are unchanged.
+    assert frame["mode_text"] == "(Orchestra: off)"
+    assert frame["text"] == "Orchestra: running builder\u00d71"
+    queue.close()
+
+
+def test_status_frame_native_ids_include_completed_baseline_pi_job(
+    tmp_path: Path,
+) -> None:
+    """A resumed session's completed attachment-baseline Pi job still counts.
+
+    A run already terminal when the session is opened is baselined so its
+    REPORT is never replayed. That baseline must NOT erase the job's usage:
+    its native Pi session id belongs to the current originating session and
+    must stay in ``native_session_ids`` so the footer keeps showing completed
+    work. A foreign run from another session is excluded.
+    """
+    _config_dir(tmp_path)
+    queue = JobQueue(tmp_path / "state" / "queue.db")
+    # Complete r1 BEFORE the runtime opens the session, so r1 is baselined.
+    _seed_ready_run(queue, tmp_path, "r1")
+    # A foreign completed Pi job from another session must never be surfaced.
+    _seed_ready_run(queue, tmp_path, "foreign", parent="pi:OTHER")
+    config = load_orchestra_config(tmp_path / "config")
+    send = _RecordingSend()
+    rt = SessionRuntime(
+        queue=queue,
+        parent_session=SESSION,
+        state_dir=tmp_path / "state",
+        prompts=REAL_PROMPTS,
+        send=send,
+        config=config,
+    )
+    # Confirm the precondition: r1 is in the attachment baseline (not replayed).
+    assert "r1" in queue.snapshot(SESSION).baseline_run_ids
+
+    rt.request_evaluation()
+    frames = send.by_kind("status")
+    assert frames, "evaluation emits a status frame"
+    ids = frames[-1]["native_session_ids"]
+    assert worker_session_id("r1:1") in ids
+    assert worker_session_id("foreign:1") not in ids
+    queue.close()
+
 def test_control_errors_relay_actual_cause(tmp_path: Path) -> None:
     _config_dir(tmp_path)
     queue = JobQueue(tmp_path / "state" / "queue.db")
@@ -877,9 +952,15 @@ def test_status_frame_carries_native_ids_and_mode_text(tmp_path: Path) -> None:
     queue.close()
 
 
-def test_status_frame_excludes_attachment_baseline(tmp_path: Path) -> None:
-    """A run already terminal when the session opened is baseline and is never
-    surfaced as a native handle."""
+def test_status_frame_surfaces_baseline_for_accounting(tmp_path: Path) -> None:
+    """A run already terminal when the session opened stays baselined for REPORT
+    replay, but its completed Pi native handle is still surfaced for accounting.
+
+    The attachment baseline only suppresses auto-replay of historical reports;
+    it must never erase the footer's completed-work usage. So the baseline run
+    remains in ``baseline_run_ids`` (no replay) while its Pi worker session id
+    still appears in ``native_session_ids``.
+    """
     _config_dir(tmp_path)
     queue = JobQueue(tmp_path / "state" / "queue.db")
     job = queue.add_job(run_id="old", parent_session=SESSION, role="builder", model="m1")
@@ -889,10 +970,12 @@ def test_status_frame_excludes_attachment_baseline(tmp_path: Path) -> None:
     send = _RecordingSend()
     # open_session baselines the terminal run 'old' before the runtime starts.
     rt = _config_runtime(queue, tmp_path, send=send)
+    assert "old" in queue.snapshot(SESSION).baseline_run_ids, "baseline still suppresses replay"
 
     rt.evaluate()
     frame = send.by_kind("status")[-1]
-    assert frame["native_session_ids"] == [], "baseline run is not re-surfaced"
+    # Baseline is never re-surfaced as a REPORT, yet its completed usage counts.
+    assert frame["native_session_ids"] == ["orchestra-worker-old-1"]
     rt.close()
     queue.close()
 

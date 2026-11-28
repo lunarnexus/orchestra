@@ -145,6 +145,23 @@ def render_session_counts(data: StatusData) -> str:
     return f"Session jobs: {running} running, {pending} pending."
 
 
+def running_role_counts(data: StatusData) -> dict[str, int]:
+    """Per-role counts of the session's currently RUNNING jobs (positive ints).
+
+    Counts only RUNNING jobs by role from the same snapshot the text meter and
+    ``status`` use. Pending/terminal work never appears and a role is present
+    only while at least one of its jobs runs, so every value is a positive
+    integer. This is the structured form of the running meter the native footer
+    renderer uses to rebuild its active-role suffix; nothing is cached and no
+    queue row is copied.
+    """
+    counts: dict[str, int] = {}
+    for entry in data.session_jobs:
+        if entry.status == "running":
+            counts[entry.role] = counts.get(entry.role, 0) + 1
+    return counts
+
+
 def render_running_meter(data: StatusData) -> str:
     """Compact running-only role meter for the live below-editor widget.
 
@@ -154,10 +171,7 @@ def render_running_meter(data: StatusData) -> str:
     running. The native host renders this verbatim; it must not derive the
     counts itself.
     """
-    counts: dict[str, int] = {}
-    for entry in data.session_jobs:
-        if entry.status == "running":
-            counts[entry.role] = counts.get(entry.role, 0) + 1
+    counts = running_role_counts(data)
     if not counts:
         return "Orchestra: no running jobs"
     meter = ", ".join(f"{role}×{n}" for role, n in sorted(counts.items()))

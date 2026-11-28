@@ -57,7 +57,7 @@ from typing import Any
 from orchestra import reconcile, results
 from orchestra.config import OrchestraConfig
 from orchestra.queue import JobQueue
-from orchestra.status import render_running_meter, render_status
+from orchestra.status import render_running_meter, render_status, running_role_counts
 from orchestra.status import status as status_query
 from orchestra.submit import SubmitError
 
@@ -534,7 +534,7 @@ class SessionRuntime:
         return {"instructions": text}
 
     def _native_session_ids(self, snap: Any) -> list[str]:
-        """Native Pi session handles for current owned jobs (baseline excluded).
+        """Native Pi session handles for the session's owned Pi jobs.
 
         Derived from the SAME plugin session-id function used to launch Pi, so
         there is no duplicated ``orchestra-worker-`` prefix anywhere, and only
@@ -542,6 +542,13 @@ class SessionRuntime:
         transport handles for the native renderer: nothing is cached here and no
         queue row or cost data is copied. A runtime with no configuration has no
         harness mapping and emits an empty list (injected no-config tests).
+
+        Completed jobs are included so the native footer keeps showing the
+        session's finished usage, INCLUDING attachment-baseline runs. The
+        baseline only suppresses REPORT replay; it must never erase accounting,
+        so a completed Pi job from a prior attach still yields its id. Foreign
+        sessions and non-Pi roles are still excluded (they are not this
+        session's subagent usage).
         """
         if self._config is None:
             return []
@@ -549,12 +556,9 @@ class SessionRuntime:
 
         harnesses = self._config.harnesses
         roles = self._config.catalog.roles
-        baseline = snap.baseline_run_ids
         ids: list[str] = []
         seen: set[str] = set()
         for job in snap.jobs:
-            if job.run_id in baseline:
-                continue  # attachment baseline is never re-surfaced
             role = roles.get(job.role)
             if role is None:
                 continue
@@ -991,6 +995,8 @@ class SessionRuntime:
                     "text": render_running_meter(data),
                     "native_session_ids": self._native_session_ids(snap),
                     "mode_text": f"(Orchestra: {self._mode})",
+                    "mode": self._mode,
+                    "running_roles": running_role_counts(data),
                 }
             )
 

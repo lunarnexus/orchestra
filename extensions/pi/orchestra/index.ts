@@ -279,6 +279,13 @@ interface UsageSummary {
   output: number;
   cacheRead: number;
   cacheWrite: number;
+  /** Subset of usage from reasoning tokens; providers that do not expose a
+   * reasoning breakdown contribute 0 (the native `Usage.reasoning` is undefined). */
+  reasoning: number;
+  /** Sum of per-message `usage.cost.total` recorded by the native runtime in
+   * subagent transcripts. Used as the cost fallback when no main-model handle
+   * is available (equivalent to v1 `accounting.cost_usd`). */
+  recordedCost: number;
 }
 
 function parseJsonLine<T>(line: string): T | null {
@@ -290,11 +297,19 @@ function parseJsonLine<T>(line: string): T | null {
   }
 }
 
+/** v1 compact token format: one decimal only when the scaled value is under 10,
+ * otherwise an integer, with a trailing `.0` stripped (e.g. 4.5k, 12k, 2.5M). */
 function compactTokens(value: number): string {
-  const abs = Math.abs(value);
-  if (abs >= 1_000_000) return `${(value / 1_000_000).toFixed(1).replace(/\.0$/, "")}M`;
-  if (abs >= 1_000) return `${(value / 1_000).toFixed(1).replace(/\.0$/, "")}k`;
-  return String(value);
+  const numeric = value ?? 0;
+  const abs = Math.abs(numeric);
+  const compact = (divisor: number, suffix: string): string => {
+    const scaled = numeric / divisor;
+    const decimals = Math.abs(scaled) < 10 ? 1 : 0;
+    return `${scaled.toFixed(decimals).replace(/\.0$/, "")}${suffix}`;
+  };
+  if (abs >= 1_000_000) return compact(1_000_000, "M");
+  if (abs >= 1_000) return compact(1_000, "k");
+  return String(numeric);
 }
 
 /** Worker session id embedded in a transcript file name: `..._<id>.jsonl`. */
@@ -309,7 +324,7 @@ function sessionTranscriptId(fileName: string): string {
  * status push; nothing is cached, so every status request re-reads the live
  * transcripts. An absent/unreadable transcript contributes nothing. */
 function readWorkerUsage(workerSessionIds: readonly string[]): UsageSummary {
-  const total: UsageSummary = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 };
+  const total: UsageSummary = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, reasoning: 0, recordedCost: 0 };
   if (workerSessionIds.length === 0) return total;
   const wanted = new Set(workerSessionIds);
   const agentDir = process.env.PI_CODING_AGENT_DIR ?? join(process.env.HOME ?? "~", ".pi", "agent");
@@ -332,6 +347,8 @@ function readWorkerUsage(workerSessionIds: readonly string[]): UsageSummary {
         total.output += usage.output ?? 0;
         total.cacheRead += usage.cacheRead ?? 0;
         total.cacheWrite += usage.cacheWrite ?? 0;
+        total.reasoning += usage.reasoning ?? 0;
+        total.recordedCost += usage.cost?.total ?? 0;
       }
     } catch {
       // A missing or unreadable transcript contributes nothing.
@@ -340,10 +357,14 @@ function readWorkerUsage(workerSessionIds: readonly string[]): UsageSummary {
   return total;
 }
 
-/** Render the usage/cost segment from a native Pi model handle (captured from
- * the live native context, never Orchestra config) and a freshly-read usage
- * summary. No model handle means cost 0 (the token counts are still real). */
-function usageText(usage: UsageSummary, model: Model<Api> | undefined, theme: Theme): string {
+/** Render the restored v1 usage/cost fields as ordered, individually-dim parts:
+ * `↑input ↓output R<reasoning> CH<cacheHit>% -$<cost>` where
+ * cacheHit = round(cacheRead / (cacheRead + cacheWrite) * 100) (0 when no cache).
+ * Cost is priced with the native main-session model handle captured from the
+ * current context (never Orchestra config); when the main-model handle is absent,
+ * falls back to the sum of recorded `usage.cost.total` from subagent transcripts
+ * (equivalent to v1 `accounting.cost_usd`). Main-model pricing is authoritative. */
+function renderUsageParts(usage: UsageSummary, model: Model<Api> | undefined, theme: Theme): string[] {
   const cost = model
     ? calculateCost(model, {
         input: usage.input,
@@ -353,8 +374,36 @@ function usageText(usage: UsageSummary, model: Model<Api> | undefined, theme: Th
         totalTokens: usage.input + usage.output + usage.cacheRead + usage.cacheWrite,
         cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
       } satisfies Usage).total
-    : 0;
-  return theme.fg("dim", `↑${compactTokens(usage.input)} ↓${compactTokens(usage.output)} $${cost.toFixed(3)}`);
+    : usage.recordedCost;
+  const cacheTotal = usage.cacheRead + usage.cacheWrite;
+  const cacheHit = cacheTotal > 0 ? Math.round((usage.cacheRead / cacheTotal) * 100) : 0;
+  return [
+    theme.fg("dim", `↑${compactTokens(usage.input)}`),
+    theme.fg("dim", `↓${compactTokens(usage.output)}`),
+    theme.fg("dim", `R${compactTokens(usage.reasoning)}`),
+    theme.fg("dim", `CH${cacheHit}%`),
+    theme.fg("dim", `-$${cost.toFixed(3)}`),
+  ];
+}
+
+/** Render the active-role suffix in the restored v1 style: roles sorted by
+ * `role.localeCompare`, the first `min(count, role.length)` characters bold +
+ * UPPERCASE and the remainder dim + lowercase, space-joined. Returns "" when
+ * there are no running roles, so the suffix is emitted only while roles run. */
+function renderRoleSuffix(theme: Theme, runningRoles: Record<string, number> | undefined): string {
+  if (!runningRoles) return "";
+  const entries = Object.entries(runningRoles)
+    .filter(([, count]) => Number.isFinite(count) && count > 0)
+    .sort(([a], [b]) => a.localeCompare(b));
+  if (entries.length === 0) return "";
+  return entries
+    .map(([role, count]) => {
+      const activeLength = Math.min(Math.max(count, 0), role.length);
+      const active = activeLength > 0 ? theme.bold(role.slice(0, activeLength).toUpperCase()) : "";
+      const inactive = activeLength < role.length ? theme.fg("dim", role.slice(activeLength).toLowerCase()) : "";
+      return `${active}${inactive}`;
+    })
+    .join(" ");
 }
 
 // -- one-shot core read used ONLY for registration metadata -----------------
@@ -448,15 +497,21 @@ interface Reply {
   error?: string;
 }
 
-/** A core-produced status push. `text` is the running-only meter shown verbatim;
- * `mode_text` is the core mode chip (e.g. "(Orchestra:on)"); `native_session_ids`
- * are the opaque native worker session ids whose live Pi transcripts the adapter
- * reads fresh to render usage/cost. Optional fields (e.g. in a controlled test
- * stub) may be absent, in which case only the core text is shown. */
+/** A core-produced status push. `text` is the running-only meter (kept on the
+ * frame for compatibility but no longer rendered in the footer); `mode_text` is
+ * the core mode chip; `native_session_ids` are the opaque native worker session
+ * ids whose live Pi transcripts the adapter reads fresh to render usage/cost.
+ * `mode` ("on"/"off") is the semantic mode the renderer consumes to gate the
+ * widget and build the `(Orchestra:<mode>)` chip; `running_roles` maps each
+ * currently-running role to its positive running-job count and drives the
+ * active-role suffix. Optional fields (e.g. in a controlled test stub) may be
+ * absent, in which case the corresponding segment is simply not rendered. */
 interface CoreStatus {
   text: string;
   mode_text?: string;
   native_session_ids?: string[];
+  mode?: string;
+  running_roles?: Record<string, number>;
 }
 
 type StatusHandler = (status: CoreStatus) => void;
@@ -572,7 +627,7 @@ class CoreSessionConnection {
       process.stderr.write("orchestra core sent a malformed (non-object) frame; ignoring it\n");
       return;
     }
-    const frame = message as { kind?: unknown; id?: unknown; text?: unknown; mode_text?: unknown; native_session_ids?: unknown; operation?: unknown; arguments?: unknown; result?: unknown; error?: unknown };
+    const frame = message as { kind?: unknown; id?: unknown; text?: unknown; mode_text?: unknown; native_session_ids?: unknown; mode?: unknown; running_roles?: unknown; operation?: unknown; arguments?: unknown; result?: unknown; error?: unknown };
     if (frame.kind === "reply") {
       const id = typeof frame.id === "string" ? frame.id : null;
       if (id === null) {
@@ -606,10 +661,20 @@ class CoreSessionConnection {
         const ids = Array.isArray(frame.native_session_ids)
           ? frame.native_session_ids.filter((v): v is string => typeof v === "string")
           : undefined;
+        let runningRoles: Record<string, number> | undefined;
+        if (frame.running_roles && typeof frame.running_roles === "object" && !Array.isArray(frame.running_roles)) {
+          const counts: Record<string, number> = {};
+          for (const [role, count] of Object.entries(frame.running_roles as Record<string, unknown>)) {
+            if (typeof count === "number" && Number.isFinite(count) && count > 0) counts[role] = count;
+          }
+          runningRoles = counts;
+        }
         this.onStatus({
           text: frame.text,
           mode_text: typeof frame.mode_text === "string" ? frame.mode_text : undefined,
           native_session_ids: ids,
+          mode: typeof frame.mode === "string" ? frame.mode : undefined,
+          running_roles: runningRoles,
         });
       }
       return;
@@ -964,13 +1029,26 @@ export default async function orchestraExtension(pi: ExtensionAPI) {
         if (conn !== connection || connection.isClosed) return;
         if (!owner.hasUI) return;
         // Computed fresh per push: usage is read live from the native transcripts
-        // for the ids core supplied in THIS status frame; nothing is cached.
+        // for the ids core supplied in THIS status frame; nothing is cached. The
+        // footer is built from the semantic frame fields (mode, running_roles,
+        // native_session_ids), never by parsing core status text.
         const theme = owner.ui.theme;
+        const mode = status.mode;
+        if (!mode || mode === "off") {
+          // Mode off (or not yet known): the widget is hidden entirely.
+          owner.ui.setWidget("orchestra", undefined, { placement: "belowEditor" });
+          return;
+        }
         const ids = status.native_session_ids ?? [];
         const parts: string[] = [];
-        if (ids.length > 0) parts.push(usageText(readWorkerUsage(ids), model, theme));
-        if (status.mode_text) parts.push(status.mode_text);
-        parts.push(status.text);
+        // Restored v1: the usage/cost segment ALWAYS renders beside the chip.
+        // With core-supplied ids it sums the live accumulated records (never a
+        // fake zero over completed work); with no ids it renders the genuine
+        // zero totals of a never-dispatched session, exactly as v1 always did.
+        parts.push(...renderUsageParts(readWorkerUsage(ids), model, theme));
+        parts.push(theme.fg("dim", `(Orchestra:${mode})`));
+        const roleText = renderRoleSuffix(theme, status.running_roles);
+        if (roleText) parts.push(roleText);
         owner.ui.setWidget("orchestra", parts.join(" ").split("\n"), { placement: "belowEditor" });
       },
       onNativeRequest: (request) => {

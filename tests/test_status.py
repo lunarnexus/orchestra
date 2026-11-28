@@ -12,6 +12,7 @@ from orchestra.status import (
     StatusError,
     render_running_meter,
     render_status,
+    running_role_counts,
     status,
 )
 
@@ -117,6 +118,33 @@ def test_render_running_meter_no_running_jobs(tmp_path: Path) -> None:
     queue = make_queue(tmp_path)
     add(queue, role="builder")
     assert render_running_meter(status(queue, "sess1")) == "Orchestra: no running jobs"
+    queue.close()
+
+
+def test_running_role_counts_is_running_only_structured(tmp_path: Path) -> None:
+    """Structured per-role running counts for the native footer role suffix.
+
+    Mirrors the running-only rule the text meter already enforces: only the
+    currently RUNNING jobs are counted, pending/terminal never appear, and a
+    role is present only while at least one of its jobs is running (so every
+    value is a positive integer). This is the same authoritative snapshot the
+    text meter reads, exposed as data for the native renderer.
+    """
+    queue = make_queue(tmp_path)
+    first = add(queue, role="builder")
+    queue.claim_next(global_limit=4, per_session_limit=4)
+    add(queue, role="verifier", prerequisites=(str(first.job_id),))
+    add(queue, role="builder", run_id="runB", prerequisites=(str(first.job_id),))
+    counts = running_role_counts(status(queue, "sess1"))
+    assert counts == {"builder": 1}
+    assert "verifier" not in counts
+    queue.close()
+
+
+def test_running_role_counts_empty_when_nothing_running(tmp_path: Path) -> None:
+    queue = make_queue(tmp_path)
+    add(queue, role="builder")
+    assert running_role_counts(status(queue, "sess1")) == {}
     queue.close()
 
 

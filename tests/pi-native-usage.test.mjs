@@ -7,56 +7,87 @@ import { createJiti } from 'jiti';
 // Native usage/cost footer contract for the Pi translator, against a controlled
 // `__session` core STUB (no real core, models, live Pi, or install).
 //
-// The footer's usage/cost is computed FRESH per status push: core supplies only
-// opaque native worker session ids (native_session_ids) and a mode chip
-// (mode_text); the adapter reads the live Pi JSONL transcripts for exactly those
-// ids and prices them with the native current-model handle captured from the
-// current context/event — NEVER from a saved worker-id set, a core snapshot
-// cache, an mtime cache, or Orchestra config. The running-only meter stays the
-// core-pushed text rendered verbatim.
+// Owner-approved RESTORED v1 footer contract. The footer is built from the
+// SEMANTIC status frame fields — `mode` (on/off), `running_roles`
+// (role -> positive running-job count), and `native_session_ids` — and the live
+// Pi transcripts for exactly those ids, priced with the native current-model
+// handle captured from the current context/event. The adapter NEVER parses the
+// core status `text` for the footer, never renders a "no running jobs"/generic
+// filler, and never caches a worker-id set, core snapshot, mtime, or cost.
+//
+// Restored field order/format (each field dim, space-joined):
+//   ↑<input> ↓<output> R<reasoning> CH<round(cacheRead/(cacheRead+cacheWrite)*100)>% -$/
+//   then the (Orchestra:<mode>) chip, then the active-role suffix only when
+//   running roles exist. Mode off (or unknown) hides the widget.
 //
 // Proves:
-//   - total input/output tokens and Pi-AI cost are summed across the supplied
-//     cross-session ids and shown beside the core mode chip and verbatim meter;
-//   - ids supplied by core are NOT cached: a changed id list updates the footer
-//     immediately, and a changed transcript file updates it on the next push
-//     (no file/mtime cache);
-//   - a controlled status push missing the optional fields leaves only the core
-//     text — no fabricated "$0.000"/default snapshot value appears;
-//   - the session_shutdown owner guard clears the widget with no stale re-add.
+//   - totals (incl. reasoning) are summed across the supplied cross-session ids
+//     and rendered in the restored order, beside the mode chip;
+//   - ids are NOT cached: a changed id list and a changed transcript file both
+//     update on the next push (no file/mtime/id cache);
+//   - reasoning comes from the real native Usage.reasoning transcript field;
+//   - a never-dispatched idle session (mode on, no ids) renders the GENUINE
+//     zero-usage segment (restored v1 always renders usage; no fabricated chip-only);
+//   - a retained completed idle session (mode on, completed ids, no running
+//     roles) still renders the summed accumulated usage (never a fake zero);
+//   - mode off / missing mode -> the widget is hidden;
+//   - the active-role suffix is derived from core running_roles counts and is
+//     shown only while roles run;
+//   - the core status `text` is never rendered into the footer;
+//   - session_shutdown owner guard clears the widget with no stale re-add.
 
 // -- fixtures: a session dir with native worker transcripts -------------------
 
 const sessionDir = mkdtempSync(join(tmpdir(), 'orch-usage-sessions-'));
 
-// Transcripts are named `..._<id>.jsonl`; the id is what core supplies.
-const TRANSCRIPTS = {
-  'pi_alpha.jsonl': [
-    { message: { usage: { input: 1000, output: 200, cacheRead: 50, cacheWrite: 0 } } },
-    { message: { usage: { input: 500, output: 200, cacheRead: 0, cacheWrite: 0 } } },
-  ],
-  'pi_beta.jsonl': [{ message: { usage: { input: 250, output: 50, cacheRead: 0, cacheWrite: 0 } } }],
-};
-for (const [name, lines] of Object.entries(TRANSCRIPTS)) {
-  writeFileSync(join(sessionDir, name), lines.map((o) => JSON.stringify(o)).join('\n'));
-}
+// Transcripts are named `..._<id>.jsonl`; the id is what core supplies. Reasoning
+// is the real native per-message `usage.reasoning` field.
+const ALPHA = [
+  { message: { usage: { input: 1000, output: 200, cacheRead: 50, cacheWrite: 0, reasoning: 0 } } },
+  { message: { usage: { input: 500, output: 200, cacheRead: 0, cacheWrite: 0, reasoning: 12 } } },
+];
+const BETA = [{ message: { usage: { input: 250, output: 50, cacheRead: 0, cacheWrite: 0, reasoning: 0 } } }];
+writeFileSync(join(sessionDir, 'pi_alpha.jsonl'), ALPHA.map((o) => JSON.stringify(o)).join('\n'));
+writeFileSync(join(sessionDir, 'pi_beta.jsonl'), BETA.map((o) => JSON.stringify(o)).join('\n'));
 process.env.PI_CODING_AGENT_SESSION_DIR = sessionDir;
 
 // A priced model handle (per-million-token rates). cacheRead/cacheWrite are 0 so
 // cost is input + 2*output, computed here independently of the adapter.
 const COST_RATES = { input: 1_000_000, output: 2_000_000, cacheRead: 0, cacheWrite: 0 };
-function expectedCost(input, output) {
-  return (COST_RATES.input / 1e6) * input + (COST_RATES.output / 1e6) * output;
-}
+const expectedCost = (input, output) => input + 2 * output; // cache rates are 0
+
+// Independent oracle mirroring the RESTORED v1 field format.
 function compact(value) {
   const abs = Math.abs(value);
-  if (abs >= 1_000_000) return `${(value / 1_000_000).toFixed(1).replace(/\.0$/, '')}M`;
-  if (abs >= 1_000) return `${(value / 1_000).toFixed(1).replace(/\.0$/, '')}k`;
+  const c = (d, s) => {
+    const scaled = value / d;
+    const decimals = Math.abs(scaled) < 10 ? 1 : 0;
+    return `${scaled.toFixed(decimals).replace(/\.0$/, '')}${s}`;
+  };
+  if (abs >= 1_000_000) return c(1_000_000, 'M');
+  if (abs >= 1_000) return c(1_000, 'k');
   return String(value);
 }
-function usageSegment(input, output) {
-  return `↑${compact(input)} ↓${compact(output)} $${expectedCost(input, output).toFixed(3)}`;
+function usageSegment(u) {
+  const cacheTotal = (u.cacheRead || 0) + (u.cacheWrite || 0);
+  const hit = cacheTotal > 0 ? Math.round((u.cacheRead / cacheTotal) * 100) : 0;
+  return `↑${compact(u.input)} ↓${compact(u.output)} R${compact(u.reasoning || 0)} CH${hit}% -$${expectedCost(u.input, u.output).toFixed(3)}`;
 }
+// Visible role suffix under the passthrough theme (bold/dim stripped): the first
+// min(count, len) chars uppercased, the remainder lowercased, sorted, space-joined.
+function roleSuffix(counts) {
+  return Object.entries(counts)
+    .filter(([, c]) => c > 0)
+    .sort(([a], [b]) => a.localeCompare(b))
+    .map(([role, c]) => {
+      const n = Math.min(c, role.length);
+      return role.slice(0, n).toUpperCase() + role.slice(n).toLowerCase();
+    })
+    .join(' ');
+}
+const ALPHA_SUM = { input: 1500, output: 400, cacheRead: 50, cacheWrite: 0, reasoning: 12 };
+const BETA_SUM = { input: 250, output: 50, cacheRead: 0, cacheWrite: 0, reasoning: 0 };
+const AB_SUM = { input: 1750, output: 450, cacheRead: 50, cacheWrite: 0, reasoning: 12 };
 
 // -- controlled core stub (emits full status frames) --------------------------
 
@@ -170,56 +201,138 @@ try {
     sendUserMessage: () => {},
   });
 
-  // --- usage summed across supplied cross-session ids + mode chip + verbatim --
-  const inAB = 1750; // alpha(1500) + beta(250)
-  const outAB = 450; // alpha(400) + beta(50)
+  // --- restored field order: usage totals (incl. reasoning) + mode chip ------
+  // The core `text` is a running-only meter string that MUST NOT be rendered.
+  const filler = 'Orchestra: running builder×1';
   setScenario({
     'initial-mode': { result: { mode: 'on' } },
-    status: { text: 'Orchestra: running builder×1', mode_text: '(Orchestra:on)', native_session_ids: ['alpha', 'beta'] },
+    status: { text: filler, mode: 'on', native_session_ids: ['alpha', 'beta'] },
   });
   const h = makeCtx('usage-session');
   await hooks.get('session_start')({}, h.ctx);
-  const expectedAB = `${usageSegment(inAB, outAB)} (Orchestra:on) Orchestra: running builder×1`;
+  const expectedAB = `${usageSegment(AB_SUM)} (Orchestra:on)`;
   await poll(`footer = ${expectedAB}`, () => h.footer() === expectedAB);
-  assert.equal(h.footer(), expectedAB, 'usage totals both supplied cross-session ids, beside the core mode chip and verbatim meter');
-  assert.ok(!/session_jobs|snapshot|default/.test(h.footer()), 'no structured/default snapshot value leaks into the footer');
+  assert.equal(h.footer(), expectedAB, 'restored ↑ ↓ R CH -$ fields for the supplied cross-session ids, beside the mode chip');
+  assert.ok(!h.footer().includes(filler), 'the core running-only text is never rendered into the footer');
+  assert.ok(h.footer().includes('R12'), 'reasoning is read from the real native usage.reasoning transcript field');
+  assert.ok(h.footer().includes('CH100%'), 'cache hit% = round(cacheRead/(cacheRead+cacheWrite)*100)');
 
   // --- ids are NOT cached: a changed id list updates immediately --------------
-  const inA = 1500, outA = 400; // alpha only
   setScenario({
     'initial-mode': { result: { mode: 'on' } },
-    status: { text: 'Orchestra: running builder×1', mode_text: '(Orchestra:on)', native_session_ids: ['alpha'] },
+    status: { text: filler, mode: 'on', native_session_ids: ['alpha'] },
   });
   const h2 = makeCtx('usage-session-2');
   await hooks.get('session_start')({}, h2.ctx);
-  const expectedA = `${usageSegment(inA, outA)} (Orchestra:on) Orchestra: running builder×1`;
+  const expectedA = `${usageSegment(ALPHA_SUM)} (Orchestra:on)`;
   await poll(`footer = ${expectedA}`, () => h2.footer() === expectedA);
-  assert.equal(h2.footer(), expectedA, 'a new core id list (alpha only) is reflected immediately — the prior beta id is not cached');
+  assert.equal(h2.footer(), expectedA, 'a new core id list (alpha only) is reflected immediately — beta is not cached');
 
   // --- no file/mtime cache: editing a transcript updates the NEXT push --------
-  writeFileSync(join(sessionDir, 'pi_beta.jsonl'), JSON.stringify({ message: { usage: { input: 50, output: 5, cacheRead: 0, cacheWrite: 0 } } }));
+  writeFileSync(join(sessionDir, 'pi_beta.jsonl'), JSON.stringify({ message: { usage: { input: 50, output: 5, cacheRead: 0, cacheWrite: 0, reasoning: 0 } } }));
   const h3 = makeCtx('usage-session-3');
+  setScenario({ 'initial-mode': { result: { mode: 'on' } }, status: { text: filler, mode: 'on', native_session_ids: ['beta'] } });
+  await hooks.get('session_start')({}, h3.ctx);
+  const expectedBetaEdited = `${usageSegment({ input: 50, output: 5, cacheRead: 0, cacheWrite: 0, reasoning: 0 })} (Orchestra:on)`;
+  await poll(`footer = ${expectedBetaEdited}`, () => h3.footer() === expectedBetaEdited);
+  assert.equal(h3.footer(), expectedBetaEdited, 'the freshly-written transcript value is read (no mtime/file cache); CH0% when no cache');
+
+  // --- never-dispatched idle: genuine zero-usage segment, no fabricated chip-only ----
+  const h5 = makeCtx('usage-session-5');
+  setScenario({ 'initial-mode': { result: { mode: 'on' } }, status: { text: filler, mode: 'on' } });
+  await hooks.get('session_start')({}, h5.ctx);
+  const zeroSegment = usageSegment({ input: 0, output: 0, cacheRead: 0, cacheWrite: 0, reasoning: 0 });
+  const expectedZero = `${zeroSegment} (Orchestra:on)`;
+  await poll('restored zero-usage idle footer', () => h5.footer() === expectedZero);
+  assert.equal(h5.footer(), expectedZero, 'restored v1: a never-dispatched mode-on session renders genuine zero totals beside the chip, not a bare chip');
+  assert.ok(!/×/.test(h5.footer()), 'the idle footer has no running-role filler; no role runs');
+
+  // --- retained completed idle: completed ids with NO running roles still render ----
+  // the summed accumulated usage, proving the restored zero segment is never faked
+  // OVER completed records (the id baseline is retained even when nothing runs).
+  const hR = makeCtx('usage-session-retained');
+  setScenario({ 'initial-mode': { result: { mode: 'on' } }, status: { text: 'Orchestra: no running jobs', mode: 'on', native_session_ids: ['alpha'] } });
+  await hooks.get('session_start')({}, hR.ctx);
+  const expectedRetained = `${usageSegment(ALPHA_SUM)} (Orchestra:on)`;
+  await poll('retained completed-idle footer', () => hR.footer() === expectedRetained);
+  assert.equal(hR.footer(), expectedRetained, 'completed ids while nothing runs retain their summed usage (never zero) with no role suffix');
+  assert.notEqual(hR.footer(), expectedZero, 'a retained completed session is distinguishable from a never-dispatched zero session');
+  assert.ok(!hR.footer().includes('no running jobs'), 'the core running-only text is never rendered into the retained footer');
+
+  // --- mode off hides the widget ----------------------------------------------
+  const h6 = makeCtx('usage-session-6');
+  setScenario({ 'initial-mode': { result: { mode: 'off' } }, status: { text: filler, mode: 'off', native_session_ids: ['alpha'] } });
+  await hooks.get('session_start')({}, h6.ctx);
+  await poll('mode-off hides widget', () => h6.footer() === '');
+  assert.equal(h6.footer(), '', 'mode off hides the footer widget entirely');
+
+  // --- active-role suffix from core running_roles, only while roles run ------
+  // Deterministic beta so the expected usage segment is independent of ordering.
+  writeFileSync(join(sessionDir, 'pi_beta.jsonl'), BETA.map((o) => JSON.stringify(o)).join('\n'));
+  const h7 = makeCtx('usage-session-7');
   setScenario({
     'initial-mode': { result: { mode: 'on' } },
-    status: { text: 'Orchestra: idle', mode_text: '(Orchestra:on)', native_session_ids: ['beta'] },
+    status: { text: filler, mode: 'on', native_session_ids: ['beta'], running_roles: { builder: 2, verifier: 1 } },
   });
-  await hooks.get('session_start')({}, h3.ctx);
-  const expectedBetaEdited = `${usageSegment(50, 5)} (Orchestra:on) Orchestra: idle`;
-  await poll(`footer = ${expectedBetaEdited}`, () => h3.footer() === expectedBetaEdited);
-  assert.equal(h3.footer(), expectedBetaEdited, 'the freshly-written transcript value is read (no mtime/file cache)');
+  await hooks.get('session_start')({}, h7.ctx);
+  const expectedRoles = `${usageSegment(BETA_SUM)} (Orchestra:on) ${roleSuffix({ builder: 2, verifier: 1 })}`;
+  await poll(`footer = ${expectedRoles}`, () => h7.footer() === expectedRoles);
+  assert.equal(h7.footer(), expectedRoles, 'active-role suffix is derived from running_roles counts (bold-prefix/dim-remainder), sorted, after the chip');
 
-  // --- missing optional fields leave ONLY the core text (no $0.000 default) ---
+  // --- a mode-on push with no ids still renders the genuine zero-usage segment ---------
   const h4 = makeCtx('usage-session-4');
-  setScenario({ 'initial-mode': { result: { mode: 'on' } }, status: { text: 'Orchestra: running verifier×1' } });
+  setScenario({ 'initial-mode': { result: { mode: 'on' } }, status: { text: filler, mode: 'on' } });
   await hooks.get('session_start')({}, h4.ctx);
-  await poll('text-only footer', () => h4.footer() === 'Orchestra: running verifier×1');
-  assert.equal(h4.footer(), 'Orchestra: running verifier×1', 'a controlled stub push without mode_text/ids shows only the core text — no fabricated $0.000/default segment');
+  await poll('restored zero-usage idle footer', () => h4.footer() === expectedZero);
+  assert.equal(h4.footer(), expectedZero, 'a mode-on session with no ids/roles renders the genuine zero-usage segment beside the chip');
+
+  // --- no main model: recorded transcript cost.total is the fallback ----------
+  // v1 fell back to accounting.cost_usd when the main model handle was absent.
+  // v2 equivalent: sum usage.cost.total from subagent transcript entries (the
+  // exact same source core used to compute accounting.cost_usd in supervision.py).
+  // When the main model IS present, pricing via calculateCost remains authoritative.
+  const GAMMA = [
+    { message: { usage: { input: 800, output: 100, cacheRead: 0, cacheWrite: 0, reasoning: 0, cost: { input: 0.016, output: 0.002, cacheRead: 0, cacheWrite: 0, total: 0.018 } } } },
+    { message: { usage: { input: 200, output: 50, cacheRead: 0, cacheWrite: 0, reasoning: 0, cost: { input: 0.004, output: 0.001, cacheRead: 0, cacheWrite: 0, total: 0.005 } } } },
+  ];
+  writeFileSync(join(sessionDir, 'pi_gamma.jsonl'), GAMMA.map((o) => JSON.stringify(o)).join('\n'));
+  // Build a context with NO model (undefined) to trigger the recorded-cost fallback.
+  const noModelWidgets = [];
+  const noModelCtx = {
+    hasUI: true,
+    model: undefined,
+    sessionManager: {
+      getSessionId: () => 'no-model-session',
+      buildContextEntries: () => [],
+      getBranch: () => [],
+    },
+    ui: {
+      theme: { fg: (_c, t) => t, bold: (t) => t },
+      setWidget: (key, content, options) => noModelWidgets.push({ key, content, options }),
+      notify: () => {},
+    },
+  };
+  const noModelFooter = () => {
+    for (let i = noModelWidgets.length - 1; i >= 0; i -= 1) {
+      if (noModelWidgets[i].key === 'orchestra') {
+        const c = noModelWidgets[i].content;
+        return c === undefined ? '' : Array.isArray(c) ? c.join('\n') : String(c);
+      }
+    }
+    return '';
+  };
+  setScenario({ 'initial-mode': { result: { mode: 'on' } }, status: { text: filler, mode: 'on', native_session_ids: ['gamma'] } });
+  await hooks.get('session_start')({}, noModelCtx);
+  // gamma sum: input=1000, output=150, cacheRead=0, cacheWrite=0, reasoning=0, cost.total=0.023
+  const gammaUsage = { input: 1000, output: 150, cacheRead: 0, cacheWrite: 0, reasoning: 0 };
+  const expectedNoModel = `↑1k ↓150 R0 CH0% -$0.023 (Orchestra:on)`;
+  await poll(`no-model footer = ${expectedNoModel}`, () => noModelFooter() === expectedNoModel);
+  assert.equal(noModelFooter(), expectedNoModel, 'no main model -> uses recorded usage.cost.total sum from transcripts, not fabricated 0');
 
   // --- shutdown owner guard clears the widget and never re-adds ---------------
   const beforeClose = h3.touched();
   await hooks.get('session_shutdown')({}, h3.ctx);
   assert.equal(h3.footer(), '', 'session_shutdown clears the below-editor widget');
-  // A late native fact for the closed session must not re-render a stale footer.
   await hooks.get('agent_settled')({}, h3.ctx);
   await sleep(120);
   assert.equal(h3.footer(), '', 'no stale footer re-appears after the owner context closed');
