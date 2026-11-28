@@ -1,10 +1,169 @@
 # Changelog
 
-## Unreleased
+Notable user-facing changes to Orchestra are recorded here.
 
-### Fixed
+## v0.9.0
 
-- Restore agent-accessible dispatch controls and run/job identifiers.
-- Refresh Pi status/footer on prompt submission and display readable status.
-- Detect abandoned dispatchers, safely terminate verified execution, and persist failure/dependent outcomes.
-- Surface unresolved execution ownership instead of falsely reporting completion.
+A complete refactor of Orchestra, replacing the legacy implementation with a smaller, modular core and thin harness integrations.
+
+### Features and improvements
+
+- **Unified job execution:** direct assignments and automatic follow-ups use the same submission, dependency, scheduling, and handoff process.
+- **Centralized lifecycle management:** one SQLite-backed queue owns job state, dependencies, concurrency limits, and execution claims.
+- **Consolidated returns:** results from a session’s dispatched work and verification arrive together, preserving subagent responses, evidence, and verifier findings.
+- **Cleaner context handoffs:** optional parent context includes conversation text and a compact reference digest without copying tool output, reasoning, or system instructions.
+- **Reworked skill injection:** Configured skills are injected via SPSI (System Prompt Skill Injection) with improvements to caching.
+- **More focused role guidance:** role-specific instructions replace generic return requirements. Verifiers reuse existing evidence and investigate concrete discrepancies rather than routinely rerunning tests.
+- **Event-driven Pi status:** lifecycle events update active-job status and footer information instead of periodic polling.
+- **Simpler checkout setup:** the launcher prepares a dedicated Python environment, and the installer binds the Pi extension to that checkout.
+- **Extensive cleanup:** removed legacy implementation paths, duplicated coordination logic, obsolete configuration, and unused integration assets.
+
+### Reliability
+
+- Accepted work continues when the originating chat disconnects. Abandoned dispatchers are reconciled, surviving owned execution is terminated safely, and unfinished jobs receive recorded outcomes.
+- Prevent nested subagent dispatch, preserve verifier disagreement in reports, and keep diagnostic stderr separate from agent answers.
+
+### Compatibility
+
+- This release provides the Pi integration. Previous Hermes and OpenCode integrations are not included.
+- Orchestra CLI has been removed.
+
+## v0.5.6
+
+### Fixes
+
+- Prevent failed dispatch setup from blocking subsequent subagent launches.
+- Preserve partial subagent output when cancelled.
+- Recover Pi reports after reload and defer delivery during compaction.
+- Preserve accepted work and automatic reporting when dispatch metadata is malformed.
+- Honor the configured Pi agent directory in debug transcript lookup.
+
+## v0.5.5
+
+### Improvements
+
+- Improved behavioral coverage for dispatch, execution recovery, automatic verification, and Pi/Hermes completion delivery.
+- Improved regression coverage for configuration validation, retention boundaries, and diagnostic paths.
+
+## Recent changes
+
+### Improvements
+
+- Simplify role skills and clarify artifact ownership.
+- Separate automatic verification from review and security checks.
+- Reduce spike and research handoffs.
+- Unify core and subagent error reporting across hosts.
+- Add smoke-test preflight checks for SPSI.
+
+### Fixes
+
+- Fixed `/orch` on the Hermes desktop app: slash commands now resolve session identity from gateway runtime context.
+- Auto-returns now reach the originating desktop session via its durable session key.
+- Parent context now recovers from resumed session history when dispatched before the first LLM turn.
+- `orchestra init hermes` now fully configures the Hermes integration: install/enable, toolset exposure, and desktop return-delivery permission.
+- Make automatic completion delivery mandatory. Removed auto_return config.
+- Improve budget-exceeded handoffs.
+- Make dispatch acknowledgement instructions configurable in `prompts.yaml`.
+- Load skills from the canonical Orchestra installation and surface load errors.
+
+## v0.5.2 - 2026-09-29
+
+### Features
+
+- Add `pass_parent_context` role setting for subagents. Opted-in Pi and Hermes roles can receive a run-scoped parent context artifact via `Parent context: Read <path> before starting.` Core owns the artifact under `state/runs/<run-id>/`, supports file and stdin transport, and keeps default dispatch behavior unchanged.
+- Enable `pass_parent_context` by default for configured roles.
+- Report dispatch concurrency headroom in the `orch_dispatch` ack. Acks now append `dispatch concurrency: N/M available` (M = per-session concurrency limit, N = slots remaining after the current dispatch), and the `--json` ack carries integer `concurrency_slots_remaining`/`concurrency_limit`. When the dispatched run cannot be resolved to a session, the ack is unchanged.
+
+### Fixes
+
+- Propagate parent context to auto-verifier runs.
+- Disable auto-verify by default.
+- Fixed Pi footer indent and negative cost display.
+- Fixed generic session message for orchestrate mode.
+
+## v0.5.1 - 2026-09-17
+
+- Added mode selection: off, on (tools only), and orchestrate (tools plus orchestrator skill).
+- Refined subagent prompt context handling.
+- Fixed missing skill fallback handling in system prompt skill injection.
+- Fixed subagent report summaries being truncated.
+- Clarified verifier evidence reuse and role boundaries.
+- Improved handling of neutral verdict semantics in reports.
+- Updated Hermes plugin behavior and documentation.
+
+## v0.5.0 - 2026-09-09
+
+- Added configured role skill injection into system prompts.
+- Tightened planner guidance around legacy compatibility.
+- Updated orchestration planning and roadmap material.
+
+## v0.4.0 - 2026-09-07
+
+- Improved auto-return reliability and report delivery lifecycle.
+- Fixed auto-verification reservation so verifier runs are claimed atomically.
+- Centralized prompt and return handling.
+- Improved Pi footer and auto-return behavior.
+
+## v0.3.0 - 2026-09-05
+
+- Stored subagent run returns as durable artifacts.
+- Added dispatch accounting for token and elapsed-time usage.
+- Fixed per-run subagent accounting.
+- Improved Orchestra host integrations.
+- Compactly displayed Orchestra footer token counts in Pi.
+
+## v0.2.0 - 2026-08-22
+
+- Added `/orch off` support for toggling Orchestra tools in Pi.
+- Added Codex and Qwen integration planning.
+- Improved Hermes parity behavior.
+- Added OpenCode plugin cleanup support.
+- Updated plugin creation and orchestration guidance.
+
+## v0.1.4 - 2026-08-22
+
+- Clarified parallel dispatch guidance.
+- Improved report return hints and incomplete handoff sequencing.
+- Removed parent-context handoff after experimentation.
+- Kept summary roles internal-only.
+- Improved status display for waiting dependent runs.
+- Added focused parent context briefing experiments.
+- Exposed session terminality details in status.
+- Centralized dispatch tool metadata.
+- Derived package versions from git tags.
+
+## v0.1.2 - 2026-08-15
+
+- Aligned Orchestra host tools across supported hosts.
+- Strengthened subagent orchestration guidance.
+- Allowed roles without skills.
+- Added OpenCode harness and host adapter support.
+- Added `init all` and Hermes local configuration support.
+- Added configurable role availability and role catalog updates.
+- Split harness configuration from role configuration.
+- Added dispatch budget controls.
+- Persisted subagent return artifacts.
+- Added role skill prompt injection.
+- Added role environment variable support.
+- Added Orchestra skill library and lean orchestration skill set.
+- Added dedicated verifier and reviewer roles.
+- Added per-model concurrency limits.
+- Added cooperative budget handoffs.
+- Added lifecycle run tracing.
+- Improved status capacity feedback.
+- Expanded app path handling for `~`.
+- Improved Hermes plugin parity and status template support.
+- Improved reliability around stale report claims and empty worker results.
+
+## v0.1.1 - 2026-07-27
+
+- Centralized Orchestra host formatting.
+
+## v0.1.0 - 2026-07-27
+
+- Completed initial Orchestra Pi MVP.
+- Added MVP foundation for orchestrating subagents from a host session.
+
+## Earlier development
+
+- Initial project setup.

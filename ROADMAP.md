@@ -6,6 +6,8 @@ Future work only. Completed items belong in `CHANGELOG.md`.
 
 ### End-to-end coverage
 
+- [ ] Full review of /orch commands
+- [ ] Fix prune
 - [ ] Add comprehensive end-to-end tests covering dispatch, execution, reporting, delivery to the originating session, and persisted end-state, including failures and recovery. Exercise real core, SQLite, and supervision with controlled external boundaries, and verify installed live-Pi delivery separately.
 
 ### Repository promotion
