@@ -228,7 +228,13 @@ def _cmd_dispatch(args: argparse.Namespace) -> None:
         stop_event=stop_event,
     )
     _record_notes(config, submission.run_id, submission.jobs, harness)
-    if getattr(stop_event, "stop_requested", False):
+    stopped = bool(getattr(stop_event, "stop_requested", False))
+    if stopped and not all(
+        job.is_terminal for job in queue.list_jobs(submission.run_id)
+    ):
+        # The stop landed while work was still outstanding (pending jobs stay
+        # pending by stop semantics), so there is no completed outcome to
+        # assemble; report the stop without a return.
         print(
             json.dumps(
                 {"type": "return", "run_id": submission.run_id, "return": None, "stopped": True}
@@ -236,13 +242,17 @@ def _cmd_dispatch(args: argparse.Namespace) -> None:
             flush=True,
         )
         return
+    # A stop that raced full completion (every job already terminal) preserves
+    # the run's real assembled outcome — including a job whose success beat
+    # the stop — instead of discarding it. The assembled category names the
+    # truth (all_succeeded, cancelled_by_request, or a genuine failure).
     assembled = assemble(queue, config.runtime.state_dir, config.prompts, submission.run_id)
     print(
         json.dumps(
             {
                 "type": "return",
                 "run_id": submission.run_id,
-                "stopped": False,
+                "stopped": stopped,
                 "return": {
                     "run_id": assembled.run_id,
                     "category": assembled.category,

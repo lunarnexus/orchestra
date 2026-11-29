@@ -107,6 +107,7 @@ return_hint_all_succeeded: ok
 return_hint_verification_disagreement: disagree
 return_hint_budget_exhausted: budget
 return_hint_hard_failure: failed
+return_hint_cancelled_by_request: cancelled
 budget_intervention: budget
 """
 
@@ -870,7 +871,7 @@ class _OrderHarness:
     def request_wrap_up(self, handle: object) -> None:
         return None
 
-    def terminate(self, handle: object) -> None:
+    def terminate(self, handle: object, reason: str | None = None) -> None:
         return None
 
 

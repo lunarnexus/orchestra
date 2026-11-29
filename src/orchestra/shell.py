@@ -25,6 +25,9 @@ class ShellHandle:
         self.job_id: str | None = None
         self.process: subprocess.Popen[str] | None = None
         self.terminated = False
+        # Dispatcher-recorded cause for the termination itself (a requested
+        # stop); None when the termination was a hard timeout or unsourced.
+        self.stop_reason: str | None = None
         self.on_launch: Callable[[int, float | None], None] | None = None
 
     @property
@@ -109,6 +112,7 @@ class ShellHarness:
             finished_at=finished_at,
             terminated=terminated,
             transcript=None,
+            reason=shell_handle.stop_reason,
         )
 
     def new_handle(self) -> Handle:
@@ -119,14 +123,29 @@ class ShellHarness:
         """No-op: shell commands cannot cooperatively wrap up."""
         assert isinstance(handle, ShellHandle)
 
-    def terminate(self, handle: Handle) -> None:
-        """Terminate the command's whole process group via the shared helper."""
+    def terminate(self, handle: Handle, reason: str | None = None) -> None:
+        """Hard-terminate the job's whole process group via the shared helper.
+
+        ``reason`` is a dispatcher-recorded cause (e.g. a requested stop);
+        when supplied and the job has no other recorded cause, it is persisted
+        as the outcome's recorded reason.
+        """
         if not isinstance(handle, ShellHandle):
             raise HarnessError("terminate expects a ShellHandle from this harness")
         pgid = handle.pgid
         if pgid is None:
             raise HarnessError("cannot terminate a command that has not started")
+        already_terminated = handle.terminated
         handle.terminated = True
+        # Never relabel a job that already carries an earlier termination
+        # (e.g. a hard timeout): the stop mark only describes a termination
+        # the dispatcher is causing now.
+        if (
+            reason is not None
+            and handle.stop_reason is None
+            and not already_terminated
+        ):
+            handle.stop_reason = reason
         # Bounded SIGTERM then SIGKILL; the group is this harness's own child,
         # so identity is inherent and no start token is needed.
         terminate_group(pgid)

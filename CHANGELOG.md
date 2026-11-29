@@ -2,6 +2,18 @@
 
 Notable user-facing changes to Orchestra are recorded here.
 
+## Unreleased
+
+### Fixes
+
+- Distinguish user-requested cancellations from execution failures in consolidated reports, without suggesting corrective redispatch.
+- Preserve genuine failure reporting when cancelled and failed jobs appear together.
+- Preserve completed results when a stop request races with completion.
+
+### Configuration
+
+- Custom `prompts.yaml` files must include `return_hint_cancelled_by_request`.
+
 ## v0.9.0
 
 A complete refactor of Orchestra, replacing the legacy implementation with a smaller, modular core and thin harness integrations.

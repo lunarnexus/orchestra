@@ -17,7 +17,10 @@ when assembling a report from response text:
    succeeded (hard status) but its response text reports a non-success
    verdict (semantic/prose disagreement).
 3. ``hard_failure`` — some job failed for any other reason.
-4. ``all_succeeded`` — nothing failed and no prose verdict disagrees
+4. ``cancelled_by_request`` — every failed job's dispatcher-recorded reason
+   marks a requested stop (no budget wrap-up, no other failure cause), so
+   the run was stopped at the owner's request rather than erroring.
+5. ``all_succeeded`` — nothing failed and no prose verdict disagrees
    (skipped jobs never ran and do not count; they are reported factually
    by Results).
 """
@@ -38,6 +41,7 @@ ALL_SUCCEEDED = "all_succeeded"
 VERIFICATION_DISAGREEMENT = "verification_disagreement"
 BUDGET_EXHAUSTED = "budget_exhausted"
 HARD_FAILURE = "hard_failure"
+CANCELLED_BY_REQUEST = "cancelled_by_request"
 
 # Role names classifying prerequisite/follow-up pairs. The catalog convention
 # defines exactly one auto-enabled verifier role; its name is "verifier", and
@@ -48,6 +52,13 @@ BUILDER_ROLE = "builder"
 # A dispatcher-recorded outcome reason containing this mark indicates a
 # budget wrap-up (turn limit or soft timeout), never a plain crash.
 BUDGET_REASON_MARK = "budget wrap-up"
+
+# A dispatcher-recorded outcome reason containing this mark indicates the job
+# was terminated because a stop was requested for its run (the dispatcher
+# records the mark through the harness at execution stop). It is never a
+# timeout, crash, or exit-status failure, and never inferred from generic
+# termination wording.
+CANCEL_REASON_MARK = "cancelled by request"
 
 # Verdict classification: a response text's Verdict: line (if present) is a
 # *reported assessment*, not an authoritative execution status. Only these
@@ -130,8 +141,17 @@ def categorize(
     """
     failed = [job for job in jobs if job.status == "failed"]
     if failed:
-        if any(BUDGET_REASON_MARK in str(reasons.get(job.job_id, "")) for job in failed):
+        failed_reasons = {
+            job.job_id: str(reasons.get(job.job_id, "")) for job in failed
+        }
+        if any(BUDGET_REASON_MARK in text for text in failed_reasons.values()):
             return BUDGET_EXHAUSTED
+        # A requested stop is reported as a cancellation only when it explains
+        # EVERY failure: one genuine failure (timeout, crash, nonzero exit,
+        # budget wrap-up already handled above) keeps its existing failure
+        # classification and is never hidden by a cancelled job.
+        if all(CANCEL_REASON_MARK in text for text in failed_reasons.values()):
+            return CANCELLED_BY_REQUEST
         succeeded_ids = {job.job_id for job in jobs if job.status == "succeeded"}
         for job in failed:
             if job.role == VERIFIER_ROLE and any(

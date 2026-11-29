@@ -59,8 +59,10 @@ budget_intervention: |-
 #   budget_exhausted        - a job failed with a dispatcher-recorded budge
 #                             wrap-up reason (turn limit or soft timeout)
 #   hard_failure            - any other failure
+#   cancelled_by_request    - every failure's dispatcher-recorded reason marks
+#                             a requested stop; no work is erroring
 # Precedence when several apply: budget_exhausted > verification_disagreemen
-# > hard_failure > all_succeeded.
+# > hard_failure > cancelled_by_request > all_succeeded.
 # ---------------------------------------------------------------------------
 return_hint_all_succeeded: |-
   All jobs succeeded. A succeeded return means the subagent finished its run
@@ -84,3 +86,8 @@ return_hint_hard_failure: |-
   artifacts; a failed run is not something to re-run yourself. Dispatch a
   focused correction or verification subagent with the failed evidence instead
   of re-running or independently verifying in this session.
+return_hint_cancelled_by_request: |-
+  This stop was requested by the owner; no work is erroring. Completed work
+  and its evidence are preserved in artifacts; stopped and skipped work did
+  not run to completion. Do not retry, correct, or re-dispatch the stopped
+  work unless explicitly asked.

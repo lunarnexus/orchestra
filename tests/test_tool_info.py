@@ -159,6 +159,7 @@ def test_tool_info_dispatch_description_contains_delegation_guidance(
         "return_hint_verification_disagreement: disagree\n"
         "return_hint_budget_exhausted: budget\n"
         "return_hint_hard_failure: failed\n"
+        "return_hint_cancelled_by_request: cancelled\n"
     )
     monkeypatch.setenv("ORCHESTRA_CONFIG", str(_config_dir(tmp_path, prompts_yaml=prompts)))
     assert cli.main(["tool-info"]) == 0
@@ -217,6 +218,7 @@ def test_missing_delegation_guidance_raises_config_error(
         "return_hint_verification_disagreement: disagree\n"
         "return_hint_budget_exhausted: budget\n"
         "return_hint_hard_failure: failed\n"
+        "return_hint_cancelled_by_request: cancelled\n"
     )
     monkeypatch.setenv("ORCHESTRA_CONFIG", str(_config_dir(tmp_path, prompts_yaml=prompts)))
     assert cli.main(["tool-info"]) == 1

@@ -144,10 +144,17 @@ class PiHarness:
             raise HarnessError("wrap-up expects a PiHarness handle")
         self._send_wrap_up(handle, "wrap-up requested")
 
-    def terminate(self, handle: Handle) -> None:
+    def terminate(self, handle: Handle, reason: str | None = None) -> None:
         if not isinstance(handle, _PiRpcHandle):
             raise HarnessError("terminate expects a PiHarness handle")
+        was_terminated = handle.terminated
         handle.terminated = True
+        # A dispatcher-recorded cause (a requested stop) is persisted as the
+        # outcome's reason unless the job already carries its own recorded
+        # cause (e.g. a budget wrap-up) or was already terminated earlier
+        # (e.g. a hard timeout); the stop mark never relabels either.
+        if reason is not None and handle.note.reason is None and not was_terminated:
+            handle.note.reason = reason
         self._kill(handle)
 
     def _execute_rpc(

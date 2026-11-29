@@ -29,6 +29,7 @@ from pathlib import Path
 from typing import Literal
 
 from orchestra.artifacts import Response, append, recall
+from orchestra.guidance import CANCEL_REASON_MARK
 from orchestra.harness import Budgets, CommandJob, Handle, Harness, HarnessError, Outcome
 from orchestra.queue import Job, JobQueue, Status, run_id_of
 
@@ -287,9 +288,10 @@ def run(
     successful job into a failure or hang the run.
 
     Stop semantics: when ``stop_event`` is set, running jobs are terminated
-    through the harness and marked failed by their workers (dependents are
-    skipped by the queue); pending jobs are left pending, and ``run``
-    returns without executing them.
+    through the harness with the dispatcher-recorded requested-stop reason
+    and marked failed by their workers (dependents are skipped by the queue);
+    pending jobs are left pending, and ``run`` returns without executing
+    them.
     """
     state = _Run()
     while True:
@@ -298,7 +300,11 @@ def run(
                 handles = list(state.handles.values())
             for handle in handles:
                 try:
-                    harness.terminate(handle)
+                    # The dispatcher knows, at terminate time, that this stop
+                    # was requested: record the cause durably through the
+                    # harness so the outcome is never conflated with a hard
+                    # timeout or an unexpected exit.
+                    harness.terminate(handle, CANCEL_REASON_MARK)
                 except HarnessError:
                     pass  # handle not started or already gone
             break

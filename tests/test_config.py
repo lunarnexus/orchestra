@@ -92,6 +92,7 @@ return_hint_all_succeeded: ok
 return_hint_verification_disagreement: disagree
 return_hint_budget_exhausted: budget
 return_hint_hard_failure: failed
+return_hint_cancelled_by_request: cancelled
 """
 
 
@@ -353,7 +354,8 @@ def test_prompts_unknown_key_rejected(tmp_path: Path) -> None:
         "dispatch_ack: ack\nbudget_intervention: b\n"
         "return_hint_all_succeeded: ok\n"
         "return_hint_verification_disagreement: d\nreturn_hint_budget_exhausted: b\n"
-        "return_hint_hard_failure: h\nmystery_key: nope\n",
+        "return_hint_hard_failure: h\n"
+        "return_hint_cancelled_by_request: c\nmystery_key: nope\n",
         encoding="utf-8",
     )
     with pytest.raises(ConfigError, match="unsupported prompt keys: mystery_key"):
@@ -370,6 +372,7 @@ def test_project_prompts_yaml_loads_with_all_sections(tmp_path: Path) -> None:
         "verification_disagreement",
         "budget_exhausted",
         "hard_failure",
+        "cancelled_by_request",
     ):
         assert prompts[f"return_hint_{category}"]
 

@@ -18,6 +18,7 @@ from pathlib import Path
 
 import pytest
 
+from orchestra.guidance import CANCEL_REASON_MARK
 from orchestra.harness import Budgets, CommandJob, HarnessError, Outcome
 from orchestra.pi_harness import BUDGET_SOFT_REASON, BUDGET_TURN_REASON, AgentPlan, PiHarness
 from orchestra.queue import JobQueue
@@ -219,6 +220,49 @@ def test_turn_limit_sends_one_wrap_up_steer(stub_script: Path, sessions_dir: Pat
     outcome = harness.execute(CommandJob("j1", ("prompt",)), Budgets(turn_limit=2))
     assert not outcome.success
     assert outcome.output == "wrapped up"
+    assert harness.note_for("j1").reason == BUDGET_TURN_REASON
+
+
+def test_terminate_records_requested_stop_reason(stub_script: Path, sessions_dir: Path) -> None:
+    """A dispatcher-recorded requested-stop cause is persisted as the outcome
+    reason at terminate time — never the generic termination wording."""
+    from orchestra.dispatcher import _failure_reason
+
+    harness = PiHarness({"j1": plan(stub_script, STUB_WAIT_STEER="1")}, "budget!")
+    handle = harness.new_handle()
+    results: list[Outcome] = []
+
+    def worker() -> None:
+        results.append(harness.execute(CommandJob("j1", ("prompt",)), Budgets(), handle))
+
+    thread = threading.Thread(target=worker)
+    thread.start()
+    try:
+        _wait_process(handle)
+        harness.terminate(handle, CANCEL_REASON_MARK)
+        thread.join(timeout=10)
+    finally:
+        if thread.is_alive():
+            harness.terminate(handle)
+            thread.join(timeout=5)
+    assert not thread.is_alive()
+    outcome = results[0]
+    assert outcome.terminated
+    assert harness.note_for("j1").reason == CANCEL_REASON_MARK
+    assert _failure_reason(outcome) == f"failed: {CANCEL_REASON_MARK}"
+
+
+def test_terminate_does_not_overwrite_recorded_budget_reason(
+    stub_script: Path, sessions_dir: Path
+) -> None:
+    """A stop mark arriving after the job already carries its own recorded
+    cause (a budget wrap-up) never overwrites that cause."""
+    harness = PiHarness({"j1": plan(stub_script, STUB_WAIT_STEER="1", STUB_TURNS="2")}, "budget!")
+    handle = harness.new_handle()
+    outcome = harness.execute(CommandJob("j1", ("prompt",)), Budgets(turn_limit=2), handle)
+    assert not outcome.success
+    assert harness.note_for("j1").reason == BUDGET_TURN_REASON
+    harness.terminate(handle, CANCEL_REASON_MARK)
     assert harness.note_for("j1").reason == BUDGET_TURN_REASON
 
 

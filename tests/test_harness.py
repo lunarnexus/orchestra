@@ -13,6 +13,7 @@ from pathlib import Path
 
 import pytest
 
+from orchestra.guidance import CANCEL_REASON_MARK
 from orchestra.harness import Budgets, CommandJob, Harness, HarnessError, Outcome
 from orchestra.shell import ShellHandle, ShellHarness
 
@@ -144,6 +145,67 @@ def test_terminate_cancels_running_job(harness: ShellHarness) -> None:
     pgid = handle.pgid
     assert pgid is not None
     _wait_group_gone(pgid)
+
+
+def test_terminate_records_requested_stop_reason(harness: ShellHarness) -> None:
+    """A dispatcher-recorded requested-stop cause is persisted as the outcome
+    reason at terminate time — never the generic termination wording."""
+    handle = ShellHandle()
+    results: list[Outcome] = []
+
+    def run() -> None:
+        results.append(
+            harness.execute(CommandJob("j7", ("/bin/sleep", "60")), Budgets(), handle)
+        )
+
+    thread = threading.Thread(target=run)
+    thread.start()
+    try:
+        _wait_started(handle)
+        harness.terminate(handle, CANCEL_REASON_MARK)
+        thread.join(timeout=10)
+    finally:
+        if thread.is_alive():
+            harness.terminate(handle)
+            thread.join(timeout=5)
+    assert not thread.is_alive()
+    outcome = results[0]
+    assert not outcome.success
+    assert outcome.terminated
+    assert outcome.reason == CANCEL_REASON_MARK
+    pgid = handle.pgid
+    assert pgid is not None
+    _wait_group_gone(pgid)
+
+
+def test_terminate_does_not_overwrite_earlier_timeout_termination(
+    harness: ShellHarness,
+) -> None:
+    """A stop mark arriving after a hard-timeout termination never relabels
+    the timeout as a requested cancellation."""
+    handle = ShellHandle()
+    results: list[Outcome] = []
+
+    def run() -> None:
+        results.append(
+            harness.execute(CommandJob("j8", ("/bin/sleep", "60")), Budgets(), handle)
+        )
+
+    thread = threading.Thread(target=run)
+    thread.start()
+    try:
+        _wait_started(handle)
+        harness.terminate(handle)  # hard-timeout path: no recorded cause
+        thread.join(timeout=10)
+    finally:
+        if thread.is_alive():
+            harness.terminate(handle)
+            thread.join(timeout=5)
+    assert not thread.is_alive()
+    outcome = results[0]
+    assert outcome.terminated
+    harness.terminate(handle, CANCEL_REASON_MARK)
+    assert outcome.reason is None
 
 
 def test_request_wrap_up_is_documented_no_op(harness: ShellHarness) -> None:

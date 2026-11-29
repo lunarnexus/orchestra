@@ -37,6 +37,7 @@ RETURN_CATEGORIES: tuple[str, ...] = (
     "verification_disagreement",
     "budget_exhausted",
     "hard_failure",
+    "cancelled_by_request",
 )
 ACK_PROMPT_KEY = "dispatch_ack"
 BUDGET_INTERVENTION_KEY = "budget_intervention"

@@ -257,9 +257,9 @@ def test_stop_terminates_running_and_fails_them(
     assert queue.get_job(dependent.job_id).status == "skipped"
     responses = _responses(tmp_path, "r1")
     assert list(responses) == [running.job_id]
-    assert responses[running.job_id] == (
-        "failed: terminated (hard timeout or cancellation)"
-    )
+    # The stop was requested: the dispatcher records the requested-stop cause,
+    # never the shared hard-timeout/cancellation wording.
+    assert responses[running.job_id] == "failed: cancelled by request"
 
 
 def test_dispatch_registers_dispatch_and_execution_identity(
@@ -361,7 +361,7 @@ class _BadSetupHarness:
     def request_wrap_up(self, handle: Handle) -> None:
         return None
 
-    def terminate(self, handle: Handle) -> None:
+    def terminate(self, handle: Handle, reason: str | None = None) -> None:
         return None
 
 

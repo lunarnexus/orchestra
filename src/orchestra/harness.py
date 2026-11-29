@@ -99,6 +99,13 @@ class Harness(Protocol):
         """Cooperatively ask a running job to wrap up; no-op where meaningless."""
         ...
 
-    def terminate(self, handle: Handle) -> None:
-        """Hard-terminate a running job, including its process group."""
+    def terminate(self, handle: Handle, reason: str | None = None) -> None:
+        """Hard-terminate a running job, including its process group.
+
+        ``reason`` is a dispatcher-recorded cause for the termination itself
+        (e.g. a requested stop). When supplied, the harness persists it as the
+        outcome's recorded reason unless the job already carries its own
+        recorded cause; the dispatcher never infers the cause from generic
+        termination wording after the fact.
+        """
         ...

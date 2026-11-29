@@ -15,6 +15,8 @@ from orchestra.guidance import (
     BUDGET_EXHAUSTED,
     BUDGET_REASON_MARK,
     BUILDER_ROLE,
+    CANCEL_REASON_MARK,
+    CANCELLED_BY_REQUEST,
     HARD_FAILURE,
     VERIFICATION_DISAGREEMENT,
     VERIFIER_ROLE,
@@ -36,6 +38,7 @@ PROMPTS = {
     "return_hint_verification_disagreement": "disagree",
     "return_hint_budget_exhausted": "budget hit",
     "return_hint_hard_failure": "hard failed",
+    "return_hint_cancelled_by_request": "cancelled",
     "budget_intervention": "wrap up now",
 }
 
@@ -210,6 +213,76 @@ def test_budget_exhausted_wins_over_other_failure(queue: JobQueue) -> None:
     assert derive_return_category(queue, run_id, reasons) == BUDGET_EXHAUSTED
 
 
+def test_cancelled_by_request_when_every_failure_carries_stop_mark(queue: JobQueue) -> None:
+    """A requested stop explains every failure: a cancellation, not hard_failure."""
+    run_id = "rc1"
+    job_id = _add(queue, run_id, BUILDER_ROLE)
+    queue.claim_next(global_limit=4, per_session_limit=4)
+    queue.complete_job(job_id, "failed")
+    reasons = {job_id: f"failed: {CANCEL_REASON_MARK}"}
+    assert derive_return_category(queue, run_id, reasons) == CANCELLED_BY_REQUEST
+
+
+def test_cancelled_verifier_after_successful_builder_is_cancellation(
+    queue: JobQueue,
+) -> None:
+    """A deliberately cancelled verifier after a successful builder is a
+    cancellation, never verification_disagreement: the stop mark is filtered
+    BEFORE the disagreement check."""
+    run_id = "rc2"
+    builder = _add(queue, run_id, BUILDER_ROLE)
+    verifier = _add(queue, run_id, VERIFIER_ROLE, prerequisites=(builder,))
+    queue.claim_next(global_limit=4, per_session_limit=4)
+    queue.complete_job(builder, "succeeded")
+    queue.claim_next(global_limit=4, per_session_limit=4)
+    queue.complete_job(verifier, "failed")
+    reasons = {verifier: f"failed: {CANCEL_REASON_MARK}"}
+    assert derive_return_category(queue, run_id, reasons) == CANCELLED_BY_REQUEST
+
+
+def test_budget_exhausted_wins_over_cancellation(queue: JobQueue) -> None:
+    """A budget wrap-up is never relabeled by a stop mark (existing budget
+    precedence is preserved)."""
+    run_id = "rc3"
+    budget = _add(queue, run_id, BUILDER_ROLE)
+    stopped = _add(queue, run_id, BUILDER_ROLE)
+    for job_id in (budget, stopped):
+        queue.claim_next(global_limit=4, per_session_limit=4)
+        queue.complete_job(job_id, "failed")
+    reasons = {
+        budget: f"failed: {BUDGET_REASON_MARK}",
+        stopped: f"failed: {CANCEL_REASON_MARK}",
+    }
+    assert derive_return_category(queue, run_id, reasons) == BUDGET_EXHAUSTED
+
+
+def test_genuine_failure_plus_cancellation_stays_hard_failure(queue: JobQueue) -> None:
+    """One real failure (nonzero exit) plus one cancelled job keeps the
+    failure headline: the cancellation never hides a genuine failure."""
+    run_id = "rc4"
+    crashed = _add(queue, run_id, BUILDER_ROLE)
+    stopped = _add(queue, run_id, BUILDER_ROLE)
+    for job_id in (crashed, stopped):
+        queue.claim_next(global_limit=4, per_session_limit=4)
+        queue.complete_job(job_id, "failed")
+    reasons = {
+        crashed: "failed: exit status 1",
+        stopped: f"failed: {CANCEL_REASON_MARK}",
+    }
+    assert derive_return_category(queue, run_id, reasons) == HARD_FAILURE
+
+
+def test_hard_timeout_is_not_a_cancellation(queue: JobQueue) -> None:
+    """The shared hard-timeout wording carries no stop mark, so a timed-out
+    job stays hard_failure and is never called a requested cancellation."""
+    run_id = "rc5"
+    job_id = _add(queue, run_id, BUILDER_ROLE)
+    queue.claim_next(global_limit=4, per_session_limit=4)
+    queue.complete_job(job_id, "failed")
+    reasons = {job_id: "failed: terminated (hard timeout or cancellation)"}
+    assert derive_return_category(queue, run_id, reasons) == HARD_FAILURE
+
+
 def test_empty_run_is_loud(queue: JobQueue) -> None:
     with pytest.raises(GuidanceError, match="has no jobs"):
         derive_return_category(queue, "missing-run", {})
@@ -221,6 +294,7 @@ def test_return_hint_each_category() -> None:
         (VERIFICATION_DISAGREEMENT, "disagree"),
         (BUDGET_EXHAUSTED, "budget hit"),
         (HARD_FAILURE, "hard failed"),
+        (CANCELLED_BY_REQUEST, "cancelled"),
     ):
         assert return_hint(PROMPTS, category) == expected
 
