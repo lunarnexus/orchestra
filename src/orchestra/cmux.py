@@ -120,7 +120,7 @@ class CmuxPresentationAdapter:
         body is raised as :class:`ValueError` with an actionable excerpt — never
         swallowed — so callers surface malformed control responses faithfully.
         """
-        argv = [self._binary, "--json", *subcommand, *extra]
+        argv = [self._binary, "--json", "--id-format", "both", *subcommand, *extra]
         try:
             result = self._runner(argv, self._timeout)
         except FileNotFoundError as exc:
@@ -177,7 +177,7 @@ class CmuxPresentationAdapter:
         try:
             data = self._control(
                 ("identify",),
-                ("--id-format", "both", "--workspace", workspace, "--surface", surface),
+                ("--workspace", workspace, "--surface", surface),
             )
         except (ControlUnavailable, ValueError) as exc:
             return False, str(exc)

@@ -66,11 +66,16 @@ class FakeRenderer:
         self.command_for: list[Path] = []
         self.wait_for: list[bool] = []
         self.status_files: list[Path] = []
+        # Every native session id the coordinator asked to resolve, in call
+        # order. Lets a test prove WHICH session a request opened (the resolved
+        # child worker id vs. the parent), independent of the returned path.
+        self.resolved_for: list[str] = []
 
     def available(self) -> tuple[bool, str]:
         return (self.available_flag, self.reason)
 
     def resolve_source(self, session_id: str) -> tuple[Path | None, str]:
+        self.resolved_for.append(session_id)
         if self.resolved_source is not None:
             return (self.resolved_source, "")
         # On-demand path: report nothing readable so a missing source fails fast.
@@ -152,12 +157,19 @@ def _config_dir(tmp_path: Path) -> Path:
         "liveview_autoclose: false\nliveview_autoclose_error: false\n",
         encoding="utf-8",
     )
-    (d / "harnesses.yaml").write_text('pi:\n  harness: pi\n  command: ["pi"]\n', encoding="utf-8")
+    (d / "harnesses.yaml").write_text(
+        'pi:\n  harness: pi\n  command: ["pi"]\n'
+        'shell:\n  harness: shell\n  command: ["sh"]\n',
+        encoding="utf-8",
+    )
     (d / "agent-catalog.yaml").write_text(
         "default_role: builder\nmodel_limits: {}\nroles:\n"
         "  builder:\n    enabled: manual\n    harness_config: pi\n"
         '    model: "m1"\n    env: {}\n    skills: []\n'
-        "    dispatch_hint: Build.\n    auto_verify: false\n",
+        "    dispatch_hint: Build.\n    auto_verify: false\n"
+        "  cmd:\n    enabled: manual\n    harness_config: shell\n"
+        '    model: "m1"\n    env: {}\n    skills: []\n'
+        "    dispatch_hint: Run.\n    auto_verify: false\n",
         encoding="utf-8",
     )
     (tmp_path / "state").mkdir()
@@ -210,8 +222,8 @@ class Harness:
             liveview_factory=lambda _cfg: view,
         )
 
-    def add_job(self, *, parent: str = PARENT, run: str = RUN) -> str:
-        return self.queue.add_job(run_id=run, parent_session=parent, role="builder", model="m1").job_id
+    def add_job(self, *, parent: str = PARENT, run: str = RUN, role: str = "builder") -> str:
+        return self.queue.add_job(run_id=run, parent_session=parent, role=role, model="m1").job_id
 
     def identity(self, job_id: str, *, run_id: str = RUN, native_id: str | None = None,
                  native_file: str | None = "/tmp/orchestra-worker-job.jsonl") -> None:
@@ -420,6 +432,134 @@ def test_on_demand_missing_source_fails_fast(tmp_path: Path, monkeypatch: pytest
     with pytest.raises(ValueError) as exc:
         h.runtime._op_liveview({"sessionId": "no-such-native-session"})
     assert "could not open" in str(exc.value)
+
+
+# --- on-demand target resolution: job id -> child, never parent --------------
+
+
+def _child_id(job_id: str) -> str:
+    from orchestra.pi_harness import worker_session_id
+
+    return worker_session_id(job_id)
+
+
+def _open(h: Harness, target: str) -> dict[str, Any]:
+    reply = h.runtime.handle(
+        {"kind": "request", "id": "lv", "operation": "liveview",
+         "arguments": {"sessionId": target}}
+    )
+    assert reply is not None
+    return reply
+
+
+def test_on_demand_job_id_resolves_to_child_not_parent(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # The exact model-facing bug: a job id from the ack/report must open the
+    # subagent's own session, NOT the parent session shown in the report header.
+    h = Harness(tmp_path, monkeypatch)
+    job = h.add_job()  # a real, queue-known Orchestra job id
+    h.renderer.resolved_source = Path("/tmp/child.jsonl")
+    reply = _open(h, job)
+    assert "error" not in reply
+    # The renderer resolved the deterministic child worker id, never the parent.
+    assert h.renderer.resolved_for == [_child_id(job)]
+    assert PARENT not in h.renderer.resolved_for
+    # The tracked viewer is keyed by the child id too.
+    assert h.view.tracked_sessions() == (_child_id(job),)
+
+
+def test_on_demand_job_id_resolves_for_active_and_completed_jobs(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Active (running) and completed Pi jobs both resolve to the deterministic
+    # child session launched for the job.
+    h = Harness(tmp_path, monkeypatch)
+    active = h.add_job()
+    done = h.add_job(run="cccccccccccccccccccccccccccccccc")
+    h.start(active)                 # active -> running
+    h.finish(done, "succeeded")     # completed Pi job
+    h.renderer.resolved_source = Path("/tmp/x.jsonl")
+    for job in (active, done):
+        before = list(h.renderer.resolved_for)
+        reply = _open(h, job)
+        assert "error" not in reply
+        assert h.renderer.resolved_for[len(before):] == [_child_id(job)]
+
+
+def test_on_demand_native_id_passes_through_including_parent(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # An arbitrary native session id (here the PARENT, which itself contains a
+    # colon) passes through unchanged: on-demand viewing of any local session,
+    # including a deliberately-viewed parent, stays intentional.
+    h = Harness(tmp_path, monkeypatch)
+    h.renderer.resolved_source = Path("/tmp/parent.jsonl")
+    reply = _open(h, PARENT)
+    assert "error" not in reply
+    assert h.renderer.resolved_for == [PARENT]
+    assert h.view.tracked_sessions() == (PARENT,)
+
+
+def test_on_demand_unknown_colon_id_is_not_rewritten(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # A job-shaped id that is not a known job is NOT blindly ':'-substituted;
+    # it passes through as a native id and fails fast on the missing source.
+    h = Harness(tmp_path, monkeypatch)
+    with pytest.raises(ValueError) as exc:
+        h.runtime._op_liveview({"sessionId": "deadbeefdead:9"})
+    assert "could not open" in str(exc.value)
+    # It was requested verbatim, not transformed into a worker id.
+    assert h.renderer.resolved_for == ["deadbeefdead:9"]
+
+
+def test_on_demand_foreign_job_id_still_resolves_and_opens(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Any-local semantics: a foreign session's job id is a read-only viewable
+    # local session; it resolves to that job's child (no ownership ban).
+    h = Harness(tmp_path, monkeypatch)
+    foreign = h.add_job(parent="pi:OTHER", run="ffffffffffffffffffffffffffffffff")
+    h.renderer.resolved_source = Path("/tmp/foreign.jsonl")
+    reply = _open(h, foreign)
+    assert "error" not in reply
+    assert h.renderer.resolved_for == [_child_id(foreign)]
+
+
+def test_on_demand_unsupported_harness_job_errors_actionably(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # A known job whose harness has no live-view mapping gets an actionable
+    # error; no session is invented and no tab opens.
+    h = Harness(tmp_path, monkeypatch)
+    job = h.add_job(role="cmd")  # shell-harness role
+    with pytest.raises(ValueError) as exc:
+        h.runtime._op_liveview({"sessionId": job})
+    msg = str(exc.value)
+    assert "no live view" in msg
+    assert h.presentation.open_calls == []
+    assert h.renderer.resolved_for == []  # never reached the renderer
+
+
+def test_on_demand_job_id_reuses_existing_auto_surface_no_duplicate(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # An active job already auto-opened (whose get_state-confirmed id equals the
+    # deterministic worker id Pi launched with) reuses that surface: the manual
+    # job-id request dedupes instead of opening a second tab.
+    h = Harness(tmp_path, monkeypatch)
+    job = h.add_job()
+    child = _child_id(job)
+    h.identity(job, native_id=child, native_file="/tmp/child.jsonl")  # auto-open
+    assert len(h.presentation.open_calls) == 1
+    assert h.view.tracked_sessions() == (child,)
+    # Manual request for the SAME job id reuses the confirmed surface.
+    reply = _open(h, job)
+    assert "error" not in reply
+    assert "already open" in reply["result"]["text"]
+    assert len(h.presentation.open_calls) == 1  # no duplicate tab
+
 
 
 def test_on_demand_open_does_not_hold_the_evaluation_lock(

@@ -754,8 +754,9 @@ Session operations:
   stop --session-id ID --run-id RUN     Cancel an active run owned by the session.
   roles                                 List configured roles, models, and skills (read-only).
   liveview --session-id ID              (session runtime) open a read-only live view of
-    one native subagent session in the caller's cmux pane. On-demand only, when the user
-    explicitly asks to view a session.
+    one session in the caller's cmux pane. Pass the Orchestra job id from the dispatch
+    acknowledgement/report (for example 'run:1') to view a subagent, or a native session
+    id for an arbitrary local session. On-demand only, when the user explicitly asks.
   session-return --session-id ID --run-id RUN [--run-id RUN ...]
     Assembles one consolidated return across the explicitly listed completed
     runs of the session. Assembly is blocked loudly while any job of the
@@ -951,14 +952,25 @@ def _cmd_tool_info(args: argparse.Namespace) -> None:
                         "Query session and global job status, list recent history, "
                         "cancel an active run, show help, run diagnostics, or "
                         "list configured roles (read-only). Open a read-only live "
-                        "view of one native session only when the user explicitly "
-                        "asks to view it (action 'liveview' with its sessionId)."
+                        "view of one session only when the user explicitly asks "
+                        "to view it (action 'liveview' with its sessionId). To "
+                        "view a subagent, pass the Orchestra job id printed in "
+                        "the dispatch acknowledgement or report (for example "
+                        "'run:1'), not the parent session id shown in the report "
+                        "header. A native session id is also accepted to view an "
+                        "arbitrary local session."
                     ),
                     "params": {
                         "action": "Operation to perform.",
                         "limit": "Maximum number of history entries to return.",
                         "runId": "Run identifier for stop actions.",
-                        "sessionId": "Native session identifier for the live-view action.",
+                        "sessionId": (
+                            "Live-view target: the Orchestra job id from the "
+                            "dispatch acknowledgement/report to view a subagent "
+                            "(not the parent session id in the report header), or "
+                            "a native session id to view an arbitrary local "
+                            "session."
+                        ),
                     },
                 },
                 "command": {

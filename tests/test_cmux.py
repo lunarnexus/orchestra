@@ -240,6 +240,27 @@ def test_open_focus_false_preserves_attention() -> None:
     assert flag_value(runner.last, "--focus") == "false"
 
 
+def test_open_requests_id_format_both_globally_in_new_surface_argv() -> None:
+    """Regression: new-surface argv must include --id-format both as a global
+    option so cmux returns a stable surface_id UUID, not only refs."""
+    runner = FakeRunner(
+        [(0, {"surface_id": CREATED_UUID, "surface_ref": "surface:99"}, "")]
+    )
+    adapter = CmuxPresentationAdapter(runner=runner)
+
+    handle, reason = adapter.open(PANE_UUID, ("pi", "view"), follow_focus=False)
+
+    argv = runner.last
+    # --id-format both must appear before the subcommand (global position)
+    subcmd_idx = argv.index("new-surface")
+    id_fmt_idx = argv.index("--id-format")
+    assert id_fmt_idx < subcmd_idx, "--id-format must be a global option before subcommand"
+    assert argv[id_fmt_idx + 1] == "both"
+    # response follows the --id-format both contract: UUID in surface_id
+    assert handle is not None and handle.surface_id == CREATED_UUID
+    assert reason == ""
+
+
 def test_open_captures_stable_uuid_not_renumberable_ref() -> None:
     runner = FakeRunner(
         [(0, identify_payload(), ""), (0, {"surface_id": CREATED_UUID, "surface_ref": "surface:7"}, "")]

@@ -59,7 +59,7 @@ from orchestra.artifacts import ArtifactsError
 from orchestra.config import OrchestraConfig
 from orchestra.dispatcher import recorded_reasons
 from orchestra.guidance import CANCEL_REASON_MARK
-from orchestra.queue import JobQueue
+from orchestra.queue import JobQueue, QueueError
 from orchestra.status import render_running_meter, render_status, running_role_counts
 from orchestra.status import status as status_query
 from orchestra.submit import SubmitError
@@ -784,20 +784,66 @@ class SessionRuntime:
                         flush=True,
                     )
 
+    def _resolve_liveview_target(self, target: str) -> tuple[str, str | None]:
+        """Resolve an on-demand target to the native session id to open.
+
+        A known Orchestra job id — the identifier printed in the dispatch
+        acknowledgement (``#<seq> <run_id>:<sequence> (<role>)``) and in each
+        report job line — resolves through the configured harness mapping to the
+        subagent's actual native session id (the worker session launched for that
+        job), NEVER the originating/parent session shown in the report header.
+        This reuses :meth:`_pi_worker_session_id`, so the ``orchestra-worker-``
+        prefix and the ``:`` -> ``-`` shape are defined in exactly one place and
+        are never applied blindly to arbitrary input.
+
+        A target that is not a known job id — a native session id, including the
+        parent a user deliberately asks to view — passes through unchanged: an
+        arbitrary supported local session remains intentionally viewable, so
+        there is no ownership ban on this read-only operation. A known job whose
+        harness has no live-view mapping (e.g. a shell job) raises an actionable
+        error rather than inventing a session.
+
+        Returns the native session id to open plus the resolved job id (or
+        ``None`` when the target was passed through as a native id).
+        """
+        try:
+            job = self._queue.get_job(target)
+        except QueueError:
+            return target, None
+        worker_id = self._pi_worker_session_id(job)
+        if worker_id is None:
+            raise ValueError(
+                f"job {job.job_id} uses a harness with no live view; pass its "
+                "native session id directly if it is viewable"
+            )
+        return worker_id, job.job_id
+
     def _op_liveview(self, arguments: Mapping[str, Any]) -> dict[str, Any]:
-        """On-demand read-only view of one native session (user-request-only).
+        """On-demand read-only view of one session (user-request-only).
 
         Available regardless of ``liveview_enabled`` (that setting gates only
         automatic opening) and subject to the normal Orchestra mode/tool controls
-        already enforced before this operation is reached. The caller supplies a
-        native ``sessionId`` only; the source path is resolved from the native
-        runtime, never taken from the request. An arbitrary on-demand source that
-        is not readable fails fast rather than opening an empty viewer.
+        already enforced before this operation is reached. The ``sessionId``
+        accepts either an Orchestra job id from the dispatch acknowledgement or
+        report (resolved to the subagent's native session, never the parent) or
+        an arbitrary native session id (passed through, including a deliberately
+        viewed parent). The source path is resolved from the native runtime, never
+        taken from the request; an arbitrary on-demand source that is not readable
+        fails fast rather than opening an empty viewer.
         """
         session_id = arguments.get("sessionId")
         if not isinstance(session_id, str) or not session_id.strip():
             raise ValueError("liveview requires a sessionId")
-        target = session_id.strip()
+        # A job id resolves to its subagent's native session through the harness
+        # mapping; a native id passes through. Runs before the view lock: it only
+        # reads authoritative queue/config state, never native control.
+        target, job_id = self._resolve_liveview_target(session_id.strip())
+        role = ""
+        if job_id is not None:
+            try:
+                role = self._queue.get_job(job_id).role
+            except QueueError:  # pragma: no cover - just resolved above
+                role = ""
         with self._liveview_lock:
             # Re-check the closed state under the view lock: this operation now
             # runs outside the evaluation lock, so ``close`` may have landed
@@ -814,7 +860,13 @@ class SessionRuntime:
             available, detail = view.availability()
             if not available:
                 raise ValueError(f"live view is not available: {detail}")
-            result = view.open_for(target)
+            # If this job already has an automatic viewer open, reuse the native
+            # id that surface was tracked under so the request dedupes against the
+            # existing surface (no duplicate tab, no autoclose-ownership change)
+            # rather than opening a second one under a predicted id.
+            key = self._liveview_native.get(job_id) if job_id is not None else None
+            target = key or target
+            result = view.open_for(target, role=role)
         if not result.opened:
             raise ValueError(f"live view could not open: {result.reason}")
         state = "opened" if result.reason == "opened" else result.reason
@@ -823,12 +875,35 @@ class SessionRuntime:
             "text": f"Live view {state} for session {target}.\n",
         }
 
+    def _pi_worker_session_id(self, job: Any) -> str | None:
+        """The Pi worker session id for ``job``, or ``None`` if it is not a Pi job.
+
+        The single Pi harness->worker-id mapping, reused by both the native
+        session-id projection and the on-demand live-view target resolution, so
+        the ``orchestra-worker-`` prefix and the role->harness check live in one
+        place and are never duplicated. Derived from the SAME plugin session-id
+        function used to launch Pi (via :func:`worker_session_id`), and only for
+        a job whose role's configured harness is Pi; a shell/Hermes or unknown
+        role, or a runtime with no configuration, yields ``None`` rather than a
+        guessed id.
+        """
+        if self._config is None:
+            return None
+        from orchestra.pi_harness import worker_session_id
+
+        role = self._config.catalog.roles.get(job.role)
+        if role is None:
+            return None
+        harness = self._config.harnesses.get(role.harness_config)
+        if harness is None or harness.harness != "pi":
+            return None
+        return worker_session_id(job.job_id)
+
     def _native_session_ids(self, snap: Any) -> list[str]:
         """Native Pi session handles for the session's owned Pi jobs.
 
-        Derived from the SAME plugin session-id function used to launch Pi, so
-        there is no duplicated ``orchestra-worker-`` prefix anywhere, and only
-        for jobs whose role's configured harness is Pi. These are transient
+        Uses :meth:`_pi_worker_session_id` (the shared harness mapping) for every
+        job in the snapshot, deduplicating the result. These are transient
         transport handles for the native renderer: nothing is cached here and no
         queue row or cost data is copied. A runtime with no configuration has no
         harness mapping and emits an empty list (injected no-config tests).
@@ -840,23 +915,11 @@ class SessionRuntime:
         sessions and non-Pi roles are still excluded (they are not this
         session's subagent usage).
         """
-        if self._config is None:
-            return []
-        from orchestra.pi_harness import worker_session_id
-
-        harnesses = self._config.harnesses
-        roles = self._config.catalog.roles
         ids: list[str] = []
         seen: set[str] = set()
         for job in snap.jobs:
-            role = roles.get(job.role)
-            if role is None:
-                continue
-            harness = harnesses.get(role.harness_config)
-            if harness is None or harness.harness != "pi":
-                continue
-            session_id = worker_session_id(job.job_id)
-            if session_id not in seen:
+            session_id = self._pi_worker_session_id(job)
+            if session_id is not None and session_id not in seen:
                 seen.add(session_id)
                 ids.append(session_id)
         return ids

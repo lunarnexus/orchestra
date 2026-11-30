@@ -149,6 +149,27 @@ def test_tool_info_status_description_requires_explicit_request(
     assert "automatic" in desc, "tip must state returns arrive automatically"
 
 
+def test_tool_info_liveview_target_guides_to_job_id_not_parent(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Live-view metadata must tell the model to target a subagent by JOB ID.
+
+    Behavioral contract (not exact wording): both the status description and the
+    ``sessionId`` parameter must instruct that viewing a subagent uses the
+    Orchestra job id from the acknowledgement/report, and must distinguish that
+    from the parent session id shown in the report header. Markers keep the
+    editable wording free to reword without breaking the contract.
+    """
+    monkeypatch.setenv("ORCHESTRA_CONFIG", str(_config_dir(tmp_path)))
+    assert cli.main(["tool-info"]) == 0
+    info: dict[str, Any] = json.loads(capsys.readouterr().out)
+    status_desc = info["status"]["description"].lower()
+    session_param = info["status"]["params"]["sessionId"].lower()
+    for text in (status_desc, session_param):
+        assert "job id" in text, "live-view guidance must name the Orchestra job id"
+        assert "parent" in text, "live-view guidance must exclude the parent session id"
+
+
 def test_tool_info_dispatch_description_contains_delegation_guidance(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:

@@ -103,7 +103,7 @@ Plugins must not duplicate the queue, scheduler, report assembly, role policy, o
 
 ### 10. Subagent live view
 
-- A user can open a read-only live view of a running session's saved output in their exact cmux pane, and this is offered only when the user explicitly asks for it through `/orch liveview <session-id>` or `orch_status(action="liveview", sessionId=...)`.
+- A user can open a read-only live view of a running session's saved output in their exact cmux pane, and this is offered only when the user explicitly asks for it through `/orch liveview <session-id>` or `orch_status(action="liveview", sessionId=...)`. The session id accepts either a native session id or an Orchestra job id from the dispatch acknowledgement/report; a job id resolves through the configured harness mapping to that subagent's native session, never the parent session shown in the report header.
 - Opening uses the native session path the plugin confirms as part of dispatch (one request/response to the runtime). Automatic opening may open on that confirmed path before the saved file exists, showing that it waits for session output and then following appended output once the file is written; the plugin adds no readiness callback, scheduler, retry, or poll. On-demand viewing of an arbitrary session fails fast when the source is unreadable.
 - The viewer shows saved history and follows appended messages and completed tool results within a few seconds, rendered by the harness's native components; it does not attach another agent or modify the source session.
 - The plugin resolves the caller from native context, never prompt text, never changes focus to recover, never reuses an occupied surface, and closes only the surface it created.
@@ -125,9 +125,9 @@ Pi exposes the shared functionality through these native controls:
 | `/orch roles` | Read-only configured role listing. |
 | `/orch do [--role ROLE] [--task-label LABEL] <goal>` | Dispatch an assignment and show its acknowledgement. |
 | `/orch stop <run-id>` | Cancel an owned run and show the outcome. |
-| `/orch liveview <session-id>` | Open a read-only live view of that session in the caller's exact cmux pane, on explicit user request only. |
+| `/orch liveview <session-id>` | Open a read-only live view of that session in the caller's exact cmux pane, on explicit user request only. The id is a native session id or an Orchestra job id (from the acknowledgement/report) that resolves to the subagent's own session. |
 | `orch_dispatch` | Model-callable assignment submission. |
-| `orch_status` | Model-callable help, diagnostics, status, history, roles, live view (`action="liveview"` with a `sessionId`), and owned-run cancellation. |
+| `orch_status` | Model-callable help, diagnostics, status, history, roles, live view (`action="liveview"` with a `sessionId` that is a native session id or an Orchestra job id), and owned-run cancellation. |
 
 Pi renders command/output entries in the native transcript and exposes mode, running roles, and usage estimates below the editor. Native notifications surface usage and connection problems. Other hosts may choose different UI surfaces while retaining the shared outcomes and core responsibilities.
 
