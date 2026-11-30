@@ -358,7 +358,7 @@ def _cmd_session(args: argparse.Namespace) -> None:
     launched execution (each in its own process group) runs to a durable outcome.
     """
     from orchestra.session import SessionRuntime, encode_line
-    from orchestra.session import _StdinSource as FrameSource
+    from orchestra.session import StdinSource as FrameSource
 
     config = _load(args)
     queue = _queue(config)

@@ -9,14 +9,14 @@ Responsibilities held here (all decisions about Orchestra state live in core,
 not the adapter):
 
 * Run exactly one evaluation path. Every relevant event — a host event, a
-  native result, or the periodic backstop — wakes the same ``evaluate`` pass:
+  native result, or the periodic backstop — wakes the same ``_evaluate`` pass:
   reconcile confirmed-dead dispatchers within the existing safe scope, read the
   authoritative queue ``snapshot``, render status, assemble at most one prepared
   session report from ``Results`` when the snapshot is ready, and request native
   delivery when the native session is available.
 * Coalesce bursts: at most one evaluation runs with one queued follow-up.
 * Run a single active-work timer while work is outstanding and stop it when no
-  work is outstanding or the connection closes. It invokes the same ``evaluate``;
+  work is outstanding or the connection closes. It invokes the same ``_evaluate``;
   it never wakes the model and never retries a report on its own.
 * Track native availability and compaction. A report is prepared in core and
   delivered only while the native session is available; compaction defers it.
@@ -133,7 +133,7 @@ class _Timeout:
 TIMEOUT = _Timeout()
 
 
-class _StdinSource:
+class StdinSource:
     """Production frame source: byte-buffered, burst-safe line reader.
 
     Two JSON frames can arrive in a single OS write. A selector watching the
@@ -259,7 +259,7 @@ class SessionRuntime:
         # admission thread, and any worker-observer thread wake the same
         # evaluator. The lock guards the coherent snapshot -> prepared/report ->
         # delivery decision region as well as _evaluating/_followup, so at most
-        # one thread runs evaluate() and a concurrent native receipt cannot mutate
+        # one thread runs _evaluate() and a concurrent native receipt cannot mutate
         # report state half-way through the snapshot decision (no duplicate
         # re-prepare of an acknowledged run).
         self._eval_lock = threading.RLock()
@@ -680,7 +680,7 @@ class SessionRuntime:
         errors on a failed job with no response and the failed accepted jobs and
         their skipped dependencies stay inspectable.
         """
-        from orchestra.dispatcher import _record
+        from orchestra.dispatcher import record_response
 
         try:
             failed = self._queue.fail_unstarted(submission.run_id, self._parent_session)
@@ -689,7 +689,7 @@ class SessionRuntime:
         reason = f"failed: execution launch failed: {exc}"
         for job in failed:
             if job.status == "failed":
-                _record(self._state_dir, submission.run_id, job.job_id, reason, "")
+                record_response(self._state_dir, submission.run_id, job.job_id, reason, "")
 
     def _launch_worker(self, submission: Any) -> None:
         """Launch the independent dispatcher worker for an accepted run.
@@ -930,14 +930,16 @@ class SessionRuntime:
     # -- evaluation --------------------------------------------------------
 
     def request_evaluation(self) -> None:
-        """Wake the shared evaluator, coalescing a single queued follow-up.
+        """The entry point for evaluation: wake the evaluator, coalescing one follow-up.
 
-        At most one evaluation runs at a time; a request that arrives while one
-        is in progress schedules exactly one follow-up pass after it finishes.
-        Protected by ``_eval_lock`` so admission and observer threads cannot
-        race on evaluation state or run evaluate() concurrently. A closed
-        runtime never evaluates: an observer waking after ``close`` returns
-        without querying a queue the owner may already have closed.
+        Every event path uses this method; ``_evaluate`` is internal and is only
+        ever driven from here, so no caller can reach an evaluation pass outside
+        this gate. At most one evaluation runs at a time; a request that arrives
+        while one is in progress schedules exactly one follow-up pass after it
+        finishes. Protected by ``_eval_lock`` so admission and observer threads
+        cannot race on evaluation state or run ``_evaluate`` concurrently. A
+        closed runtime never evaluates: an observer waking after ``close``
+        returns without querying a queue the owner may already have closed.
         """
         with self._eval_lock:
             if self._closed:
@@ -948,7 +950,7 @@ class SessionRuntime:
             self._evaluating = True
         try:
             while True:
-                self.evaluate()
+                self._evaluate()
                 with self._eval_lock:
                     if not self._followup:
                         break
@@ -957,8 +959,11 @@ class SessionRuntime:
             with self._eval_lock:
                 self._evaluating = False
 
-    def evaluate(self) -> None:
+    def _evaluate(self) -> None:
         """Run one evaluation pass over the authoritative queue state.
+
+        Internal: driven only by ``request_evaluation``, which owns admission,
+        serialization, and coalescing.
 
         Reconcile confirmed-dead dispatchers in the existing safe scope, take
         the queue snapshot, emit status, prepare at most one report when ready,

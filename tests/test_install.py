@@ -10,8 +10,10 @@ from __future__ import annotations
 import json
 import os
 import shutil
+import socket
 import signal
 import subprocess
+import tempfile
 from collections.abc import Mapping
 from pathlib import Path
 
@@ -23,6 +25,7 @@ INSTALL_TIMEOUT_SECONDS = 600.0
 COMMAND_TIMEOUT_SECONDS = 60.0
 IGNORED_COPY_NAMES = (
     ".git",
+    ".codegraph",
     ".venv",
     "node_modules",
     "state",
@@ -198,6 +201,30 @@ def test_init_pi_refuses_overwrite_without_force(
     assert "already installed" in result.stderr
     assert (target / "index.ts").read_text(encoding="utf-8") == "// locally modified\n"
     assert marker.read_text(encoding="utf-8") == original
+
+
+def test_checkout_copy_survives_live_socket_in_ignored_runtime_dir(
+    tmp_path: Path,
+) -> None:
+    # The checkout fixture copies this working tree; a running CodeGraph daemon
+    # leaves a Unix socket under .codegraph, and copying that socket inode aborts
+    # the copy before any install command runs. AF_UNIX paths are capped at 104
+    # bytes, so the copied source tree sits directly under the system temp dir.
+    dest = tmp_path / "dest"
+    with tempfile.TemporaryDirectory(dir="/tmp", prefix="orchestra-sock-") as short:
+        source = Path(short) / "src"
+        (source / ".codegraph").mkdir(parents=True)
+        (source / "pyproject.toml").write_text("[project]\n", encoding="utf-8")
+        listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        try:
+            listener.bind(str(source / ".codegraph" / "daemon.sock"))
+            shutil.copytree(
+                source, dest, ignore=shutil.ignore_patterns(*IGNORED_COPY_NAMES)
+            )
+        finally:
+            listener.close()
+    assert (dest / "pyproject.toml").is_file()
+    assert not (dest / ".codegraph").exists()
 
 
 def test_init_pi_force_replaces_installation(

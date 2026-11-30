@@ -868,9 +868,6 @@ class _OrderHarness:
     def new_handle(self) -> Handle:
         return _Handle()
 
-    def request_wrap_up(self, handle: object) -> None:
-        return None
-
     def terminate(self, handle: object, reason: str | None = None) -> None:
         return None
 

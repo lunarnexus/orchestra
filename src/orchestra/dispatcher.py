@@ -31,7 +31,7 @@ from typing import Literal
 from orchestra.artifacts import Response, append, recall
 from orchestra.guidance import CANCEL_REASON_MARK
 from orchestra.harness import Budgets, CommandJob, Handle, Harness, HarnessError, Outcome
-from orchestra.queue import Job, JobQueue, Status, run_id_of
+from orchestra.queue import Job, JobQueue, Status
 
 # The dispatcher's success marker: the job's own returned text is the recorded
 # response, so the marker is only the body when a job returned nothing.
@@ -122,16 +122,6 @@ def _output_path(state_dir: Path | str, run_id: str, job_id: str) -> Path:
     return Path(state_dir) / "artifacts" / run_id / f"{job_id}.output"
 
 
-def output_path(state_dir: Path | str, job_id: str) -> Path:
-    """Path to one job's own captured-output file, located from its id alone.
-
-    A dependent reads an upstream job's actual returned text from this file, so
-    the answer is reachable from the job id whether or not it was small enough
-    to inline in the run record.
-    """
-    return _output_path(state_dir, run_id_of(job_id), job_id)
-
-
 def _failure_reason(outcome: Outcome) -> str:
     if outcome.reason:
         # Harness-owned diagnostic (budget wrap-up, rejected prompt): the real
@@ -212,7 +202,7 @@ def _transcript_body(output: str, error: str) -> str:
     return f"{output.rstrip(chr(10))}\n\n{_STDERR_HEADER}\n{error}"
 
 
-def _record(
+def record_response(
     state_dir: Path | str,
     run_id: str,
     job_id: str,
@@ -399,7 +389,7 @@ def _execute_job(
         argv = tuple(payloads.get(job.job_id, ()))
         if not argv:
             was_pending = _pending_ids(queue, run_id)
-            _record(state_dir, run_id, job.job_id, "failed: no command payload", "")
+            record_response(state_dir, run_id, job.job_id, "failed: no command payload", "")
             queue.complete_job(job.job_id, "failed")
             _emit(on_event, JobEvent(job.job_id, run_id, job.parent_session, "failed"))
             _emit_skipped(on_event, queue, run_id, was_pending)
@@ -414,7 +404,7 @@ def _execute_job(
         )
         reason = SUCCEEDED if outcome.success else _failure_reason(outcome)
         was_pending = _pending_ids(queue, run_id) if not outcome.success else set()
-        _record(state_dir, run_id, job.job_id, reason, outcome.output, outcome.error)
+        record_response(state_dir, run_id, job.job_id, reason, outcome.output, outcome.error)
         status: Literal["succeeded", "failed"] = "succeeded" if outcome.success else "failed"
         queue.complete_job(job.job_id, status)
         _emit(on_event, JobEvent(job.job_id, run_id, job.parent_session, status))
@@ -423,7 +413,7 @@ def _execute_job(
     except Exception as exc:  # noqa: BLE001 - worker must never die silently
         # Unexpected failure: record it and mark the job failed, never hang.
         with suppress(Exception):
-            _record(state_dir, run_id, job.job_id, f"failed: {exc}", "")
+            record_response(state_dir, run_id, job.job_id, f"failed: {exc}", "")
         was_pending = _pending_ids(queue, run_id)
         with suppress(Exception):
             queue.complete_job(job.job_id, "failed")

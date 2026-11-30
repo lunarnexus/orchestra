@@ -253,10 +253,10 @@ def test_session_consolidation_reports_mixed_success_and_cancellation(
 
     # Persist outcomes exactly as the dispatcher records them: one succeeded
     # run and one requested-stop cancellation.
-    from orchestra.dispatcher import _record
+    from orchestra.dispatcher import record_response
 
-    _record(state, "rok", ok.job_id, "succeeded", "ok work")
-    _record(state, "rstop", stopped.job_id, "failed: cancelled by request", "")
+    record_response(state, "rok", ok.job_id, "succeeded", "ok work")
+    record_response(state, "rstop", stopped.job_id, "failed: cancelled by request", "")
 
     session = assemble_session(queue, state, PROMPTS, SESSION, ["rok", "rstop"])
     assert session.category == "cancelled_by_request"

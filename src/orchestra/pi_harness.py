@@ -139,11 +139,6 @@ class PiHarness:
     def new_handle(self) -> Handle:
         return _PiRpcHandle()
 
-    def request_wrap_up(self, handle: Handle) -> None:
-        if not isinstance(handle, _PiRpcHandle):
-            raise HarnessError("wrap-up expects a PiHarness handle")
-        self._send_wrap_up(handle, "wrap-up requested")
-
     def terminate(self, handle: Handle, reason: str | None = None) -> None:
         if not isinstance(handle, _PiRpcHandle):
             raise HarnessError("terminate expects a PiHarness handle")

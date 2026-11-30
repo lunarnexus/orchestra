@@ -2,17 +2,26 @@
 
 Notable user-facing changes to Orchestra are recorded here.
 
-## Unreleased
+## v0.9.2
 
 ### Fixes
 
 - Distinguish user-requested cancellations from execution failures in consolidated reports, without suggesting corrective redispatch.
 - Preserve genuine failure reporting when cancelled and failed jobs appear together.
 - Preserve completed results when a stop request races with completion.
+- Reconcile execution groups whose leader exits during the ownership check: the status and creation-time reads share one guard, so a disappearance mid-check classifies the slot as already gone and an access denial classifies it as inaccessible. A zombie leader still short-circuits to gone before its creation time is read, so already-dead work is never signalled.
+- Ignore `.codegraph` when copying a checkout for installation, so a live CodeGraph socket no longer interrupts setup.
 
 ### Configuration
 
 - Custom `prompts.yaml` files must include `return_hint_cancelled_by_request`.
+
+### Improvements
+
+- Clarified module boundaries: entry points shared across modules are declared public (`StdinSource`, `record_response`), and `request_evaluation` is the sole entry to the session evaluator, with the evaluation pass itself internal.
+- Narrowed the harness contract to what the dispatcher drives: run work to completion and hard-terminate by handle. Cooperative budgets (soft timeout, turn limit) are documented as plugin-owned inside `execute`, and the dispatcher owns the hard timeout.
+- Removed an unused artifact-path helper and a stale package version constant; the version is declared in package metadata.
+- Added coverage for coalesced concurrent wakes, wakes after close, termination identity races, and checkout copying with a live socket present.
 
 ## v0.9.0
 

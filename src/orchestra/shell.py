@@ -1,10 +1,9 @@
 """Shell command harness plugin for Orchestra 2.
 
 Runs an external command as argv (never shell syntax) in its own process
-group via ``start_new_session=True``. ``terminate`` kills the whole group;
-``request_wrap_up`` is a no-op because commands cannot cooperate. The hard
-timeout is enforced inside ``execute``: on expiry the process group is
-killed and the outcome reports failure. ``soft_timeout`` and ``turn_limit``
+group via ``start_new_session=True``. ``terminate`` kills the whole group.
+The hard timeout is enforced inside ``execute``: on expiry the process group
+is killed and the outcome reports failure. ``soft_timeout`` and ``turn_limit``
 have no meaning for commands and are ignored.
 """
 
@@ -118,10 +117,6 @@ class ShellHarness:
     def new_handle(self) -> Handle:
         """Return a fresh handle the dispatcher can pass to execute."""
         return ShellHandle()
-
-    def request_wrap_up(self, handle: Handle) -> None:
-        """No-op: shell commands cannot cooperatively wrap up."""
-        assert isinstance(handle, ShellHandle)
 
     def terminate(self, handle: Handle, reason: str | None = None) -> None:
         """Hard-terminate the job's whole process group via the shared helper.

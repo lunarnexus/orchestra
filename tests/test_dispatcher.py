@@ -358,9 +358,6 @@ class _BadSetupHarness:
     def new_handle(self) -> Handle:
         return object()  # type: ignore[return-value]  # no __dict__: on_launch raises
 
-    def request_wrap_up(self, handle: Handle) -> None:
-        return None
-
     def terminate(self, handle: Handle, reason: str | None = None) -> None:
         return None
 

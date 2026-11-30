@@ -1,10 +1,11 @@
 """Shared harness plugin contract for Orchestra 2.
 
 One plugin per supported runtime implements this contract: run the assigned
-work, cooperatively ask it to wrap up, and hard-terminate it. The dispatcher
-owns budget clocks and decisions; plugins own launch, signaling, and kill
-mechanics. This module never reads configuration or the job queue; budgets
-arrive as arguments.
+work to completion and hard-terminate it on demand. The dispatcher owns the
+hard-timeout clock and cancellation, terminating a running job by handle;
+each plugin owns its cooperative budgets — the soft timeout and turn limit —
+steering the running work to wrap up from inside ``execute``. This module
+never reads configuration or the job queue; budgets arrive as arguments.
 """
 
 from __future__ import annotations
@@ -86,17 +87,16 @@ class Harness(Protocol):
         """Run the job to completion and return the outcome.
 
         ``handle`` lets the dispatcher hold execution state before the call
-        returns, so it can request wrap-up or terminate while the job runs.
+        returns, so it can terminate the job while it runs. Cooperative
+        budgets (``budgets.soft_timeout`` and ``budgets.turn_limit``) are
+        enforced by the harness inside ``execute``; the hard timeout is
+        enforced by the dispatcher calling ``terminate`` on this handle.
         Passing None has the plugin create its own handle.
         """
         ...
 
     def new_handle(self) -> Handle:
         """Return a fresh handle the dispatcher can pass to execute."""
-        ...
-
-    def request_wrap_up(self, handle: Handle) -> None:
-        """Cooperatively ask a running job to wrap up; no-op where meaningless."""
         ...
 
     def terminate(self, handle: Handle, reason: str | None = None) -> None:

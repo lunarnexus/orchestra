@@ -528,6 +528,37 @@ def test_connection_closed_after_stream_ends(tmp_path: Path) -> None:
     queue.close()
 
 
+def test_wake_after_close_never_touches_a_closed_queue(tmp_path: Path) -> None:
+    """Shutdown safety: a late observer wake is a no-op, never a use-after-close.
+
+    ``close`` guarantees an observer waking afterwards returns without querying
+    a queue the owner may already have closed. Asserted through the guarded
+    entry with the queue REALLY closed: an evaluation pass whose first action is
+    the queue read would raise ``sqlite3.ProgrammingError`` on the closed SQLite
+    handle, and a second wake proves the burst stays silent too.
+    """
+    _config_dir(tmp_path)
+    prompts = REAL_PROMPTS
+    queue = JobQueue(tmp_path / "state" / "queue.db")
+    queue.add_job(run_id="r1", parent_session=SESSION, role="builder", model="m1")
+    send = _RecordingSend()
+    rt = _runtime(queue, tmp_path, prompts=prompts, send=send)
+    rt.request_evaluation()
+    assert send.sent, "an open runtime evaluates and emits its status frame"
+
+    rt.close()
+    queue.close()
+    emitted_while_open = len(send.sent)
+
+    rt.request_evaluation()
+    rt.request_evaluation()
+
+    assert rt.closed is True
+    assert len(send.sent) == emitted_while_open, (
+        "a wake after close must neither read the closed queue nor emit a frame"
+    )
+
+
 # --- package transport entry: internal __session over real stdio ----------
 
 def test_session_transport_entry_serves_snapshot(
@@ -890,7 +921,7 @@ def test_status_push_is_running_only_meter(tmp_path: Path) -> None:
     send = _RecordingSend()
     rt = _runtime(queue, tmp_path, prompts=REAL_PROMPTS, send=send)
 
-    rt.evaluate()
+    rt.request_evaluation()
     frames = send.by_kind("status")
     assert frames, "evaluation emits a status push"
     text = frames[-1]["text"]
@@ -939,7 +970,7 @@ def test_status_frame_carries_native_ids_and_mode_text(tmp_path: Path) -> None:
     # role's configured harness is pi.
     job = queue.add_job(run_id="r1", parent_session=SESSION, role="builder", model="m1")
 
-    rt.evaluate()
+    rt.request_evaluation()
     frame = send.by_kind("status")[-1]
     # text running meter is unchanged (pending job -> no running meter).
     assert frame["text"] == "Orchestra: no running jobs"
@@ -972,7 +1003,7 @@ def test_status_frame_surfaces_baseline_for_accounting(tmp_path: Path) -> None:
     rt = _config_runtime(queue, tmp_path, send=send)
     assert "old" in queue.snapshot(SESSION).baseline_run_ids, "baseline still suppresses replay"
 
-    rt.evaluate()
+    rt.request_evaluation()
     frame = send.by_kind("status")[-1]
     # Baseline is never re-surfaced as a REPORT, yet its completed usage counts.
     assert frame["native_session_ids"] == ["orchestra-worker-old-1"]
@@ -989,7 +1020,7 @@ def test_status_frame_native_ids_empty_without_config(tmp_path: Path) -> None:
     send = _RecordingSend()
     rt = _runtime(queue, tmp_path, prompts=REAL_PROMPTS, send=send)  # no config
 
-    rt.evaluate()
+    rt.request_evaluation()
     frame = send.by_kind("status")[-1]
     assert frame["native_session_ids"] == []
     assert frame["mode_text"] == "(Orchestra: on)"
@@ -1136,11 +1167,11 @@ def test_concurrent_receipt_and_new_admission_yields_single_report(
 def test_snapshot_and_ack_cannot_reprepare_acknowledged_run(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """A native ack landing between evaluate()'s snapshot and its prepared-state
+    """A native ack landing between _evaluate()'s snapshot and its prepared-state
     decision must not let a stale 'ready' snapshot re-prepare a run the receipt
     already acknowledged/cleared (duplicate report).
 
-    Deterministic: the snapshot read for the SECOND evaluate pass acknowledges
+    Deterministic: the snapshot read for the SECOND _evaluate pass acknowledges
     the in-flight report from a SEPARATE thread. With the coherent snapshot+report
     lock, the ack cannot mutate report state inside that window, so the stale
     ready snapshot never re-prepares the acknowledged run. Without the shared
@@ -1207,4 +1238,59 @@ def test_snapshot_and_ack_cannot_reprepare_acknowledged_run(
     )
     assert queue.snapshot(SESSION).reported_run_ids == ("r1",)
     assert rt.prepared_report is None
+    queue.close()
+
+
+def test_wakes_during_a_pass_coalesce_to_one_follow_up(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Coalescing: wakes arriving while a pass is in flight add EXACTLY ONE
+    follow-up evaluation — never one pass per wake, never a second concurrent pass.
+
+    Deterministic rather than a timing guess: the in-progress pass is held on an
+    event so the burst provably arrives mid-evaluation, and the evaluation pass
+    count is the assertion (one held pass + one coalesced follow-up for four
+    concurrent wakes). The wakers are asserted to have returned, which is only
+    possible if none of them ran a pass of its own.
+    """
+    _config_dir(tmp_path)
+    queue = JobQueue(tmp_path / "state" / "queue.db")
+    queue.add_job(run_id="r1", parent_session=SESSION, role="builder", model="m1")
+    send = _RecordingSend()
+    rt = _runtime(queue, tmp_path, prompts=REAL_PROMPTS, send=send)
+
+    passes: list[int] = []
+    held = threading.Event()
+    release = threading.Event()
+    real_pass = rt._evaluate
+
+    def counted_pass() -> None:
+        passes.append(1)
+        if len(passes) == 1:
+            held.set()
+            assert release.wait(5.0), "test released the held first pass"
+        real_pass()
+
+    monkeypatch.setattr(rt, "_evaluate", counted_pass)
+
+    evaluator = threading.Thread(target=rt.request_evaluation, daemon=True)
+    evaluator.start()
+    assert held.wait(5.0), "the first evaluation pass is running"
+
+    wakers = [
+        threading.Thread(target=rt.request_evaluation, daemon=True) for _ in range(4)
+    ]
+    for waker in wakers:
+        waker.start()
+    for waker in wakers:
+        waker.join(5.0)
+        assert not waker.is_alive(), "a wake arriving mid-pass coalesces, it never evaluates"
+
+    release.set()
+    evaluator.join(5.0)
+    assert not evaluator.is_alive(), "the evaluator must reach a quiesced state"
+    assert len(passes) == 2, (
+        "four wakes admitted during one pass must yield exactly one coalesced "
+        f"follow-up pass; got {len(passes)} passes"
+    )
     queue.close()
