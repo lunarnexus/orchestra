@@ -78,7 +78,7 @@ def test_tool_info_returns_valid_json_with_required_keys(
 
     # status sub-keys
     assert set(info["status"].keys()) == {"label", "description", "params"}
-    assert set(info["status"]["params"].keys()) == {"action", "limit", "runId"}
+    assert set(info["status"]["params"].keys()) == {"action", "limit", "runId", "sessionId"}
 
     # command sub-keys
     assert set(info["command"].keys()) == {"description", "subcommands"}
@@ -99,7 +99,8 @@ def test_tool_info_returns_valid_json_with_required_keys(
 
     # actions
     assert isinstance(info["actions"], list)
-    assert sorted(info["actions"]) == ["doctor", "help", "history", "roles", "status", "stop"]
+    # The model-callable management actions plus the user-request-only live view.
+    assert sorted(info["actions"]) == ["doctor", "help", "history", "liveview", "roles", "status", "stop"]
 
 
 def test_tool_info_all_text_fields_non_empty(
@@ -121,6 +122,7 @@ def test_tool_info_all_text_fields_non_empty(
         info["status"]["params"]["action"],
         info["status"]["params"]["limit"],
         info["status"]["params"]["runId"],
+        info["status"]["params"]["sessionId"],
         info["command"]["description"],
     ]
     for field in text_fields:

@@ -281,6 +281,18 @@ def _worker_notifier(notify_fd: int | None) -> Callable[[JobEvent], None] | None
     core state. A closed reader (the connection is gone) surfaces as a write or
     flush error, which is swallowed here so a lost reader can NEVER stop healthy
     execution or its durable finalization.
+
+    Two frame kinds share this one channel. A lifecycle event writes the
+    existing ``{run_id, job_id, status}`` wake trigger. A native-identity event
+    (a :class:`JobEvent` carrying a confirmed native session id/file) writes a
+    self-describing ``{type: "session_identity", run_id, job_id,
+    native_session_id, native_session_file}`` frame instead, so the core session
+    observer can later hand the confirmed path to the live-view opener. The
+    notifier advertises ``wants_session_identity`` so the dispatcher only runs
+    the native query when this channel will actually carry the fact; it opts in
+    only when the runtime has ``liveview_enabled`` on (the confirmed native path
+    exists solely to auto-open a viewer), and stays out when the config cannot
+    be read so no per-job native query runs for a consumer that is absent.
     """
     if notify_fd is None or notify_fd < 0:
         return None
@@ -291,26 +303,40 @@ def _worker_notifier(notify_fd: int | None) -> Callable[[JobEvent], None] | None
         # aborting a healthy execution over a missing wake channel.
         return None
     stream_lock = threading.Lock()
+    # Opt-in for native-session-identity transport, gated on auto live-view.
+    # Fail-closed: an unreadable config means no live-view consumer, so no
+    # per-job native query is issued.
+    try:
+        wants_identity = load_orchestra_config().runtime.liveview_enabled
+    except Exception:  # noqa: BLE001 - no live-view consumer if config is unreadable
+        wants_identity = False
 
     def notify(event: JobEvent) -> None:
+        native_id = getattr(event, "native_session_id", None)
+        native_file = getattr(event, "native_session_file", None)
+        if native_id is not None or native_file is not None:
+            frame: dict[str, object] = {
+                "type": "session_identity",
+                "run_id": event.run_id,
+                "job_id": event.job_id,
+                "native_session_id": native_id,
+                "native_session_file": native_file,
+            }
+        else:
+            frame = {
+                "run_id": event.run_id,
+                "job_id": event.job_id,
+                "status": event.status,
+            }
         try:
             with stream_lock:
-                channel.write(
-                    json.dumps(
-                        {
-                            "run_id": event.run_id,
-                            "job_id": event.job_id,
-                            "status": event.status,
-                        },
-                        separators=(",", ":"),
-                    )
-                    + "\n"
-                )
+                channel.write(json.dumps(frame, separators=(",", ":")) + "\n")
                 channel.flush()
         except (OSError, ValueError):
             # A closed/broken reader never affects execution or durable record.
             return
 
+    notify.wants_session_identity = wants_identity  # type: ignore[attr-defined]
     return notify
 
 
@@ -727,6 +753,9 @@ Session operations:
   history --session-id ID [--limit N]   The last N completed runs for the session, newest first.
   stop --session-id ID --run-id RUN     Cancel an active run owned by the session.
   roles                                 List configured roles, models, and skills (read-only).
+  liveview --session-id ID              (session runtime) open a read-only live view of
+    one native subagent session in the caller's cmux pane. On-demand only, when the user
+    explicitly asks to view a session.
   session-return --session-id ID --run-id RUN [--run-id RUN ...]
     Assembles one consolidated return across the explicitly listed completed
     runs of the session. Assembly is blocked loudly while any job of the
@@ -871,6 +900,7 @@ ORCH_SUBCOMMANDS: tuple[str, ...] = (
     "history",
     "stop",
     "roles",
+    "liveview",
     "do",
 )
 
@@ -920,12 +950,15 @@ def _cmd_tool_info(args: argparse.Namespace) -> None:
                         "automatically. "
                         "Query session and global job status, list recent history, "
                         "cancel an active run, show help, run diagnostics, or "
-                        "list configured roles (read-only)."
+                        "list configured roles (read-only). Open a read-only live "
+                        "view of one native session only when the user explicitly "
+                        "asks to view it (action 'liveview' with its sessionId)."
                     ),
                     "params": {
                         "action": "Operation to perform.",
                         "limit": "Maximum number of history entries to return.",
                         "runId": "Run identifier for stop actions.",
+                        "sessionId": "Native session identifier for the live-view action.",
                     },
                 },
                 "command": {
@@ -935,7 +968,7 @@ def _cmd_tool_info(args: argparse.Namespace) -> None:
                     ),
                     "subcommands": list(ORCH_SUBCOMMANDS),
                 },
-                "actions": list(MANAGEMENT_HANDLERS),
+                "actions": list(MANAGEMENT_HANDLERS) + ["liveview"],
             },
             separators=(",", ":"),
         ),

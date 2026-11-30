@@ -72,6 +72,20 @@ class Handle(Protocol):
     after launch, before the child's first prompt. It is invoked as
     ``on_launch(pgid, child_start)`` where ``child_start`` is None when the
     identity could not be read.
+
+    ``on_session_identity`` is an optional callback the dispatcher attaches to
+    a handle (via attribute, duck-typed) only when an origin observer has opted
+    in to receiving the harness's native session identity for the running job.
+    A harness that can learn a native session id and its confirmed on-disk
+    session file reports them exactly once, after launch, by invoking
+    ``on_session_identity(native_session_id, native_session_file)``. It is a
+    native-identity report, NOT a readiness signal: ``native_session_file`` may
+    be None (the harness could not confirm a path) or may point at a file the
+    harness has not yet written to disk. A harness with no native session
+    concept, or one whose callback is unset, simply never invokes it. The
+    callback must never affect execution; the dispatcher suppresses its errors
+    at the call site. It is intentionally not a required protocol member so
+    harnesses without a native session (e.g. shell) need not declare it.
     """
 
     on_launch: Callable[[int, float | None], None] | None

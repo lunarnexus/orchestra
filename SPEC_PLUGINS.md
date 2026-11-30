@@ -22,6 +22,7 @@ Centralize reusable functionality in core. A plugin translates native inputs, co
 | Skills | Resolve configured skills and prepare instructions or explicit errors. | Apply prepared instructions using native system-instruction APIs at the required lifecycle points. |
 | Returns | Determine report eligibility, consolidate results and guidance, track pending reports and delivery acceptance. | Submit the prepared report to the originating native session and report actual native acceptance or failure. |
 | Usage display | Identify the relevant jobs/native execution sessions and provide authoritative mode/job information. | Retrieve native usage and model-pricing data and display the usage estimate alongside core status. |
+| Live view | Own open/close coordination policy, one-shot availability, created-viewer tracking, autoclose rules, and the concrete reason for any failure. | Resolve native render support and a session source, confirm the native session path as part of dispatch, supply the read-only foreground viewer command (which can wait for the saved file to appear), resolve the explicit caller to its exact pane, create/close only the created surface with configured focus, and present the on-demand result. |
 | Errors and setup checks | Validate shared configuration and core operations; prepare actionable diagnostics and failures. | Expose native installation/runtime problems and faithfully present core errors. |
 
 Plugins must not duplicate the queue, scheduler, report assembly, role policy, or orchestration state. Shared content and capability metadata have one owner in core/config. Native command syntax and rendering belong to the plugin.
@@ -100,6 +101,16 @@ Plugins must not duplicate the queue, scheduler, report assembly, role policy, o
 - Pi displays an estimate using the current main-session model's native pricing applied to subagent token usage. It is not a sum of the subagents' provider bills.
 - The displayed estimate reflects current native data rather than a plugin-maintained job or report cache.
 
+### 10. Subagent live view
+
+- A user can open a read-only live view of a running session's saved output in their exact cmux pane, and this is offered only when the user explicitly asks for it through `/orch liveview <session-id>` or `orch_status(action="liveview", sessionId=...)`.
+- Opening uses the native session path the plugin confirms as part of dispatch (one request/response to the runtime). Automatic opening may open on that confirmed path before the saved file exists, showing that it waits for session output and then following appended output once the file is written; the plugin adds no readiness callback, scheduler, retry, or poll. On-demand viewing of an arbitrary session fails fast when the source is unreadable.
+- The viewer shows saved history and follows appended messages and completed tool results within a few seconds, rendered by the harness's native components; it does not attach another agent or modify the source session.
+- The plugin resolves the caller from native context, never prompt text, never changes focus to recover, never reuses an occupied surface, and closes only the surface it created.
+- Automatic opening follows the core's configuration and availability; unavailable automatic viewing is reported once per attachment without failing dispatch, and viewer failures stay independent of job success, scheduling, verification, and delivery.
+- Closing a viewer never cancels execution.
+- User-requested (manual) live-view tabs are never subject to autoclose; only automatically opened viewers follow the core’s autoclose policy.
+
 ## Pi reference interface
 
 Pi exposes the shared functionality through these native controls:
@@ -114,8 +125,9 @@ Pi exposes the shared functionality through these native controls:
 | `/orch roles` | Read-only configured role listing. |
 | `/orch do [--role ROLE] [--task-label LABEL] <goal>` | Dispatch an assignment and show its acknowledgement. |
 | `/orch stop <run-id>` | Cancel an owned run and show the outcome. |
+| `/orch liveview <session-id>` | Open a read-only live view of that session in the caller's exact cmux pane, on explicit user request only. |
 | `orch_dispatch` | Model-callable assignment submission. |
-| `orch_status` | Model-callable help, diagnostics, status, history, roles, and owned-run cancellation. |
+| `orch_status` | Model-callable help, diagnostics, status, history, roles, live view (`action="liveview"` with a `sessionId`), and owned-run cancellation. |
 
 Pi renders command/output entries in the native transcript and exposes mode, running roles, and usage estimates below the editor. Native notifications surface usage and connection problems. Other hosts may choose different UI surfaces while retaining the shared outcomes and core responsibilities.
 

@@ -446,3 +446,73 @@ def test_catalog_without_orchestrator_has_empty_orchestrator_skills(
         directory / "agent-catalog.yaml", directory / "harnesses.yaml"
     )
     assert catalog.orchestrator_skills == ()
+
+
+# -- live view runtime booleans ----------------------------------------------
+
+LIVEVIEW_KEYS = (
+    "liveview_enabled",
+    "liveview_follow_focus",
+    "liveview_autoclose",
+    "liveview_autoclose_error",
+)
+
+
+def test_liveview_flags_parsed_from_explicit_fixture(
+    tmp_path: Path,
+) -> None:
+    """Explicit live-view booleans in the fixture surface on RuntimeConfig."""
+    directory = write_fixture(
+        tmp_path,
+        config_yaml=CONFIG_YAML.format(state_dir="state", mode="off")
+        + "liveview_enabled: true\n"
+        + "liveview_follow_focus: false\n"
+        + "liveview_autoclose: true\n"
+        + "liveview_autoclose_error: true\n",
+    )
+    runtime = load_runtime_config(directory / "config.yaml")
+    assert runtime.liveview_enabled is True
+    assert runtime.liveview_follow_focus is False
+    assert runtime.liveview_autoclose is True
+    assert runtime.liveview_autoclose_error is True
+
+
+def test_liveview_flags_are_independent_booleans(tmp_path: Path) -> None:
+    """Each flag is stored verbatim; one flag's value does not leak to another."""
+    directory = write_fixture(
+        tmp_path,
+        config_yaml=CONFIG_YAML.format(state_dir="state", mode="off")
+        + "liveview_enabled: false\n"
+        + "liveview_follow_focus: true\n"
+        + "liveview_autoclose: false\n"
+        + "liveview_autoclose_error: true\n",
+    )
+    runtime = load_runtime_config(directory / "config.yaml")
+    assert runtime.liveview_enabled is False
+    assert runtime.liveview_follow_focus is True
+    assert runtime.liveview_autoclose is False
+    assert runtime.liveview_autoclose_error is True
+
+
+@pytest.mark.parametrize("key", LIVEVIEW_KEYS)
+def test_liveview_flags_reject_non_bool(tmp_path: Path, key: str) -> None:
+    """Each live-view flag must be a real YAML boolean, not a coercible value."""
+    directory = write_fixture(
+        tmp_path,
+        config_yaml=CONFIG_YAML.format(state_dir="state", mode="off")
+        + f'{key}: "yes"\n',
+    )
+    with pytest.raises(ConfigError, match=key):
+        load_runtime_config(directory / "config.yaml")
+
+
+@pytest.mark.parametrize("key", LIVEVIEW_KEYS)
+def test_liveview_flags_reject_int_as_bool(tmp_path: Path, key: str) -> None:
+    """An integer (e.g. 1) is rejected so only strict booleans parse."""
+    directory = write_fixture(
+        tmp_path,
+        config_yaml=CONFIG_YAML.format(state_dir="state", mode="off")
+        + f"{key}: 1\n",
+    )
+    with pytest.raises(ConfigError, match=key):
+        load_runtime_config(directory / "config.yaml")

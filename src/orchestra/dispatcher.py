@@ -59,12 +59,22 @@ class JobEvent:
     state that is not yet real. The event carries the originating session,
     run, and job identity plus the new status; it is fully generic, with no
     role-specific handling.
+
+    ``native_session_id``/``native_session_file`` are an additive, optional
+    native-session identity the harness confirms while a job runs. They are
+    populated only on a native-identity event and only when an origin observer
+    opted in; a normal lifecycle event leaves both None. They report the
+    harness's own native session id and its confirmed on-disk file (which may
+    not exist yet), never a readiness signal, and never a change to the durable
+    ``status`` state model.
     """
 
     job_id: str
     run_id: str
     session_id: str
     status: Status
+    native_session_id: str | None = None
+    native_session_file: str | None = None
 
 
 def _emit(
@@ -376,6 +386,33 @@ def _execute_job(
         # than silently killing this worker and leaving the job stuck in
         # "running" forever. See the never-die-never-hang invariant below.
         handle.on_launch = _register
+        # Opt in: transport the harness's confirmed native session identity to
+        # the origin observer over the SAME worker channel. Only wired when the
+        # supplied channel callback advertises ``wants_session_identity`` (the
+        # core session's worker notifier does; the inline dispatch stdout
+        # callback does not), so no native query runs for callers that never
+        # consume it. The callback rides the generic event channel and never
+        # affects execution (``_emit`` suppresses its errors).
+        if on_event is not None and getattr(on_event, "wants_session_identity", False):
+
+            def _forward_identity(
+                native_id: str, native_file: str | None
+            ) -> None:
+                _emit(
+                    on_event,
+                    JobEvent(
+                        job.job_id,
+                        run_id,
+                        job.parent_session,
+                        "running",
+                        native_session_id=native_id,
+                        native_session_file=native_file,
+                    ),
+                )
+
+            # ``on_session_identity`` is intentionally not a Handle protocol
+            # member (shell has no native session), so it is attached by name.
+            setattr(handle, "on_session_identity", _forward_identity)  # noqa: B010
         with state.cond:
             state.handles[job.job_id] = handle
         if job.hard_timeout is not None:

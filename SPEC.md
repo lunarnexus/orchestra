@@ -31,9 +31,10 @@ Manual operations and automatic follow-ups use the same core submission process.
 Core provides the following shared functionality to plugins:
 - Authoritative help content, supported-capability/command metadata, tool descriptions, and argument/role choices. Plugins render help and translate this metadata into native discovery and completion.
 - Setup diagnostics and actionable validation errors.
-- Active-job status and completed-job history, with an optional history limit.
+- Active-job status and completed-job history, with an optional history limit; active work is labeled for humans as `Dispatched`, a display-only label that does not change the authoritative queue state or lifecycle events.
 - Role listing; the model-callable role listing is read-only.
 - Cancellation of an active job owned by the current session.
+- Read-only live viewing of a session's saved output, opened only on an explicit user request (see *Subagent live view*).
 - Session modes: off and on. With the tools enabled, configured role skills are available to dispatched subagents; if the orchestrator role has a configured skill, it is injected for the orchestrator session.
 
 Plugins invoke these core capabilities rather than implementing their own role/configuration policy, history queries, status calculations, or mode state. Core owns validation and any supported persistence; the plugin owns native input and presentation.
@@ -151,6 +152,21 @@ Parse and expose runtime configuration, prompt/guidance text, workflow definitio
 
 - Configuration determines automatic behavior, context passing, SPSI requirements, and configured limits.
 - The catalog supplies roles and agent/harness selections, including an explicit default role and enabled, disabled, or automation-only role modes. Each role supplies a `dispatch_hint`: its agent-facing capabilities, boundaries, and response expectations, rendered into the assignment prompt in place of a separately appended generic return format.
+
+### Subagent live view
+
+A core `LiveView` coordinator owns the shared policy for read-only live viewing of a session's saved output. It keeps configuration, one-shot availability, the open path used by both automatic and user-requested viewing, created-viewer tracking, and terminal-outcome closure together. The coordinator contains no harness-specific rendering and no cmux commands; those live behind two small adapter contracts so the same policy can drive any harness.
+
+- **Renderer adapter (harness):** reports live-view render support, resolves a native session to a readable saved source (tolerating one that is not readable yet), and supplies the read-only foreground viewer command that follows saved messages and completed tool results.
+- **Presentation adapter (cmux):** performs one bounded, read-only control check that resolves the explicit caller to its exact pane, creates one fresh surface in that pane with the configured focus, and closes only a surface the coordinator created (tracked by its stable identity). It never reuses an occupied surface, changes focus to recover, classifies the transport, retries, or falls back to a focused surface.
+
+Availability is evaluated once per originating attachment: renderer support plus a working presentation-control check. Unavailable means no open is attempted, automatic opening reports once per attachment rather than per job, and requested opening returns the concrete reason immediately. Later operation failures are reported truthfully and stay independent of job execution.
+
+As part of dispatch, the harness confirms the subagent's native session source path through a single request/response to the runtime rather than a new lifecycle mechanism. Automatic opening uses that confirmed path and runs the child as a foreground viewer process; the coordinator may open the viewer before the saved file exists, in which case the viewer shows that it is waiting for session output and its existing follower renders appended messages and completed tool results once the file is written. The same session is never opened twice, and no separate readiness callback, scheduler, retry, or poll loop is added. On-demand viewing of an arbitrary session stays fail-fast: a missing or unreadable source is reported immediately rather than opened as a waiting viewer.
+
+Autoclose applies only to viewers opened automatically as part of dispatch; a user-requested (manual) viewer is never subject to autoclose regardless of `liveview_autoclose` or `liveview_autoclose_error`. Autoclose is further bounded to created-surface ownership and to the connected originating session; closing a viewer never cancels execution and there is no cross-restart autoclose guarantee. `liveview_autoclose` is the master switch: when unset nothing autocloses, including errors regardless of `liveview_autoclose_error`; when set, successful outcomes close and a non-success closes only if `liveview_autoclose_error` is also set.
+
+On-demand viewing is invoked through the shared core operation and presented by plugins as `orch_status(action="liveview", sessionId=...)` and `/orch liveview <session-id>`, used only when the user explicitly asks. It remains available even when automatic opening is disabled and supports arbitrary supported local sessions. Automatic opening, when enabled, opens once for each actually started subagent (including automatic verifiers, not queued or shell-command jobs). Shipped defaults are `liveview_enabled: true`, `liveview_follow_focus: true`, `liveview_autoclose: false`, and `liveview_autoclose_error: false`; these four keys parse as strict top-level booleans in the runtime config and remain editable.
 
 ## Program flow
 

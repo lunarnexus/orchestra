@@ -75,7 +75,7 @@ interface UiCtx {
 /** Fixed contract returned by `python3 -m orchestra tool-info` (registration only). */
 interface ToolInfo {
   dispatch: { label: string; description: string; params: { goal: string; additionalContext: string; role: string; taskLabel: string } };
-  status: { label: string; description: string; params: { action: string; limit: string; runId: string } };
+  status: { label: string; description: string; params: { action: string; limit: string; runId: string; sessionId: string } };
   command: { description: string; subcommands: string[] };
   actions: string[];
 }
@@ -863,9 +863,10 @@ export default async function orchestraExtension(pi: ExtensionAPI) {
       action: StringEnum(toolInfo.actions as [string, ...string[]], { description: toolInfo.status.params.action }),
       limit: Type.Optional(Type.Number({ description: toolInfo.status.params.limit })),
       runId: Type.Optional(Type.String({ description: toolInfo.status.params.runId })),
+      sessionId: Type.Optional(Type.String({ description: toolInfo.status.params.sessionId ?? "Native session identifier for the live-view action." })),
     }),
     async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
-      const typed = params as { action?: string; limit?: number; runId?: string };
+      const typed = params as { action?: string; limit?: number; runId?: string; sessionId?: string };
       const connection = conn;
       const action = typeof typed.action === "string" ? typed.action : "";
       if (!connection || connection.isClosed) {
@@ -962,6 +963,16 @@ export default async function orchestraExtension(pi: ExtensionAPI) {
           return;
         }
         await run("stop", { runId });
+        return;
+      }
+      if (subcommand === "liveview") {
+        // On-demand read-only view of one native session (user-request-only).
+        const sessionId = rest[0];
+        if (!sessionId) {
+          emitOutput(ui, "Usage: /orch liveview <session-id>", "warning");
+          return;
+        }
+        await run("liveview", { sessionId });
         return;
       }
       if (subcommand === "do") {

@@ -1,0 +1,282 @@
+"""Core LiveView coordinator for read-only subagent session viewing.
+
+One coordinator owns LiveView policy: configuration, one-shot availability,
+the shared open path used by both automatic and user-requested viewing,
+created-viewer tracking, and terminal-outcome closure. It contains no harness
+imports and no cmux commands; native session discovery/rendering and cmux tab
+operations live behind the two small adapter Protocols below, so the same
+core policy can drive any harness.
+
+The coordinator never opens a viewer for an unreadable source and never opens
+the same session twice. Whether to *attempt* an open is decided by the caller
+(the core session): ``automatic_open_enabled`` gates only automatic opening,
+while user-requested viewing uses the same :meth:`LiveView.open_for` regardless
+of that setting. ``open_for`` enforces the no-empty-viewer rule itself.
+
+Autoclose closure is evaluated only for a session whose viewer this
+coordinator actually created, so it is bounded to created-surface ownership and
+to the connected originating session that constructed the coordinator.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from enum import Enum
+from pathlib import Path
+from typing import Protocol
+
+
+class AutocloseDecision(Enum):
+    """Outcome of an autoclose policy evaluation for one finished job."""
+
+    CLOSE = "close"
+    KEEP = "keep"
+
+
+@dataclass(frozen=True)
+class LiveViewSettings:
+    """The four LiveView settings as parsed configuration values.
+
+    Supplied by config parsing (a separate module); the coordinator stores them
+    verbatim so behavior tests pass explicit values instead of pinning any
+    shipped default. ``enabled`` gates automatic opening only; ``follow_focus``
+    is applied at open; ``autoclose`` is the master closure switch and
+    ``autoclose_error`` narrows which non-success outcomes it also closes (see
+    :meth:`LiveView.autoclose_decision` for the full truth table).
+    """
+
+    enabled: bool
+    follow_focus: bool
+    autoclose: bool
+    autoclose_error: bool
+
+
+@dataclass(frozen=True)
+class CallerContext:
+    """Native caller identity for the requesting session, never prompt text.
+
+    A harness resolves these from runtime context (e.g. cmux workspace and
+    surface ids). They are passed to the presentation adapter so it can target
+    the caller's exact pane rather than whatever surface happens to be focused.
+    """
+
+    workspace: str
+    surface: str
+
+
+@dataclass(frozen=True)
+class ViewerHandle:
+    """Identity of one viewer surface this coordinator created.
+
+    ``surface_id`` is the created surface's stable identity (its UUID). Closure
+    is restricted to this exact identity so an occupied or renumbered surface is
+    never closed by mistake.
+    """
+
+    session_id: str
+    surface_id: str
+    pane: str
+
+
+@dataclass(frozen=True)
+class OpenResult:
+    """Result of one open attempt through the shared open path."""
+
+    opened: bool
+    handle: ViewerHandle | None
+    reason: str
+
+
+class RendererAdapter(Protocol):
+    """Harness-side contract: native session discovery and read-only rendering.
+
+    ``resolve_source`` tolerates a session whose saved source is not readable
+    yet and returns ``None`` with a reason in that case, so the coordinator can
+    refuse to open an empty viewer. ``viewer_command`` returns the argv (data,
+    never shell text) that launches a foreground read-only viewer following the
+    given saved source.
+    """
+
+    def available(self) -> tuple[bool, str]:
+        """Return (True, "") when this harness can render a live view, else
+        (False, reason)."""
+        ...
+
+    def resolve_source(self, session_id: str) -> tuple[Path | None, str]:
+        """Return (path, "") when the native session source is readable now,
+        else (None, reason) including 'not readable yet'."""
+        ...
+
+    def viewer_command(self, source: Path, *, wait: bool = False) -> tuple[str, ...]:
+        """Return the foreground viewer argv that follows ``source`` read-only.
+
+        ``wait`` is the coordinator's generic intent that the confirmed source
+        may not exist yet on disk (the automatic-opening path, where a subagent
+        confirms its log before its first message flushes). The renderer decides
+        how to express that intent — for example a flag that makes the
+        foreground viewer announce a wait and follow the path on creation, or no
+        change at all. It carries no harness- or presentation-specific knowledge;
+        the coordinator only states whether the path is confirmed-not-yet-created.
+        """
+        ...
+
+
+class PresentationAdapter(Protocol):
+    """Presentation-side contract (cmux): caller resolution and tab operations.
+
+    ``probe`` performs one bounded, read-only control check that resolves the
+    explicit caller to its pane; it never opens a tab, changes focus, classifies
+    the transport, retries, or falls back to a focused surface. ``open`` creates
+    one fresh surface in that exact pane running ``command`` with the requested
+    focus and returns the created surface identity. ``close`` closes only the
+    handle's exact surface identity.
+    """
+
+    def probe(self, caller: CallerContext) -> tuple[bool, str]:
+        """Return (True, pane_ref) when control works and the caller's pane is
+        resolved, else (False, reason)."""
+        ...
+
+    def open(
+        self, pane: str, command: tuple[str, ...], follow_focus: bool
+    ) -> tuple[ViewerHandle | None, str]:
+        """Create one fresh surface in ``pane`` running ``command``; return
+        (handle, "") on success, else (None, reason)."""
+        ...
+
+    def close(self, handle: ViewerHandle) -> tuple[bool, str]:
+        """Close exactly the handle's surface identity; return (ok, reason)."""
+        ...
+
+
+class LiveView:
+    """Single coordinator for LiveView policy over two adapters."""
+
+    def __init__(
+        self,
+        settings: LiveViewSettings,
+        renderer: RendererAdapter,
+        presentation: PresentationAdapter,
+        caller: CallerContext,
+    ) -> None:
+        self._settings = settings
+        self._renderer = renderer
+        self._presentation = presentation
+        self._caller = caller
+        self._availability: tuple[bool, str] | None = None
+        self._pane: str | None = None
+        self._handles: dict[str, ViewerHandle] = {}
+
+    @property
+    def automatic_open_enabled(self) -> bool:
+        """Whether automatic opening is allowed; user-requested viewing ignores
+        this and always uses :meth:`open_for`."""
+        return self._settings.enabled
+
+    def availability(self) -> tuple[bool, str]:
+        """Return (available, reason_or_pane) for this attachment.
+
+        Computed once and cached: the renderer support check runs first, then
+        one bounded presentation ``probe``. A later open failure is reported by
+        :meth:`open_for`, never by mutating this cached result.
+        """
+        if self._availability is not None:
+            return self._availability
+        renderer_ok, renderer_reason = self._renderer.available()
+        if not renderer_ok:
+            self._availability = (False, renderer_reason)
+            return self._availability
+        probe_ok, probe_detail = self._presentation.probe(self._caller)
+        if not probe_ok:
+            self._availability = (False, probe_detail)
+            return self._availability
+        self._pane = probe_detail
+        self._availability = (True, "live view available")
+        return self._availability
+
+    def open_for(
+        self, session_id: str, *, confirmed_source: Path | None = None
+    ) -> OpenResult:
+        """Open one viewer for ``session_id`` through the shared open path.
+
+        ``confirmed_source`` is a session source path the native runtime has
+        already confirmed for this session (supplied only by the trusted
+        runtime transport during integration, never selected from prompt text).
+        When given, the viewer opens for that exact path even if the file has
+        not been created yet: the foreground viewer shows a waiting message and
+        follows the path once it appears. This is the automatic-opening path,
+        where a subagent may confirm its log before its first message flushes.
+
+        Without ``confirmed_source`` (the arbitrary on-demand path) the native
+        source is resolved fail-fast; an unreadable source returns without
+        opening so no empty viewer is launched.
+
+        Returns without opening when LiveView is unavailable or when the
+        session already has a tracked viewer (idempotent). On success the
+        created handle is tracked for terminal-outcome closure.
+        """
+        available, detail = self.availability()
+        if not available:
+            return OpenResult(False, None, detail)
+        existing = self._handles.get(session_id)
+        if existing is not None:
+            return OpenResult(True, existing, "already open")
+        if confirmed_source is not None:
+            source = confirmed_source
+        else:
+            resolved, source_reason = self._renderer.resolve_source(session_id)
+            if resolved is None:
+                return OpenResult(False, None, f"source not readable: {source_reason}")
+            source = resolved
+        command = self._renderer.viewer_command(source, wait=confirmed_source is not None)
+        assert self._pane is not None  # set by a successful availability()
+        handle, open_reason = self._presentation.open(
+            self._pane, command, self._settings.follow_focus
+        )
+        if handle is None:
+            return OpenResult(False, None, f"open failed: {open_reason}")
+        self._handles[session_id] = handle
+        return OpenResult(True, handle, "opened")
+
+    def autoclose_decision(self, success: bool) -> AutocloseDecision:
+        """Decide whether a finished job's viewer should close.
+
+        ``autoclose`` is the master switch. The full truth table:
+
+        === autoclose === autoclose_error === success === outcome ===
+        false             (any)             any         KEEP
+        true              (any)             true        CLOSE
+        true              false             false       KEEP
+        true              true              false       CLOSE
+
+        So with autoclose disabled nothing ever closes, regardless of
+        ``autoclose_error``; with it enabled every success closes and
+        ``autoclose_error`` selects whether non-success outcomes also close or
+        stay open for human inspection.
+        """
+        if not self._settings.autoclose:
+            return AutocloseDecision.KEEP
+        if success or self._settings.autoclose_error:
+            return AutocloseDecision.CLOSE
+        return AutocloseDecision.KEEP
+
+    def on_terminal(self, session_id: str, status: str) -> AutocloseDecision | None:
+        """Evaluate and perform autoclose closure for a finished job.
+
+        Acts only when a viewer was created for ``session_id`` (created-surface
+        ownership), so a job whose viewer was never opened triggers no policy
+        evaluation and closes nothing. ``success`` is True only for the
+        authoritative ``"succeeded"`` status; every other terminal status is a
+        non-success. Returns ``None`` when no viewer is tracked.
+        """
+        if session_id not in self._handles:
+            return None
+        decision = self.autoclose_decision(status == "succeeded")
+        if decision is AutocloseDecision.CLOSE:
+            handle = self._handles.pop(session_id)
+            self._presentation.close(handle)
+        return decision
+
+    def tracked_sessions(self) -> tuple[str, ...]:
+        """Sessions with a viewer this coordinator created and still tracks."""
+        return tuple(self._handles)

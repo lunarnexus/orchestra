@@ -23,10 +23,12 @@ import json
 import os
 import queue as queue_mod
 import re
+import shutil
 import subprocess
 import threading
 import time
 from collections.abc import Callable, Mapping
+from contextlib import suppress
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import IO
@@ -43,6 +45,23 @@ BUDGET_TURN_REASON = "budget wrap-up (turn limit)"
 
 _TRANSCRIPT_ATTEMPTS = 10
 _TRANSCRIPT_RETRY_SECONDS = 0.2
+
+# Correlated id for the single, after-launch ``get_state`` request that
+# confirms the native Pi session identity (id + on-disk file). One bounded,
+# opportunistic round-trip: it is issued only when a session-identity consumer
+# is wired, sent AFTER the prompt so it never delays prompt submission, and its
+# reply is captured inside the existing event-read loop (no separate blocking
+# read, no polling, no retry). The reply is a native-identity fact, never a
+# readiness signal and never part of the job's returned text.
+_SESSION_IDENTITY_REQ_ID = "state-1"
+
+# Public import specifiers the bundled viewer resolves at load (its real Pi
+# component/rendering dependencies). ``available()`` verifies these resolve
+# through ``node`` rather than trusting that ``node`` and the file alone imply
+# the renderer can load. Bare specifiers are extracted from the viewer source;
+# this set is only the documented intent of that extraction.
+_VIEWER_PROBE_TIMEOUT_SECONDS = 15.0
+_SAFE_IMPORT_SPEC = re.compile(r"^[A-Za-z0-9@._/-]+$")
 
 # Pi prints this informational notice to stderr the first time a worker
 # session id is used. It is expected startup behavior, never a job failure,
@@ -95,6 +114,10 @@ class _PiRpcHandle:
         self.terminated = False
         self.note = JobExecutionNote()
         self.on_launch: Callable[[int, float | None], None] | None = None
+        # Set by the dispatcher only when an origin observer opted in; the
+        # harness reports the confirmed native session identity once through
+        # it. See the Handle contract in orchestra.harness.
+        self.on_session_identity: Callable[[str, str | None], None] | None = None
 
 
 class PiHarness:
@@ -199,6 +222,15 @@ class PiHarness:
         ).start()
 
         self._send(process, {"id": "prompt-1", "type": "prompt", "message": prompt})
+        # Confirm the native session identity once, AFTER the prompt is sent so
+        # prompt submission is never delayed by the query. Only issued when an
+        # origin observer wired the callback (auto live-view on-demand). The
+        # reply is correlated by id and captured in the read loop below, so the
+        # job never blocks waiting for it; if it never arrives the job is
+        # unaffected (a live-view concern, not a job failure).
+        if rpc_handle.on_session_identity is not None:
+            self._send(process, {"id": _SESSION_IDENTITY_REQ_ID, "type": "get_state"})
+        session_identity_reported = False
 
         turns = 0
         settled = False
@@ -239,6 +271,24 @@ class PiHarness:
                         accepted = bool(event.get("success"))
                         if not accepted:
                             prompt_error = str(event.get("error", "prompt rejected"))
+                    elif event.get("id") == _SESSION_IDENTITY_REQ_ID:
+                        # Correlated native-identity reply; report it once. A
+                        # missing/malformed reply or a false ``success`` is
+                        # simply no identity (later: a live-view warning), never
+                        # a job failure. Never touches the returned text.
+                        if not session_identity_reported and event.get("success"):
+                            data = event.get("data")
+                            if isinstance(data, dict):
+                                native_id = data.get("sessionId")
+                                native_file = data.get("sessionFile")
+                                if isinstance(native_id, str):
+                                    session_identity_reported = True
+                                    with suppress(Exception):
+                                        assert rpc_handle.on_session_identity is not None
+                                        rpc_handle.on_session_identity(
+                                            native_id,
+                                            native_file if isinstance(native_file, str) else None,
+                                        )
                     elif event.get("command") == "get_last_assistant_text":
                         data = event.get("data")
                         if isinstance(data, dict):
@@ -373,17 +423,158 @@ def worker_session_id(job_id: str) -> str:
     return "orchestra-worker-" + job_id.replace(":", "-")
 
 
-def _find_transcript(worker_session_id: str) -> Path | None:
+def _session_root() -> Path | None:
+    """The native Pi session directory, or None when it does not exist.
+
+    Resolved from the same environment variables the harness launch uses, so
+    transcript discovery and live-view source resolution share one definition.
+    """
     agent_dir = os.environ.get("PI_CODING_AGENT_DIR", str(Path.home() / ".pi" / "agent"))
-    session_root = Path(os.environ.get("PI_CODING_AGENT_SESSION_DIR", str(Path(agent_dir) / "sessions")))
-    if not session_root.is_dir():
+    session_root = Path(
+        os.environ.get(
+            "PI_CODING_AGENT_SESSION_DIR", str(Path(agent_dir) / "sessions")
+        )
+    )
+    return session_root if session_root.is_dir() else None
+
+
+def _session_source_matches(session_id: str) -> list[Path]:
+    """One bounded, single-pass listing of saved sources for ``session_id``.
+
+    Matches the ``*_<session_id>.jsonl`` Pi session-file naming (shared by
+    worker and arbitrary sessions). Performs a single glob with no sleep, so it
+    is safe for the fail-fast live-view resolver; the transcript finder loops
+    over this helper for its own retry budget.
+    """
+    root = _session_root()
+    if root is None:
+        return []
+    return list(root.rglob(f"*_{session_id}.jsonl"))
+
+
+def _find_transcript(worker_session_id: str) -> Path | None:
+    # An absent session root can never gain a match by waiting: return at once
+    # instead of spending the whole retry budget polling a non-existent dir
+    # (transcript discovery is best-effort, e.g. when live sessions are disabled).
+    if _session_root() is None:
         return None
     for _ in range(_TRANSCRIPT_ATTEMPTS):
-        matches = list(session_root.rglob(f"*_{worker_session_id}.jsonl"))
+        matches = _session_source_matches(worker_session_id)
         if matches:
             return max(matches, key=lambda path: path.stat().st_mtime)
         time.sleep(_TRANSCRIPT_RETRY_SECONDS)
     return None
+
+
+def _default_viewer_path() -> Path:
+    """Absolute path to the bundled Pi LiveView viewer script.
+
+    Derived from this module's location (``src/orchestra/pi_harness.py`` ->
+    repo root) so the viewer ships with the checkout without any config.
+    """
+    return Path(__file__).resolve().parents[2] / "extensions" / "pi" / "liveview" / "viewer.mjs"
+
+
+def _renderer_public_imports(viewer_path: Path) -> list[str]:
+    """Bare public import specifiers the viewer resolves at load.
+
+    Extracts the ``from "<spec>"`` package names the renderer imports to render
+    (its real Pi component dependencies), dropping relative (``.``/``/``) and
+    Node-builtin (``node:``) specifiers. Used so ``available()`` proves the
+    renderer's actual public imports resolve, not merely that ``node`` and the
+    file are present. Returns a de-duplicated, order-stable list.
+    """
+    try:
+        source = viewer_path.read_text(encoding="utf-8")
+    except OSError:
+        return []
+    specs: list[str] = []
+    for match in re.finditer(r"""from\s+["']([^"']+)["']""", source):
+        spec = match.group(1)
+        if spec.startswith((".", "/", "node:")):
+            continue
+        if spec not in specs:
+            specs.append(spec)
+    return specs
+
+
+class PiLiveViewRenderer:
+    """Pi implementation of the live-view ``RendererAdapter`` contract.
+
+    ``available`` verifies the actual renderer prerequisites: a ``node`` runtime,
+    the bundled viewer script, and that the viewer's real public Pi imports
+    resolve through ``node`` (a one-shot, bounded, output-free module-resolution
+    probe run from the viewer's own directory). ``resolve_source`` reports an
+    existing readable saved session immediately and never waits, retries, or
+    polls for a source to be created. ``viewer_command`` returns the foreground
+    read-only viewer argv as data (never a shell string), so it is passed to the
+    presentation adapter safely.
+    """
+
+    def __init__(self, *, viewer_path: Path | None = None, node: str = "node") -> None:
+        self._viewer = viewer_path or _default_viewer_path()
+        self._node = node
+
+    def available(self) -> tuple[bool, str]:
+        if shutil.which(self._node) is None:
+            return (False, "node runtime is not available for the live-view renderer")
+        if not self._viewer.is_file():
+            return (False, f"live-view viewer script not found: {self._viewer}")
+        return self._public_imports_resolve()
+
+    def _public_imports_resolve(self) -> tuple[bool, str]:
+        """Probe that the viewer's public Pi imports resolve via ``node``.
+
+        One bounded, non-blocking, output-discarding resolution check issued
+        from the viewer's directory (so Node's module resolution matches how the
+        viewer itself loads). A probe failure (missing dependency, timeout, or
+        unspawnable runtime) reports unavailable with a reason; the captured
+        child output is never surfaced, so it cannot leak into a job response.
+        """
+        specs = _renderer_public_imports(self._viewer)
+        safe = [spec for spec in specs if _SAFE_IMPORT_SPEC.match(spec)]
+        if len(safe) != len(specs):
+            return (False, "live-view viewer imports cannot be safely resolved")
+        if not safe:
+            # The viewer imports no bare public packages to resolve; the earlier
+            # runtime-and-file checks are the whole precondition.
+            return (True, "")
+        probe = ";".join(f"import.meta.resolve({spec!r})" for spec in safe)
+        try:
+            completed = subprocess.run(
+                [self._node, "--input-type=module", "-e", probe],
+                cwd=self._viewer.parent,
+                capture_output=True,
+                text=True,
+                timeout=_VIEWER_PROBE_TIMEOUT_SECONDS,
+                check=False,  # the return code is the verdict; never raise
+            )
+        except (OSError, subprocess.TimeoutExpired):
+            return (False, "live-view renderer dependency probe could not complete")
+        if completed.returncode != 0:
+            return (
+                False,
+                "live-view renderer dependencies are not installed for the viewer",
+            )
+        return (True, "")
+
+    def resolve_source(self, session_id: str) -> tuple[Path | None, str]:
+        matches = _session_source_matches(session_id)
+        if not matches:
+            return (None, f"no saved session source found for {session_id!r}")
+        source = max(matches, key=lambda path: path.stat().st_mtime)
+        if not source.is_file():
+            return (None, f"session source is not a readable file: {source}")
+        return (source, "")
+
+    def viewer_command(self, source: Path, *, wait: bool = False) -> tuple[str, ...]:
+        # ``wait`` comes from the coordinator's generic confirmed-not-yet-created
+        # intent (the automatic path). The Pi viewer expresses it as ``--wait``:
+        # it announces "Waiting for session output" and follows the path until
+        # the subagent creates the log. The arbitrary on-demand path never sets
+        # it, so a missing source still fails fast (no waiting tab).
+        argv = (self._node, str(self._viewer), str(source))
+        return argv + ("--wait",) if wait else argv
 
 
 def _pump(stream: IO[str] | None, lines: queue_mod.Queue[tuple[str, str] | None]) -> None:
