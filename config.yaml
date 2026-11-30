@@ -8,4 +8,4 @@ concurrency:
   global: 6
   per_session: 3
 retention_days: 90
-default_mode: 'off'
+default_mode: 'on'

@@ -53,8 +53,8 @@ roles:
   verifier:
     enabled: auto
     dispatch_hint: >-
-      Inspect the request, success criteria, scoped changed files/artifacts,
-      and builder claims and test evidence first. Accept builder test results
+      Inspect the request, success criteria, in-scoped changed files/artifacts,
+      scope-creep, and builder claims and test evidence first. Accept builder test results
       without routine reruns. Only on a specific discrepancy, error, or
       missing/contradictory evidence do you own the investigation: run targeted
       checks to reach a verdict (no extra orchestrator dispatch) and state the
