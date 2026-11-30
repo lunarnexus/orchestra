@@ -10,25 +10,26 @@ subagent models, not to assume that every task benefits from more agents.
 
 ## Benefits and drawbacks
 
+Be aware, through a LOT of testing and benchmarks, I've found that orchestration is not always the best choice.  Small tasks sometimes don't benefit from orchestration, it just adds overhead.  If you are running fully local inference, orchestration only helps with parallelism, and then only on long complex tasks.
+
+The best scenario for orchestration is running a frontier model as the orchestrator, and offloading the chump work to your local inference server.  
+
+All design and features are actually tested and benchmarked to prevent gimicky or unhelpful functionality.  See https://github.com/lunarnexus/orchestra-bench for my terribly unfriendly, but functional and accurate benchmark suite.  
+
 **Benefits**
 
-- **Main-session context preservation:** offload detailed work and bring back
-  concise handoffs instead of filling the main session with every intermediate step.
-- **Specialized model roles:** choose different models and instructions for
-  building, research, review, and verification.
-- **Background execution:** dispatch independent work in parallel and keep
-  working in the main session; results return automatically.
+- **Main-session context preservation:** offload work instead of filling the main session context with tool calls and unimportant details.
+- **Specialized model roles:** especially with local models, most have strengths and weaknesses, use specialized, fast or thorough models in specific roles.
+- **Background execution:** dispatch work and keep chatting in the main session, dispatch parallel subagents if you have the capacity.  
 - **SPSI (System Prompt Skill Injection):** configured Orchestra skills are
-  injected into the system prompt each turn rather than stored as conversation
-  messages that can be compacted away.
-- **RPH (Return Prompt Hints):** configured guidance accompanies returned results
-  to suggest the next step without forcing the subagent's response into a rigid schema.
+  injected into the system prompt area each turn rather than stored as conversation context that gets compacted away and diluted.  Easily removed from the passed context if pass_parent_context=true.
+- **RPH (Return Prompt Hints):** a modified version of prompt chaining that provides guidance and guardrails with returned subagent results.
 
 **Drawbacks**
 
-- Orchestration can spend more total tokens and time. Offloading to cheaper or
-  local models is where the cost argument makes the most sense.
-- Handoffs and coordination add overhead; small tasks may be better done directly.
+- For short tasks, the main session token savings can be minimal (or negative).  Orchestration benefits are seen with long complex tasks.
+- Orchestration adds overhead, which means more total tokens and total time unless your workload allows lots of parallelization.  
+- Though your main session savings can be up to 80%, the total tokens spent locally can be 10x more, depending on the capabilities of your local model.
 - More agents do not guarantee better results. Model selection, assignment
   quality, and available parallel capacity affect whether delegation pays off.
 
@@ -41,7 +42,7 @@ Requires Python 3.11+ and [Pi](https://pi.dev) with a configured model provider.
 2. Install the Pi extension from the checkout:
 
    ```bash
-   ./orchestra init pi
+   ./orchestra init pi [--force]
    ```
 
    This prepares the checkout's Python environment and installs the extension.
@@ -52,9 +53,22 @@ Requires Python 3.11+ and [Pi](https://pi.dev) with a configured model provider.
    ```text
    /orch on
    /orch doctor
-   /orch do tell me a haiku
+   "Dispatch [optional role name] to tell me a haiku"
    ```
+   Also
+   ```
+   /orch status
+   /orch do
+   /orch history
+   /orch off
 
-Or ask the main-session model to dispatch an assignment. Use `/orch status` to
-see active work, `/orch history` for completed runs, and `/orch off` to disable
-Orchestra for the session.
+4. If you encountered any issues, check:
+  agent-catalog.yaml for agent or role configuration
+  config.yaml for orchestra defaults and system config
+  harnesses.yaml for harnes configuration
+
+## Optional features
+
+Orchestra is stil in early development and many features are tested and benchmarked (See orchestra-bench).
+
+Most or all optional features can be turned on or off in config.yaml.  Only features found through testing to have a measurable benefit are enabled by default.
