@@ -12,6 +12,8 @@ import { spawn } from "node:child_process";
 import { appendFileSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { initTheme, getMarkdownTheme } from "@earendil-works/pi-coding-agent";
+import { visibleWidth } from "@earendil-works/pi-tui";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 
@@ -115,6 +117,51 @@ test("renders saved user, assistant, tool-call and tool-result with native compo
   rmSync(root, { recursive: true, force: true });
 });
 
+test("uses Pi's configured theme for native message and tool styling", (t) => {
+  const { root, path } = sessionPath();
+  const previousAgentDir = process.env.PI_CODING_AGENT_DIR;
+  process.env.PI_CODING_AGENT_DIR = root;
+  // Keep both global and project settings inside the disposable fixture.
+  writeFileSync(path, readFileSync(path, "utf8").replace('"cwd":"/tmp"', `"cwd":${JSON.stringify(root)}`));
+  t.after(() => {
+    if (previousAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
+    else process.env.PI_CODING_AGENT_DIR = previousAgentDir;
+    rmSync(root, { recursive: true, force: true });
+  });
+  const outputs = [];
+  for (const theme of ["dark", "light"]) {
+    writeFileSync(join(root, "settings.json"), JSON.stringify({ theme }));
+    initTheme(theme);
+    const expected = renderItems(contextMessages(parseSessionFile(path)), {
+      width: 80, outputPad: 1, markdownTheme: getMarkdownTheme(),
+    });
+    const actual = renderSession(path, { width: 80 }).lines;
+    assert.deepEqual(actual, expected, `matches native ${theme} theme, including ANSI styling`);
+    outputs.push(actual);
+  }
+  assert.notDeepEqual(outputs[0], outputs[1], "changing the configured theme changes rendered styling");
+});
+
+test("uses the current terminal width and respects an explicit width override", (t) => {
+  const { root, path } = sessionPath();
+  const descriptor = Object.getOwnPropertyDescriptor(process.stdout, "columns");
+  t.after(() => {
+    if (descriptor) Object.defineProperty(process.stdout, "columns", descriptor);
+    else delete process.stdout.columns;
+    rmSync(root, { recursive: true, force: true });
+  });
+  for (const width of [42, 78]) {
+    Object.defineProperty(process.stdout, "columns", { configurable: true, value: width });
+    const actual = renderSession(path).lines;
+    assert.deepEqual(actual, renderSession(path, { width }).lines);
+    assert.ok(actual.every((line) => visibleWidth(line) <= width), "native rendering fits the pane");
+    assert.ok(actual.some((line) => visibleWidth(line) === width), "message panels fill the pane");
+    const override = renderSession(path, { width: 60 }).lines;
+    assert.ok(override.every((line) => visibleWidth(line) <= 60));
+    assert.ok(override.some((line) => visibleWidth(line) === 60), "explicit width overrides terminal width");
+  }
+});
+
 test("follows appended saved messages", () => {
   const { root, path } = sessionPath();
   const before = renderSession(path);
@@ -183,6 +230,33 @@ test("tailToPrint re-emits the full render when an earlier line changed", () => 
   const now = ["U", "A", "TC1 -> result", "NEXT"];
   assert.deepEqual(tailToPrint(prev, now), now);
 });
+
+for (const [status, label] of [["succeeded", "Completed successfully"], ["failed", "Failed"], ["cancelled", "Cancelled"]]) {
+test(`foreground frames the session and renders ${status} without modifying the log`, async () => {
+  const { root, path } = sessionPath();
+  const statusFile = join(root, "viewer-status.json");
+  writeFileSync(statusFile, JSON.stringify({ session_id: "native-session-1", role: "intern", status: "following" }));
+  const bytes = readFileSync(path);
+  const { child, getOut } = spawnViewer([path, `--status-file=${statusFile}`]);
+  try {
+    assert.ok(await waitFor(() => plainStr(getOut()).includes("TOOLRESULT_MARKER")));
+    const initial = plainStr(getOut());
+    assert.ok(getOut().startsWith("\x1b[2J\x1b[H"), "clears the startup shell command");
+    assert.match(initial, /Orchestra Live View.*intern/);
+    assert.match(initial, /native-session-1/);
+    assert.ok(!initial.includes(label), "no completion inferred from the final saved message");
+    writeFileSync(statusFile, JSON.stringify({ session_id: "native-session-1", role: "intern", status }));
+    assert.ok(await waitFor(() => plainStr(getOut()).includes(label)));
+    assert.equal(alive(child), true, "completion retains the viewer");
+    assert.deepEqual(readFileSync(path), bytes, "no lifecycle data is written into the source session");
+    assert.equal(plainStr(getOut()).split("TOOLRESULT_MARKER").length - 1, 1, "footer does not duplicate transcript");
+  } finally {
+    await terminate(child);
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+}
 
 // --- foreground waiting mode (confirmed source whose file may not exist yet) ---
 

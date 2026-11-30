@@ -49,7 +49,9 @@ class FakeRenderer:
     def resolve_source(self, session_id: str) -> tuple[Path | None, str]:
         return self.resolve_result
 
-    def viewer_command(self, source: Path, *, wait: bool = False) -> tuple[str, ...]:
+    def viewer_command(
+        self, source: Path, *, wait: bool = False, status_file: Path | None = None
+    ) -> tuple[str, ...]:
         argv = ("node", "viewer.mjs", str(source))
         return (argv + ("--wait",)) if wait else argv
 

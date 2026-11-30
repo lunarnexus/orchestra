@@ -65,6 +65,7 @@ class FakeRenderer:
         self.resolved_source = resolved_source
         self.command_for: list[Path] = []
         self.wait_for: list[bool] = []
+        self.status_files: list[Path] = []
 
     def available(self) -> tuple[bool, str]:
         return (self.available_flag, self.reason)
@@ -75,9 +76,13 @@ class FakeRenderer:
         # On-demand path: report nothing readable so a missing source fails fast.
         return (None, f"no saved session source found for {session_id!r}")
 
-    def viewer_command(self, source: Path, *, wait: bool = False) -> tuple[str, ...]:
+    def viewer_command(
+        self, source: Path, *, wait: bool = False, status_file: Path | None = None
+    ) -> tuple[str, ...]:
         self.command_for.append(source)
         self.wait_for.append(wait)
+        if status_file is not None:
+            self.status_files.append(status_file)
         argv = ("node", "viewer.mjs", str(source))
         return (argv + ("--wait",)) if wait else argv
 
@@ -516,3 +521,32 @@ def _default_viewer() -> Path:
     from orchestra.pi_harness import _default_viewer_path
 
     return _default_viewer_path()
+
+
+@pytest.mark.parametrize("outcome", ["succeeded", "failed", "cancelled"])
+def test_connected_terminal_publishes_display_status(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, outcome: str
+) -> None:
+    from orchestra.dispatcher import record_response
+    from orchestra.guidance import CANCEL_REASON_MARK
+
+    h = Harness(tmp_path, monkeypatch)
+    job = h.add_job()
+    h.identity(job)
+    path = h.renderer.status_files[0]
+    initial = json.loads(path.read_text())
+    assert initial["role"] == "builder"
+    assert initial["status"] == "following"
+    if outcome == "cancelled":
+        record_response(h.config.runtime.state_dir, RUN, job, CANCEL_REASON_MARK, "")
+    h.finish(job, "succeeded" if outcome == "succeeded" else "failed")
+    assert json.loads(path.read_text())["status"] == outcome
+    assert h.presentation.closed == []
+
+
+def test_pi_viewer_command_passes_status_path_as_data() -> None:
+    from orchestra.pi_harness import PiLiveViewRenderer
+
+    path = Path("/tmp/viewer status ; $(not-a-command).json")
+    command = PiLiveViewRenderer().viewer_command(Path("/tmp/session.jsonl"), status_file=path)
+    assert command[-1] == f"--status-file={path}"

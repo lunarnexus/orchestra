@@ -92,7 +92,9 @@ class FakeRenderer:
         # arbitrary-source branch is never exercised here; keep it fail-fast.
         return (None, f"no saved source for {session_id!r}")
 
-    def viewer_command(self, source: Path, *, wait: bool = False) -> tuple[str, ...]:
+    def viewer_command(
+        self, source: Path, *, wait: bool = False, status_file: Path | None = None
+    ) -> tuple[str, ...]:
         self.command_for.append(source)
         self.wait_for.append(wait)
         argv = ("node", "viewer.mjs", str(source))

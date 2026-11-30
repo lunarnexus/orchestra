@@ -8,6 +8,7 @@ configuration defaults.
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
 
 import pytest
@@ -37,6 +38,7 @@ class FakeRenderer:
         self.available_calls = 0
         self.command_for: list[Path] = []
         self.wait_for: list[bool] = []
+        self.status_files: list[Path] = []
 
     def available(self) -> tuple[bool, str]:
         self.available_calls += 1
@@ -45,7 +47,11 @@ class FakeRenderer:
     def resolve_source(self, session_id: str) -> tuple[Path | None, str]:
         return (self._source, self._source_reason)
 
-    def viewer_command(self, source: Path, *, wait: bool = False) -> tuple[str, ...]:
+    def viewer_command(
+        self, source: Path, *, wait: bool = False, status_file: Path | None = None
+    ) -> tuple[str, ...]:
+        if status_file is not None:
+            self.status_files.append(status_file)
         self.command_for.append(source)
         self.wait_for.append(wait)
         return ("viewer", str(source))
@@ -371,3 +377,16 @@ def test_on_terminal_closes_only_the_finished_session() -> None:
     view.on_terminal("builder:1", "succeeded")
     assert pres.closed == [b]  # only the finished builder closes
     assert view.tracked_sessions() == ("verifier:1",)  # verifier viewer untouched
+
+
+@pytest.mark.parametrize("status", ["succeeded", "failed", "cancelled"])
+def test_core_publishes_viewer_identity_and_terminal_outcome(status: str) -> None:
+    renderer = FakeRenderer()
+    view = _view(renderer=renderer)
+    view.open_for("native-session-1", role="intern")
+    path = renderer.status_files[0]
+    assert json.loads(path.read_text()) == {
+        "session_id": "native-session-1", "role": "intern", "status": "following"
+    }
+    assert view.on_terminal("native-session-1", status) is AutocloseDecision.KEEP
+    assert json.loads(path.read_text())["status"] == status

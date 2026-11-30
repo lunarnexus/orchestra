@@ -27,18 +27,20 @@
 
 import { readFileSync } from "node:fs";
 import { statSync } from "node:fs";
+import { basename } from "node:path";
 
 import {
   AssistantMessageComponent,
   ToolExecutionComponent,
   UserMessageComponent,
+  SettingsManager,
   buildContextEntries,
   initTheme,
   getMarkdownTheme,
   parseSessionEntries,
   sessionEntryToContextMessages,
 } from "@earendil-works/pi-coding-agent";
-import { Container } from "@earendil-works/pi-tui";
+import { Container, Text } from "@earendil-works/pi-tui";
 
 const DEFAULT_WIDTH = 100;
 const DEFAULT_OUTPUT_PAD = 1;
@@ -82,14 +84,14 @@ export function contextMessages(entries) {
  * the tail that grew since the last render).
  */
 export function renderSession(path, options = {}) {
-  const width = options.width ?? DEFAULT_WIDTH;
+  const width = options.width ?? process.stdout.columns ?? DEFAULT_WIDTH;
   const outputPad = options.outputPad ?? DEFAULT_OUTPUT_PAD;
-  initTheme();
-  const markdownTheme = getMarkdownTheme();
   const entries = parseSessionFile(path);
   let cwd = ".";
   const header = entries.find((entry) => entry.type === "session");
   if (header && typeof header.cwd === "string") cwd = header.cwd;
+  initTheme(SettingsManager.create(cwd).getTheme());
+  const markdownTheme = getMarkdownTheme();
   return {
     cwd,
     lines: renderItems(contextMessages(entries), { width, outputPad, markdownTheme }),
@@ -205,36 +207,68 @@ function isReadable(path) {
   }
 }
 
-// Render the source once and print the delta versus the lines already on
-// screen. Returns the full current render so the next poll compares against it.
-function followOnce(path, prev, options) {
-  const { lines } = renderSession(path, options);
-  const out = tailToPrint(prev, lines);
-  if (out.length) process.stdout.write(out.join("\n") + "\n");
-  return lines;
+function readStatus(path) {
+  if (!path) return undefined;
+  try {
+    return JSON.parse(readFileSync(path, "utf8"));
+  } catch {
+    return undefined;
+  }
 }
+
+function printFrame(text, width) {
+  const theme = getMarkdownTheme();
+  const lines = [theme.hr("─".repeat(width)), ...new Text(theme.heading(text), 1, 0).render(width), theme.hr("─".repeat(width)), ""];
+  process.stdout.write(lines.join("\n") + "\n");
+}
+
+const TERMINAL_LABELS = {
+  succeeded: "Completed successfully",
+  failed: "Failed",
+  cancelled: "Cancelled",
+  skipped: "Skipped",
+};
 
 // Foreground follow loop. In waiting mode a not-yet-created file is expected:
 // announce once and keep following until it appears, then render and follow
 // appended entries. Without waiting mode a missing source fails fast. Read-only;
 // stays foreground after the subagent finishes until the surface is closed.
-function runFollower(path, options, { wait = false } = {}) {
+function runFollower(path, options, { wait = false, statusFile } = {}) {
   let prev = [];
   let announcedWaiting = false;
+  let framed = false;
+  let outcome;
+  let state;
+  process.stdout.write("\x1b[2J\x1b[H");
+  initTheme(SettingsManager.create(process.cwd()).getTheme());
   const tick = () => {
-    if (!isReadable(path)) {
-      if (!wait) fail(`session source is not readable: ${path}`);
-      if (!announcedWaiting) {
+    state = readStatus(statusFile) ?? state;
+    const width = options.width ?? process.stdout.columns ?? DEFAULT_WIDTH;
+    const readable = isReadable(path);
+    if (!readable && !wait) fail(`session source is not readable: ${path}`);
+    try {
+      // Render first so the header uses the session's configured Pi theme too.
+      const lines = readable ? renderSession(path, options).lines : [];
+      if (!framed) {
+        const role = state?.role ? ` · ${state.role}` : "";
+        const id = (state?.session_id ?? basename(path, ".jsonl")).replace(/^orchestra-worker-/, "").slice(0, 24);
+        printFrame(`Orchestra Live View${role}\nSession: ${id}`, width);
+        framed = true;
+      }
+      if (!readable && !announcedWaiting) {
         process.stdout.write(WAITING_MESSAGE + "\n");
         announcedWaiting = true;
       }
-      return;
-    }
-    try {
-      prev = followOnce(path, prev, options);
+      const out = tailToPrint(prev, lines);
+      if (out.length) process.stdout.write(out.join("\n") + "\n");
+      prev = lines;
+      const label = TERMINAL_LABELS[state?.status];
+      if (label && outcome !== state.status) {
+        printFrame(label, width);
+        outcome = state.status;
+      }
     } catch {
-      // Transient read error mid-follow (e.g. a partial append); retry next
-      // tick without exiting — the file is append-only and will complete.
+      // A partial append may be readable on the next follower tick.
     }
   };
   tick(); // initial render, waiting announcement, or fail-fast
@@ -250,17 +284,19 @@ function runFollower(path, options, { wait = false } = {}) {
 function parseArgs(argv) {
   const source = argv.find((a) => !a.startsWith("-"));
   const widthArg = argv.find((a) => a.startsWith("--width="));
-  const width = widthArg ? Number.parseInt(widthArg.split("=")[1], 10) : DEFAULT_WIDTH;
+  const width = widthArg ? Number.parseInt(widthArg.split("=")[1], 10) : undefined;
   const wait = argv.includes("--wait");
+  const statusFile = argv.find((a) => a.startsWith("--status-file="))?.slice("--status-file=".length);
   return {
     source,
-    options: { width: Number.isFinite(width) ? width : DEFAULT_WIDTH },
+    options: { width: Number.isFinite(width) ? width : undefined },
     wait,
+    statusFile,
   };
 }
 
 if (import.meta.url === `file://${process.argv[1]}`) {
-  const { source, options, wait } = parseArgs(process.argv.slice(2));
+  const { source, options, wait, statusFile } = parseArgs(process.argv.slice(2));
   if (!source) fail("usage: viewer.mjs <session.jsonl> [--wait]");
-  runFollower(source, options, { wait });
+  runFollower(source, options, { wait, statusFile });
 }

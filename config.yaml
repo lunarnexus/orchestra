@@ -11,7 +11,7 @@ retention_days: 90
 default_mode: 'on'
 # Live view: auto-open a read-only subagent tab on dispatch, follow focus to it,
 # and autoclose on terminal outcome. autoclose_error keeps error tabs open.
-liveview_enabled: true
+liveview_enabled: false
 liveview_follow_focus: true
 liveview_autoclose: false
 liveview_autoclose_error: false

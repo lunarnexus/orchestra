@@ -20,9 +20,11 @@ to the connected originating session that constructed the coordinator.
 
 from __future__ import annotations
 
+import json
 from dataclasses import dataclass
 from enum import Enum
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from typing import Protocol
 
 
@@ -107,7 +109,9 @@ class RendererAdapter(Protocol):
         else (None, reason) including 'not readable yet'."""
         ...
 
-    def viewer_command(self, source: Path, *, wait: bool = False) -> tuple[str, ...]:
+    def viewer_command(
+        self, source: Path, *, wait: bool = False, status_file: Path | None = None
+    ) -> tuple[str, ...]:
         """Return the foreground viewer argv that follows ``source`` read-only.
 
         ``wait`` is the coordinator's generic intent that the confirmed source
@@ -166,6 +170,9 @@ class LiveView:
         self._availability: tuple[bool, str] | None = None
         self._pane: str | None = None
         self._handles: dict[str, ViewerHandle] = {}
+        self._status_dir: TemporaryDirectory[str] | None = None
+        self._status_files: dict[str, Path] = {}
+        self._states: dict[str, dict[str, str]] = {}
 
     @property
     def automatic_open_enabled(self) -> bool:
@@ -195,7 +202,7 @@ class LiveView:
         return self._availability
 
     def open_for(
-        self, session_id: str, *, confirmed_source: Path | None = None
+        self, session_id: str, *, confirmed_source: Path | None = None, role: str = ""
     ) -> OpenResult:
         """Open one viewer for ``session_id`` through the shared open path.
 
@@ -228,7 +235,10 @@ class LiveView:
             if resolved is None:
                 return OpenResult(False, None, f"source not readable: {source_reason}")
             source = resolved
-        command = self._renderer.viewer_command(source, wait=confirmed_source is not None)
+        status_file = self._publish_status(session_id, "following", role=role)
+        command = self._renderer.viewer_command(
+            source, wait=confirmed_source is not None, status_file=status_file
+        )
         assert self._pane is not None  # set by a successful availability()
         handle, open_reason = self._presentation.open(
             self._pane, command, self._settings.follow_focus
@@ -237,6 +247,21 @@ class LiveView:
             return OpenResult(False, None, f"open failed: {open_reason}")
         self._handles[session_id] = handle
         return OpenResult(True, handle, "opened")
+
+    def _publish_status(self, session_id: str, status: str, *, role: str = "") -> Path:
+        """Publish core-owned display facts separately from the native transcript."""
+        if self._status_dir is None:
+            self._status_dir = TemporaryDirectory(prefix="orchestra-liveview-")
+        if session_id not in self._status_files:
+            self._status_files[session_id] = Path(self._status_dir.name) / f"{len(self._status_files)}.json"
+            self._states[session_id] = {"session_id": session_id, "role": role}
+        state = self._states[session_id]
+        state["status"] = status
+        path = self._status_files[session_id]
+        pending = path.with_suffix(".tmp")
+        pending.write_text(json.dumps(state), encoding="utf-8")
+        pending.replace(path)
+        return path
 
     def autoclose_decision(self, success: bool) -> AutocloseDecision:
         """Decide whether a finished job's viewer should close.
@@ -271,6 +296,7 @@ class LiveView:
         """
         if session_id not in self._handles:
             return None
+        self._publish_status(session_id, status)
         decision = self.autoclose_decision(status == "succeeded")
         if decision is AutocloseDecision.CLOSE:
             handle = self._handles.pop(session_id)

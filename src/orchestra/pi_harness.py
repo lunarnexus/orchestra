@@ -567,14 +567,20 @@ class PiLiveViewRenderer:
             return (None, f"session source is not a readable file: {source}")
         return (source, "")
 
-    def viewer_command(self, source: Path, *, wait: bool = False) -> tuple[str, ...]:
+    def viewer_command(
+        self, source: Path, *, wait: bool = False, status_file: Path | None = None
+    ) -> tuple[str, ...]:
         # ``wait`` comes from the coordinator's generic confirmed-not-yet-created
         # intent (the automatic path). The Pi viewer expresses it as ``--wait``:
         # it announces "Waiting for session output" and follows the path until
         # the subagent creates the log. The arbitrary on-demand path never sets
         # it, so a missing source still fails fast (no waiting tab).
-        argv = (self._node, str(self._viewer), str(source))
-        return argv + ("--wait",) if wait else argv
+        argv: tuple[str, ...] = (self._node, str(self._viewer), str(source))
+        if wait:
+            argv += ("--wait",)
+        if status_file is not None:
+            argv += (f"--status-file={status_file}",)
+        return argv
 
 
 def _pump(stream: IO[str] | None, lines: queue_mod.Queue[tuple[str, str] | None]) -> None:

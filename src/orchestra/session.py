@@ -55,7 +55,10 @@ from pathlib import Path
 from typing import Any
 
 from orchestra import reconcile, results
+from orchestra.artifacts import ArtifactsError
 from orchestra.config import OrchestraConfig
+from orchestra.dispatcher import recorded_reasons
+from orchestra.guidance import CANCEL_REASON_MARK
 from orchestra.queue import JobQueue
 from orchestra.status import render_running_meter, render_status, running_role_counts
 from orchestra.status import status as status_query
@@ -713,7 +716,7 @@ class SessionRuntime:
                 return
             if not isinstance(native_file, str) or not native_file:
                 return  # no confirmed path from the native runtime: no empty tab
-            result = view.open_for(native_id, confirmed_source=Path(native_file))
+            result = view.open_for(native_id, confirmed_source=Path(native_file), role=job.role)
             if not result.opened:
                 return  # a no-tab condition is a live-view concern, never a job failure
             self._liveview_native[job_id] = native_id
@@ -725,9 +728,21 @@ class SessionRuntime:
                 # The job finished between the liveness check and the open; settle
                 # the viewer now under the authoritative terminal status.
                 try:
-                    view.on_terminal(native_id, str(current.status))
+                    view.on_terminal(native_id, self._liveview_outcome(job_id, str(current.status)))
                 finally:
                     self._liveview_native.pop(job_id, None)
+
+    def _liveview_outcome(self, job_id: str, status: str) -> str:
+        """Translate persisted cancellation evidence for display, not job state."""
+        if status == "failed":
+            job = self._queue.get_job(job_id)
+            try:
+                reason = recorded_reasons(self._state_dir, job.run_id).get(job_id, "")
+            except ArtifactsError:
+                return status  # no cancellation evidence: preserve the authoritative failure
+            if CANCEL_REASON_MARK in reason:
+                return "cancelled"
+        return status
 
     def _collect_terminal_closures(self, snap: Any) -> list[tuple[str, str, str]]:
         """Pop owned, now-terminal viewers from the mapping (under eval lock).
@@ -754,14 +769,14 @@ class SessionRuntime:
         A cmux close failure is visible but never changes the job's persisted
         outcome. No view action runs once the originating session has closed.
         """
-        for _job_id, native_id, status in closures:
+        for job_id, native_id, status in closures:
             if self._closed:
                 return
             with self._liveview_lock:
                 if self._closed or self._liveview is None:
                     return
                 try:
-                    self._liveview.on_terminal(native_id, status)
+                    self._liveview.on_terminal(native_id, self._liveview_outcome(job_id, status))
                 except Exception as exc:  # noqa: BLE001 - a tab close never changes job outcome
                     print(
                         f"orchestra live view close warning (job {status}): {exc}",
