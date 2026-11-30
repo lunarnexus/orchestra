@@ -1,0 +1,130 @@
+# Orchestra Plugin Specification
+
+## Purpose and scope
+
+Define the features and user-visible outcomes a harness integration must provide. Different harnesses may use different APIs, commands, tools, and UI surfaces to accomplish the same functionality.
+
+`SPEC.md` defines core functionality and guarantees. This document defines the plugin side of those contracts, native presentation, and acceptance criteria. It does not transfer core functionality into plugins.
+
+## Responsibility boundaries
+
+Centralize reusable functionality in core. A plugin translates native inputs, context, events, and execution into the shared contracts, and presents core-produced results through its host.
+
+| Feature | Core responsibility | Plugin responsibility |
+| --- | --- | --- |
+| Discovery and help | Own supported capabilities, command metadata, role descriptions, help content, and validation. | Register native controls/tools, expose completion using core metadata, and present readable help. |
+| Modes | Own enabled/disabled state and the resulting instructions and capabilities. | Expose native mode controls and apply core-directed tool availability and instruction changes. |
+| Dispatch | Validate assignments, resolve roles, prepare context/artifacts, submit jobs, schedule dependencies, and prepare acknowledgement/guidance. | Obtain native session identity, translate assignment inputs, capture requested native context, and present acknowledgement. |
+| Execution | Select eligible jobs, enforce budgets and hard timeouts, record outcomes, and resolve dependent work. | Launch through the harness API, observe completion, signal budget interventions, terminate owned execution when instructed, and provide native execution identity and transcripts. |
+| Status and history | Query authoritative session-owned/global state and prepare status/history results and running-role information. | Present those results through native commands, notifications, or status surfaces. |
+| Cancellation | Validate ownership, coordinate termination, and record outcomes. | Translate cancellation input and perform harness-native termination when instructed. |
+| Configuration and roles | Own configuration access, role selection, validation, and supported persistence operations. | Expose supported operations through native controls; collect inputs and present results. |
+| Skills | Resolve configured skills and prepare instructions or explicit errors. | Apply prepared instructions using native system-instruction APIs at the required lifecycle points. |
+| Returns | Determine report eligibility, consolidate results and guidance, track pending reports and delivery acceptance. | Submit the prepared report to the originating native session and report actual native acceptance or failure. |
+| Usage display | Identify the relevant jobs/native execution sessions and provide authoritative mode/job information. | Retrieve native usage and model-pricing data and display the usage estimate alongside core status. |
+| Errors and setup checks | Validate shared configuration and core operations; prepare actionable diagnostics and failures. | Expose native installation/runtime problems and faithfully present core errors. |
+
+Plugins must not duplicate the queue, scheduler, report assembly, role policy, or orchestration state. Shared content and capability metadata have one owner in core/config. Native command syntax and rendering belong to the plugin.
+
+## Required user-facing outcomes
+
+### 1. Discovery, help, and completion
+
+- Users can discover Orchestra's supported controls and obtain useful help.
+- The model can discover supported Orchestra tools, their arguments, role choices, and return expectations through native tool metadata.
+- Help and available choices come from core rather than a separate plugin-maintained definition.
+- Where the host supports command completion, the Orchestra entry command and its supported subcommands complete using core metadata. Completion must preserve an already-entered assignment or argument.
+- User-command output is readable. Internal transport envelopes are not shown as the help, status, or error screen.
+
+### 2. Modes and tool availability
+
+- Users can enable or disable Orchestra for their session and see its current mode.
+- The plugin applies the core's mode result to native model-tool availability and orchestrator instructions.
+- User controls remain accessible while model tools are disabled.
+- Marked Orchestra subagents do not expose orchestration tools or commands or start a parent core connection. Core independently rejects nested dispatch.
+
+### 3. Dispatch and acknowledgement
+
+- Users and models can submit an assignment with a goal and the supported optional role, task label, and additional-context inputs.
+- Inputs retain their meaning: labels are not added to goals, and assignment text is data rather than shell syntax.
+- Native runtime context supplies the originating session identity. Prompts and model output do not select that identity.
+- An accepted assignment produces the core acknowledgement with its run/job identifiers, resolved role, session workload, applicable label, and guidance.
+- A rejected assignment produces the real failure, not an acknowledgement suggesting work was accepted.
+- Accepted execution continues in the background; the orchestrator does not poll to receive its result.
+
+### 4. Status, history, and cancellation
+
+- Users can inspect active/pending work, session/global workload, and completed outcomes using core results.
+- History supports the core's optional positive limit. Role listing is read-only.
+- Users can cancel an owned active run and see the resulting outcome. Foreign-session cancellation is rejected by core.
+- When the host has a suitable persistent status surface, it displays mode, running-role information, and native usage estimates. Other hosts must provide an accessible native way to inspect the corresponding information.
+- Status changes reflect core lifecycle updates and current native data, without a second plugin-owned lifecycle model.
+
+### 5. Context and artifacts
+
+- The plugin captures parent context only when core requests it for configured work.
+- Pi parent context consists of user/assistant conversation text and a compact references digest of files and commands. It excludes system instructions, tool payloads, and reasoning.
+- Core owns assignment/handoff artifacts and determines which upstream evidence downstream jobs receive. Plugins provide native context and transcript access, not a parallel handoff mechanism.
+- Returns retain usable evidence and artifact references.
+
+### 6. System Prompt Skill Injection (SPSI)
+
+- Core prepares configured role/orchestrator instructions and reports missing skills.
+- Plugins apply those instructions through native system-instruction facilities rather than permanent conversation messages.
+- Orchestrator instructions refresh for each applicable turn without accumulating duplicate copies. Disabling Orchestra removes its injected orchestrator instructions from subsequent turns.
+- Existing host instructions are preserved, and orchestrator-only instructions are not injected into subagents.
+- Instruction-resolution/application failures are visible; the plugin must not silently claim successful injection.
+
+### 7. Completion and result delivery
+
+- Core combines the relevant dispatched work and follow-ups into one report for the originating session after its outstanding work drains.
+- The plugin submits that report through the native host without replacing responses, suppressing verifier findings, or inventing success.
+- Reports expose the applicable responses, outcomes, evidence, failures, budget handoffs, and core guidance.
+- Native submission acceptance is reported to core only after the native API accepts the report. Native failure is reported as failure.
+- Within the attached session, accepted reports are not repeated in later reports.
+- Delivery must respect the host's actual message-processing capabilities during idle/active turns, compaction, and session replacement. Any required waiting is coordinated by core using native facts supplied by the plugin.
+- For Pi, a prepared report waits in core during native compaction and is delivered once compaction ends and the native session is available again. The plugin forwards compaction lifecycle facts; it does not maintain its own report buffer.
+- Execution survival and delivery/restart recovery guarantees remain those in `SPEC.md`; this contract does not add cross-restart automatic redelivery.
+
+### 8. Errors, setup, and budgets
+
+- Users can run setup diagnostics and see actionable configuration, installation, harness, or skill failures.
+- Invalid command arguments receive useful usage/error output. Unknown operations do not produce a success-shaped response.
+- A missing configured subagent skill produces a truthful failed outcome naming the missing skill, without executing that assignment in an incorrectly configured child.
+- Core owns budget decisions and guidance. Execution plugins deliver native wrap-up instructions and terminate owned execution when required by core.
+- Failed, cancelled, and incomplete work returns its actual outcome and available evidence.
+
+### 9. Usage and cost estimates
+
+- Native usage includes input/output and supported cache-token categories for the execution sessions identified by core.
+- Pi displays an estimate using the current main-session model's native pricing applied to subagent token usage. It is not a sum of the subagents' provider bills.
+- The displayed estimate reflects current native data rather than a plugin-maintained job or report cache.
+
+## Pi reference interface
+
+Pi exposes the shared functionality through these native controls:
+
+| Control | User-visible result |
+| --- | --- |
+| `/orch` or `/orch help` | Readable core help. |
+| `/orch on` / `/orch off` | Change session mode and corresponding tool/instruction availability. |
+| `/orch doctor` | Setup diagnostics. |
+| `/orch status` | Active/pending work and session/global status. |
+| `/orch history [N]` | Completed run history with an optional limit. |
+| `/orch roles` | Read-only configured role listing. |
+| `/orch do [--role ROLE] [--task-label LABEL] <goal>` | Dispatch an assignment and show its acknowledgement. |
+| `/orch stop <run-id>` | Cancel an owned run and show the outcome. |
+| `orch_dispatch` | Model-callable assignment submission. |
+| `orch_status` | Model-callable help, diagnostics, status, history, roles, and owned-run cancellation. |
+
+Pi renders command/output entries in the native transcript and exposes mode, running roles, and usage estimates below the editor. Native notifications surface usage and connection problems. Other hosts may choose different UI surfaces while retaining the shared outcomes and core responsibilities.
+
+## Installation and acceptance
+
+- Installation identifies the intended Orchestra checkout/environment and native plugin location. Diagnostics and live checks must use that same installation.
+- Tests exercise the actual native registration, completion, event translation, rendering, and core interaction rather than only source strings.
+- Connected tests cover dispatch, execution, result delivery, ownership, and recorded outcomes using real core state where practical and controlled model boundaries.
+- Lifecycle tests prove the relevant overlap and native behavior; they do not assume a delivery restriction merely because the current implementation contains a guard.
+- Installed-host acceptance exercises the actual installed plugin in a real host session. It confirms command/tool discovery, completion, mode/skill behavior, native UI, and automatic return to the originating session with core-recorded acceptance.
+- Existing live-host automation should be reused where it covers these outcomes. Headless native-host sessions can verify installed dispatch/return behavior; interactive completion and status rendering require their own native-UI evidence. Model quality benchmarking is separate from plugin acceptance.
+- Test results distinguish controlled-host coverage from installed-host evidence. Configurable prose is not pinned unless exact wording is an approved contract.
