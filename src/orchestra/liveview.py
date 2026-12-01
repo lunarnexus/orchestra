@@ -226,7 +226,7 @@ class LiveView:
         only for a viewer opened automatically as part of dispatch, and False
         (the default) for a user-requested viewer. It is captured once, when the
         viewer is first created; an idempotent reuse of an already-tracked viewer
-        never changes it. It controls only closure (see :meth:`on_terminal`),
+        never changes it. It controls only closure (see :meth:`close_for`),
         never whether the viewer is opened or follows its source.
 
         ``confirmed_source`` is a session source path the native runtime has
@@ -311,26 +311,54 @@ class LiveView:
             return AutocloseDecision.CLOSE
         return AutocloseDecision.KEEP
 
-    def on_terminal(self, session_id: str, status: str) -> AutocloseDecision | None:
-        """Evaluate and perform autoclose closure for a finished job.
+    def publish_terminal(self, session_id: str, status: str) -> None:
+        """Publish a finished job's authoritative status to its viewer footer.
 
         Acts only when a viewer was created for ``session_id`` (created-surface
-        ownership), so a job whose viewer was never opened triggers no policy
-        evaluation, publishes nothing, and closes nothing. The authoritative
-        status is published for every tracked viewer so its footer reflects the
-        outcome, but closure applies only to a viewer whose origin is
-        autoclose-eligible (an automatic viewer): a user-requested viewer always
-        stays open. ``success`` is True only for the authoritative
-        ``"succeeded"`` status; every other terminal status is a non-success.
-        Returns ``None`` when no viewer is tracked, else the autoclose decision
-        (an ineligible viewer reports :attr:`AutocloseDecision.KEEP`).
+        ownership): a session with no viewer publishes nothing. Publishing is
+        the immediate per-job action, taken the moment that job reaches a
+        terminal outcome, independent of whether the viewer is later closed.
+        A repeated publish of the same status is a no-op — the in-memory state
+        already carries it — so a deferred viewer whose run has not completed
+        is not rewritten on every intervening evaluation pass. Closure is never
+        performed here; it is the separate :meth:`close_for` decision, which the
+        caller applies only once the whole run is terminal.
+        """
+        if session_id not in self._handles:
+            return
+        if self._states.get(session_id, {}).get("status") == status:
+            return  # already published: skip a redundant status write while deferred
+        self._publish_status(session_id, status)
+
+    def close_for(
+        self, session_id: str, status: str, *, run_failed: bool | None = None
+    ) -> AutocloseDecision | None:
+        """Apply autoclose policy to one finished job's viewer and close it.
+
+        The caller invokes this only after the viewer's entire run is terminal
+        (so the footer of a sibling still completing is not closed out from
+        under an operator); the footer itself was already published by
+        :meth:`publish_terminal`. Acts only when a viewer was created for
+        ``session_id`` (created-surface ownership). Closure applies only to a
+        viewer whose origin is autoclose-eligible (an automatic viewer): a
+        user-requested viewer always stays open.
+
+        ``run_failed`` is the caller's single run-level policy input: True when
+        the whole run ended with ANY hard non-success OR ANY reported verdict
+        failure, so the close policy for every eligible automatic viewer in the
+        run is driven by the run's outcome, not each job's own status -- a
+        succeeded builder whose verifier failed is therefore retained too (with
+        the error flag off). When ``run_failed`` is None (no run grouping
+        supplied) the decision falls back to the job's own ``status``, so a
+        direct per-job close is unchanged. Either way ``success`` feeds the
+        unchanged master-switch truth table.
         """
         if session_id not in self._handles:
             return None
-        self._publish_status(session_id, status)
         if not self._autoclose_eligible.get(session_id, False):
             return AutocloseDecision.KEEP
-        decision = self.autoclose_decision(status == "succeeded")
+        success = not run_failed if run_failed is not None else status == "succeeded"
+        decision = self.autoclose_decision(success)
         if decision is AutocloseDecision.CLOSE:
             handle = self._handles.pop(session_id)
             self._presentation.close(handle)

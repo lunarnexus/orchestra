@@ -25,6 +25,7 @@ from orchestra.guidance import (
     derive_return_category,
     extract_verdict,
     is_semantic_failure,
+    reports_failure_line,
     return_hint,
 )
 from orchestra.queue import JobQueue
@@ -438,3 +439,59 @@ def test_is_semantic_failure_false_on_neutral() -> None:
 
 def test_is_semantic_failure_false_on_absent() -> None:
     assert is_semantic_failure("no verdict\n") is False
+
+
+# --- owner-approved broad reported-failure line (shared parser) -------------
+# A single line pairing a verdict mention with a fail* token (case-insensitive)
+# is a reported failure, even in heading/emphasis forms the colon-only parser
+# never matched. Both tokens must fall on the SAME line; a lone 'fail' without a
+# verdict never matches; success/neutral/unknown behaviour is otherwise intact.
+
+
+def test_reports_failure_line_catches_heading_and_mixed_case() -> None:
+    assert reports_failure_line("## Verification Verdict: FAILED") is True
+    assert reports_failure_line("verdict: FAILING") is True
+    assert reports_failure_line("**Verdict**: FAILURE") is True
+    assert reports_failure_line("### Verdict — the build FAILED to build") is True
+    assert reports_failure_line("Verdict: the run is a failure") is True
+
+
+def test_reports_failure_line_both_orders_on_one_line() -> None:
+    assert reports_failure_line("this failed, verdict pending") is True
+    assert reports_failure_line("FAILURE on this verdict") is True
+
+
+def test_reports_failure_line_tokens_on_different_lines_not_matched() -> None:
+    assert reports_failure_line("the build failed\nstatus is unknown\nno verdict line") is False
+    assert reports_failure_line("## Verification\nsomething failed here") is False
+
+
+def test_reports_failure_line_generic_fail_without_verdict_not_matched() -> None:
+    assert reports_failure_line("the test failed with 3 errors") is False
+    assert reports_failure_line("failure\nfailure\nfailure") is False
+
+
+def test_reports_failure_line_does_not_exclude_fenced_or_negated_forms() -> None:
+    # Owner chose the broad rule deliberately: fenced or negated lines are NOT
+    # special-cased away. A line carrying both tokens still counts.
+    assert reports_failure_line("```\nVerdict: FAILED\n```") is True
+    assert reports_failure_line("Verdict: not a failure is unlikely here") is True
+
+
+def test_is_semantic_failure_true_on_heading_failed_verdict() -> None:
+    # The colon-only extract_verdict never matched this form; the broad line wins.
+    assert extract_verdict("## Verification Verdict: FAILED") is None
+    assert is_semantic_failure("## Verification Verdict: FAILED") is True
+
+
+def test_is_semantic_failure_pass_elsewhere_still_fails_on_broad_line() -> None:
+    # A line pairing verdict + fail wins even if a success word also appears.
+    assert is_semantic_failure("Verdict: PASS overall but the FINAL VERDICT is FAIL") is True
+
+
+def test_is_semantic_failure_success_neutral_unknown_preserved() -> None:
+    # No fail token on any verdict line -> unchanged verdict semantics.
+    assert is_semantic_failure("Verdict: pass\n") is False
+    assert is_semantic_failure("Verdict: n/a\n") is False
+    assert is_semantic_failure("Verdict: maybe\n") is True  # unknown non-success
+    assert is_semantic_failure("no verdict here") is False

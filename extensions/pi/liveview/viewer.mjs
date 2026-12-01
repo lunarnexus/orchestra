@@ -398,6 +398,7 @@ function printFrame(text, width) {
 
 const TERMINAL_LABELS = {
   succeeded: "Completed successfully",
+  reported_failure: "Reported failure",
   failed: "Failed",
   cancelled: "Cancelled",
   skipped: "Skipped",

@@ -110,6 +110,7 @@ Plugins must not duplicate the queue, scheduler, report assembly, role policy, o
 - Automatic opening follows the core's configuration and availability; unavailable automatic viewing is reported once per attachment without failing dispatch, and viewer failures stay independent of job success, scheduling, verification, and delivery.
 - Closing a viewer never cancels execution.
 - User-requested (manual) live-view tabs are never subject to autoclose; only automatically opened viewers follow the core’s autoclose policy.
+- For an automatically opened viewer the core publishes each job’s completion footer as soon as that job is terminal, but releases the policy-driven close only after every job sharing the run id (including automatic verifiers and any pending/skipped/unviewed siblings) is terminal; the presentation layer therefore keeps showing a settled job’s footer while a sibling still runs, then closes only the surface the adapter created. The close decision is the run’s outcome (a hard non-success or a reported verdict failure in the run) applied to every eligible automatic viewer in that run together, so a succeeded sibling in a failed run is retained under the same policy; the presentation layer renders the generic terminal label the core publishes and adds no verdict classification of its own.
 
 ## Pi reference interface
 

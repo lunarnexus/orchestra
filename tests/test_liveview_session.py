@@ -34,6 +34,7 @@ import pytest
 
 from orchestra import session as session_mod
 from orchestra.config import load_orchestra_config
+from orchestra.dispatcher import record_response
 from orchestra.liveview import (
     CallerContext,
     LiveView,
@@ -245,8 +246,13 @@ class Harness:
             liveview_factory=lambda _cfg: view,
         )
 
-    def add_job(self, *, parent: str = PARENT, run: str = RUN, role: str = "builder") -> str:
-        return self.queue.add_job(run_id=run, parent_session=parent, role=role, model="m1").job_id
+    def add_job(self, *, parent: str = PARENT, run: str = RUN, role: str = "builder",
+                prereq: str | None = None) -> str:
+        prerequisites = (prereq,) if prereq is not None else ()
+        return self.queue.add_job(
+            run_id=run, parent_session=parent, role=role, model="m1",
+            prerequisites=prerequisites,
+        ).job_id
 
     def identity(self, job_id: str, *, run_id: str = RUN, native_id: str | None = None,
                  native_file: str | None = "/tmp/orchestra-worker-job.jsonl") -> None:
@@ -275,6 +281,13 @@ class Harness:
             self.start(self.queue.get_job(job_id).run_id)
         self.queue.complete_job(job_id, status)
         self.runtime.request_evaluation()
+
+    def record_answer(self, job_id: str, text: str) -> None:
+        """Persist one job's authoritative final answer (the same Response record
+        and ``.output`` the dispatcher writes), so the advisory verdict parser can
+        read it exactly as the report path does -- no native tool output substitute.
+        """
+        record_response(self.config.runtime.state_dir, RUN, job_id, "", text)
 
 
 # --- identity -> automatic open -> terminal closure -------------------------
@@ -339,6 +352,205 @@ def test_identity_idempotent_no_duplicate_tab_across_wakes(
     h.identity(job)  # a repeated identity frame must not open a second tab
     h.lifecycle(job, "running")  # unrelated wake changes nothing
     assert len(h.presentation.open_calls) == 1
+
+
+# --- run-delayed closure: retain a viewer until the whole run settles -------
+
+
+def test_builder_viewer_retained_until_verifier_terminal(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # The reported defect: a builder viewer must NOT autoclose the instant the
+    # builder is terminal while its run still has a pending sibling (the auto
+    # verifier). With autoclose on, the builder footer is published immediately
+    # but the tab is retained until the run's last job settles, then closes.
+    h = Harness(tmp_path, monkeypatch, autoclose=True, autoclose_error=False)
+    builder = h.add_job()
+    verifier = h.add_job(prereq=builder)  # dependent sibling, same run
+    h.identity(builder, native_file="/tmp/builder.jsonl")
+    builder_footer = h.renderer.status_files[0]
+
+    # Builder succeeds while the verifier is still pending (not yet run).
+    h.finish(builder, "succeeded")
+    # Footer published now, but the run is not complete, so nothing closes.
+    assert json.loads(builder_footer.read_text())["status"] == "succeeded"
+    assert h.presentation.closed == []  # RED under the old per-job close
+    assert h.view.tracked_sessions() == ("native-" + builder,)  # still open
+
+    # The verifier settles: the run is complete, so the builder viewer closes.
+    h.finish(verifier, "succeeded")
+    assert len(h.presentation.closed) == 1
+    assert h.presentation.closed[0].surface_id == "surface-1-uuid"
+    assert h.view.tracked_sessions() == ()
+
+
+def test_deferred_terminal_footer_is_not_rewritten_on_each_wake(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # While a viewer is retained (run incomplete), intervening idle evaluations
+    # must not rewrite its published footer or re-close it: the status sidecar
+    # keeps the same content and presentation.close is never called.
+    h = Harness(tmp_path, monkeypatch, autoclose=True, autoclose_error=False)
+    builder = h.add_job()
+    verifier = h.add_job(prereq=builder)
+    h.identity(builder)
+    footer = h.renderer.status_files[0]
+    h.finish(builder, "succeeded")
+    assert h.queue.get_job(verifier).status == "pending"  # sibling keeps the run open
+    mtime = footer.stat().st_mtime_ns
+    # Extra wake triggers (sibling still pending) re-enter settlement for the
+    # builder but publish nothing new and close nothing.
+    h.runtime.request_evaluation()
+    h.runtime.request_evaluation()
+    assert json.loads(footer.read_text())["status"] == "succeeded"
+    assert footer.stat().st_mtime_ns == mtime  # identical status: no re-write
+    assert h.presentation.closed == []
+
+
+def test_unviewed_sibling_gates_release(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # A pending sibling with NO viewer (e.g. a shell/plain job) still counts
+    # toward run completion: a builder viewer stays open until that sibling
+    # reaches a terminal outcome, not merely when the builder finishes.
+    h = Harness(tmp_path, monkeypatch, autoclose=True, autoclose_error=False)
+    builder = h.add_job()
+    sibling = h.add_job(role="cmd")  # same run, never gets an identity/viewer
+    h.identity(builder)
+
+    h.finish(builder, "succeeded")
+    assert h.presentation.closed == []  # sibling still pending -> retained
+
+    h.finish(sibling, "succeeded")  # run's last job settles
+    assert len(h.presentation.closed) == 1
+
+
+def test_independent_run_closes_while_other_run_active(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Per-run grouping: run A releases at A's completion even though run B (same
+    # parent) is still active. Unrelated runs never block one another.
+    h = Harness(tmp_path, monkeypatch, autoclose=True, autoclose_error=False)
+    run_b = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+    job_a = h.add_job()
+    job_b = h.add_job(run=run_b)
+    h.identity(job_a)
+    h.identity(job_b, run_id=run_b)
+
+    h.finish(job_a, "succeeded")
+    assert len(h.presentation.closed) == 1  # only run A's viewer closed
+    assert h.presentation.closed[0].surface_id == "surface-1-uuid"
+    assert h.view.tracked_sessions() == ("native-" + job_b,)  # run B retained
+
+    h.finish(job_b, "succeeded")
+    assert len(h.presentation.closed) == 2
+
+
+def test_failed_builder_with_skipped_verifier_retained(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # A failed builder cascades its verifier to skipped, so the run is complete
+    # at the builder's terminal transition. With autoclose on but
+    # autoclose_error off, the failed builder viewer is retained for inspection.
+    h = Harness(tmp_path, monkeypatch, autoclose=True, autoclose_error=False)
+    builder = h.add_job()
+    h.add_job(prereq=builder)  # auto verifier, cascaded to skipped on failure
+    h.identity(builder)
+
+    h.finish(builder, "failed")  # cascades the verifier -> skipped
+    assert h.presentation.closed == []  # non-success retained for inspection
+    assert h.view.tracked_sessions() == ("native-" + builder,)
+
+
+def test_failed_builder_with_skipped_verifier_closes_when_error_flag_on(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Same run-complete release, but with autoclose_error on the failed builder
+    # viewer closes once the run settles (builder failed + verifier skipped).
+    h = Harness(tmp_path, monkeypatch, autoclose=True, autoclose_error=True)
+    builder = h.add_job()
+    h.add_job(prereq=builder)
+    h.identity(builder)
+
+    h.finish(builder, "failed")
+    assert len(h.presentation.closed) == 1
+
+
+# --- verdict-aware run retention: a reported failure keeps the whole run -----
+
+
+def _footer(path: Path) -> str:
+    status: str = json.loads(path.read_text())["status"]
+    return status
+
+
+def test_succeeded_job_with_failed_verdict_retains_whole_run(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Both jobs succeed in the queue, but the verifier's authoritative final
+    # answer reports a heading-style FAILED verdict. The RUN is therefore a
+    # failure: with autoclose on / error flag off BOTH automatic viewers are
+    # retained (the succeeded builder is kept open by its failing sibling), and
+    # each keeps its OWN footer -- builder 'succeeded', verifier 'reported_failure'.
+    h = Harness(tmp_path, monkeypatch, autoclose=True, autoclose_error=False)
+    builder = h.add_job()
+    verifier = h.add_job(prereq=builder)
+    h.identity(builder)
+    h.identity(verifier)
+    builder_footer, verifier_footer = h.renderer.status_files[0], h.renderer.status_files[1]
+
+    h.record_answer(builder, "## Verdict: PASS\nbuild complete")
+    h.finish(builder, "succeeded")
+    assert _footer(builder_footer) == "succeeded"  # builder keeps its own clean outcome
+
+    h.record_answer(verifier, "## Verification Verdict: FAILED\nfound critical issues")
+    h.finish(verifier, "succeeded")  # queue success, reported failure
+
+    assert _footer(verifier_footer) == "reported_failure", "verdict footer label"
+    assert _footer(builder_footer) == "succeeded", "no sibling relabel of the builder"
+    assert h.presentation.closed == []  # failed run: every automatic viewer retained
+    assert h.view.tracked_sessions()  # still open for inspection
+
+
+def test_succeeded_job_with_failed_verdict_closes_when_error_flag_on(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Same reported-failure run, but the error flag on closes every automatic
+    # viewer once the run settles (the run failure drives the close policy).
+    h = Harness(tmp_path, monkeypatch, autoclose=True, autoclose_error=True)
+    builder = h.add_job()
+    verifier = h.add_job(prereq=builder)
+    h.identity(builder)
+    h.identity(verifier)
+
+    h.record_answer(builder, "## Verdict: PASS\nbuild complete")
+    h.finish(builder, "succeeded")
+    h.record_answer(verifier, "## Verification Verdict: FAILED\nfound critical issues")
+    h.finish(verifier, "succeeded")
+
+    closed = {h.surface_id for h in h.presentation.closed}
+    assert closed == {"surface-1-uuid", "surface-2-uuid"}, closed
+
+
+def test_all_verdicts_clean_run_autocloses_on_success(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Contrast: a clean verdict on the verifier keeps the run successful, so the
+    # succeeded automatic viewers DO autoclose (no reported-failure retention).
+    h = Harness(tmp_path, monkeypatch, autoclose=True, autoclose_error=False)
+    builder = h.add_job()
+    verifier = h.add_job(prereq=builder)
+    h.identity(builder)
+    h.identity(verifier)
+
+    h.record_answer(builder, "## Verdict: PASS\nbuild complete")
+    h.finish(builder, "succeeded")
+    h.record_answer(verifier, "## Verification Verdict: PASS\nno issues")
+    h.finish(verifier, "succeeded")
+
+    assert h.renderer.status_files[1].read_text()  # verifier footer published
+    closed = {h.surface_id for h in h.presentation.closed}
+    assert closed == {"surface-1-uuid", "surface-2-uuid"}, closed
 
 
 # --- enabled gating ---------------------------------------------------------
@@ -504,6 +716,26 @@ def test_on_demand_missing_source_fails_fast(tmp_path: Path, monkeypatch: pytest
     with pytest.raises(ValueError) as exc:
         h.runtime._op_liveview({"sessionId": "no-such-native-session"})
     assert "could not open" in str(exc.value)
+
+
+def test_on_demand_completed_reported_failure_shows_footer_and_never_closes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # A user-requested viewer of a completed job that succeeded in the queue but
+    # reported a FAILED verdict shows the same 'reported_failure' footer (same
+    # shared parser) yet is NEVER closed, even with both autoclose flags on.
+    h = Harness(tmp_path, monkeypatch, autoclose=True, autoclose_error=True)
+    job = h.add_job()
+    h.record_answer(job, "## Verification Verdict: FAILED\nfound critical issues")
+    h.finish(job, "succeeded")  # queue success, reported failure
+    h.renderer.resolved_source = Path("/tmp/manual-child.jsonl")
+
+    reply = _open(h, job)  # on-demand by job id -> the child session
+    assert "error" not in reply
+
+    footer = json.loads(h.renderer.status_files[0].read_text())
+    assert footer["status"] == "reported_failure"
+    assert h.presentation.closed == []  # a manual viewer is never autoclosed
 
 
 # --- on-demand target resolution: job id -> child, never parent --------------
@@ -762,3 +994,204 @@ def test_pi_viewer_command_passes_status_path_as_data() -> None:
     path = Path("/tmp/viewer status ; $(not-a-command).json")
     command = PiLiveViewRenderer().viewer_command(Path("/tmp/session.jsonl"), status_file=path)
     assert command[-1] == f"--status-file={path}"
+
+
+# --- G2: cancelled sibling drives the run-barrier close policy --------------
+
+
+def _cancel_sibling(h: Harness, job_id: str) -> None:
+    """Persist the real cancellation marker for ``job_id`` so its authoritative
+    outcome displays as ``cancelled``. The queue has no ``cancelled`` enum: a
+    cancelled job is a persisted ``failed`` whose recorded reason carries
+    :data:`CANCEL_REASON_MARK`, exactly as the dispatcher records a real cancel.
+    """
+    from orchestra.guidance import CANCEL_REASON_MARK
+
+    record_response(h.config.runtime.state_dir, RUN, job_id, CANCEL_REASON_MARK, "")
+
+
+@pytest.mark.parametrize("autoclose_error", [False, True])
+def test_cancelled_sibling_gates_run_barrier_close(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, autoclose_error: bool
+) -> None:
+    # A succeeded builder and a cancelled sibling in one run. Cancellation is a
+    # hard non-success, so the whole run is failed: with autoclose on / error
+    # flag off BOTH automatic viewers are retained (the succeeded builder is kept
+    # by its cancelled sibling); with the error flag on both close once the run
+    # settles. Each viewer keeps its own footer -- builder 'succeeded', sibling
+    # 'cancelled' (driven by the persisted marker, not a queue-status flip).
+    h = Harness(tmp_path, monkeypatch, autoclose=True, autoclose_error=autoclose_error)
+    builder = h.add_job()
+    sibling = h.add_job(prereq=builder)  # dependent sibling, same run
+    h.identity(builder)
+    h.identity(sibling)
+    builder_footer, sibling_footer = h.renderer.status_files[0], h.renderer.status_files[1]
+
+    h.finish(builder, "succeeded")  # run incomplete while sibling pending
+    assert _footer(builder_footer) == "succeeded"
+    assert h.presentation.closed == []  # deferred: sibling not yet terminal
+
+    _cancel_sibling(h, sibling)
+    h.finish(sibling, "failed")  # cancelled: persisted marker + failed outcome
+
+    assert _footer(builder_footer) == "succeeded"
+    assert _footer(sibling_footer) == "cancelled"
+    if autoclose_error:
+        closed = {cl.surface_id for cl in h.presentation.closed}
+        assert closed == {"surface-1-uuid", "surface-2-uuid"}, closed
+        assert h.view.tracked_sessions() == ()
+    else:
+        assert h.presentation.closed == []  # master on, error off: retain the failed run
+        assert set(h.view.tracked_sessions()) == {"native-" + builder, "native-" + sibling}
+
+
+# --- G5: a cmux close raise warns, never flips outcome, next viewer processed -
+
+
+class RaisingClosePresentation(FakePresentation):
+    """Fails ``close`` for one named surface, succeeding for all others.
+
+    Models an operational cmux ``close-surface`` fault on exactly one viewer: the
+    settle path must surface an actionable warning, leave that job's outcome and
+    report untouched, and still process the NEXT viewer's close in the same
+    settlement pass.
+    """
+
+    def __init__(self, *, raise_surface: str) -> None:
+        super().__init__()
+        self.raise_surface = raise_surface
+
+    def close(self, handle: ViewerHandle) -> tuple[bool, str]:
+        if handle.surface_id == self.raise_surface:
+            raise RuntimeError("cmux close-surface fault")
+        return super().close(handle)
+
+
+def test_close_raise_warns_and_preserves_outcome_and_next_viewer(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    # Two independent runs both settle in ONE evaluation. The first viewer's cmux
+    # close raises; the settle loop must warn, keep both jobs' persisted outcomes
+    # and the report healthy, and still close the second (unfaulty) viewer.
+    other = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+    h = Harness(
+        tmp_path,
+        monkeypatch,
+        presentation=RaisingClosePresentation(raise_surface="surface-1-uuid"),
+        autoclose=True,
+        autoclose_error=False,
+    )
+    a = h.add_job()  # run RUN -> surface-1 (close raises)
+    b = h.add_job(run=other)  # run other -> surface-2 (closes fine)
+    h.identity(a)
+    h.identity(b, run_id=other)
+
+    # Settle BOTH runs in a single pass: complete both, then one wake.
+    for job in (a, b):
+        if h.queue.get_job(job).status == "pending":
+            h.start(h.queue.get_job(job).run_id)
+        h.queue.complete_job(job, "succeeded")
+    h.runtime.request_evaluation()
+
+    err = capsys.readouterr().err
+    assert "live view close warning" in err
+    assert "cmux close-surface fault" in err  # the real cause, reported verbatim
+
+    # Outcomes and reporting are unaffected by a tab-close fault.
+    assert h.queue.get_job(a).status == "succeeded"
+    assert h.queue.get_job(b).status == "succeeded"
+    status = h.runtime.handle(
+        {"kind": "request", "id": "st", "operation": "status", "arguments": {}}
+    )
+    assert status is not None and "error" not in status
+
+    # The next viewer in the same pass still closes despite the prior raise.
+    closed = {cl.surface_id for cl in h.presentation.closed}
+    assert "surface-2-uuid" in closed
+
+
+# --- All four settings: connected wiring matrix (every config works) ---------
+#
+# Coverage table (orthogonal wiring, asserted as observable behavior, never a
+# shipped-config value). For each of the 4 settings this matrix proves the
+# setting reaches the real SessionRuntime -> LiveView -> fake-adapter path:
+#   enabled        -> automatic opening only (on-demand always works)      [G4]
+#   follow_focus   -> the focus flag delivered to presentation.open, auto+manual [G4]
+#   autoclose      -> master switch: a succeeded viewer closes iff on (error flag inert on success)
+#   autoclose_error-> narrows which NON-success closes: closes iff autoclose AND autoclose_error
+# Manual viewers never autoclose regardless of any flag. Existing targeted tests
+# already cover the cancelled/budget run barrier (G2), reported-verdict retention,
+# close faults (G5), and per-job footer timing; this matrix proves the settings
+# wiring end-to-end through the injected factory rather than the unit policy only.
+
+
+_CONFIG_MATRIX = [
+    (enabled, follow_focus, autoclose, autoclose_error)
+    for enabled in (True, False)
+    for follow_focus in (True, False)
+    for autoclose in (True, False)
+    for autoclose_error in (True, False)
+]
+
+
+@pytest.mark.parametrize(
+    "enabled,follow_focus,autoclose,autoclose_error", _CONFIG_MATRIX
+)
+def test_all_four_settings_wired_through_session_runtime(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    enabled: bool,
+    follow_focus: bool,
+    autoclose: bool,
+    autoclose_error: bool,
+) -> None:
+    # Explicit fixture values for every cell -- never a shipped-default assertion.
+    h = Harness(
+        tmp_path,
+        monkeypatch,
+        enabled=enabled,
+        follow_focus=follow_focus,
+        autoclose=autoclose,
+        autoclose_error=autoclose_error,
+    )
+
+    # 1. ``enabled`` gates automatic opening only; ``follow_focus`` reaches open.
+    auto = h.add_job()
+    h.identity(auto)
+    assert (len(h.presentation.open_calls) == 1) is enabled
+    if enabled:
+        assert h.presentation.open_calls[-1][2] is follow_focus
+
+    # 2. On-demand opens regardless of ``enabled`` and applies ``follow_focus``.
+    h.renderer.resolved_source = Path("/tmp/manual.jsonl")
+    before = len(h.presentation.open_calls)
+    reply = _open(h, "manual-native-session")
+    assert "error" not in reply
+    assert len(h.presentation.open_calls) == before + 1
+    assert h.presentation.open_calls[-1][2] is follow_focus
+
+    if not enabled:
+        # No automatic viewer exists, so nothing was ever autoclosed; the manual
+        # viewer is retained forever regardless of the autoclose flags.
+        assert h.presentation.closed == []
+        assert "manual-native-session" in h.view.tracked_sessions()
+        return
+
+    # 3. ``autoclose``/``autoclose_error`` drive closure of automatic viewers,
+    #    released once each single-job run settles, under the run outcome.
+    ok_job = h.add_job(run="a" * 32)
+    h.identity(ok_job, run_id="a" * 32)
+    h.finish(ok_job, "succeeded")  # success: closes iff the master switch is on
+    assert ("native-" + ok_job in h.view.tracked_sessions()) is (not autoclose)
+
+    fail_job = h.add_job(run="b" * 32)
+    h.identity(fail_job, run_id="b" * 32)
+    h.finish(fail_job, "failed")  # hard non-success: closes iff autoclose AND error flag
+    assert ("native-" + fail_job in h.view.tracked_sessions()) is (
+        not (autoclose and autoclose_error)
+    )
+
+    # The manual viewer is never autoclosed regardless of any setting.
+    assert "manual-native-session" in h.view.tracked_sessions()

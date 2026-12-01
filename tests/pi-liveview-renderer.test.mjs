@@ -271,7 +271,7 @@ test("abbreviateSessionId keeps the job suffix so a run's builder and verifier d
   assert.equal(abbreviateSessionId("short-id"), "short-id", "short ids are unchanged");
 });
 
-for (const [status, label] of [["succeeded", "Completed successfully"], ["failed", "Failed"], ["cancelled", "Cancelled"]]) {
+for (const [status, label] of [["succeeded", "Completed successfully"], ["reported_failure", "Reported failure"], ["failed", "Failed"], ["cancelled", "Cancelled"]]) {
 test(`foreground frames the session and renders ${status} without modifying the log`, async () => {
   const { root, path } = sessionPath();
   const statusFile = join(root, "viewer-status.json");
@@ -549,7 +549,7 @@ test("status-only transition still publishes the footer when the source fingerpr
 // truthful terminal footer instead of the waiting notice, both when already
 // terminal at open and when transitioning terminal after waiting began.
 
-for (const [status, label] of [["succeeded", "Completed successfully"], ["failed", "Failed"], ["cancelled", "Cancelled"]]) {
+for (const [status, label] of [["succeeded", "Completed successfully"], ["reported_failure", "Reported failure"], ["failed", "Failed"], ["cancelled", "Cancelled"]]) {
 test(`--wait: source never created, sidecar already ${status} → truthful footer (no perpetual Waiting)`, async () => {
   const root = dir();
   const path = join(root, "2026-01-01T00-00-00-000Z_orchestra-worker-never-1.jsonl");

@@ -329,54 +329,142 @@ def test_autoclose_decision_full_truth_table(
     assert view.autoclose_decision(success) is expected
 
 
-# --- terminal closure -------------------------------------------------------
+# --- terminal publish (footer) ----------------------------------------------
 
 
-def test_on_terminal_closes_only_tracked_created_surface() -> None:
+def test_publish_terminal_writes_footer_and_never_closes() -> None:
+    renderer = FakeRenderer()
+    pres = FakePresentation()
+    view = _view(renderer=renderer, presentation=pres,
+                 settings=_settings(autoclose=True, autoclose_error=True))
+    view.open_for("job:1", autoclose_eligible=True)
+    view.publish_terminal("job:1", "succeeded")
+    assert json.loads(renderer.status_files[0].read_text())["status"] == "succeeded"
+    assert pres.closed == []  # publish never closes; closing is close_for's job
+
+
+def test_publish_terminal_untracked_publishes_nothing() -> None:
+    renderer = FakeRenderer()
+    view = _view(renderer=renderer)
+    view.publish_terminal("job:1", "succeeded")  # never opened
+    assert renderer.status_files == []  # no sidecar fabricated
+
+
+def test_publish_terminal_repeated_same_status_does_not_rewrite() -> None:
+    # A deferred viewer whose run has not completed is re-notified on every
+    # intervening evaluation; an identical status must not rewrite the sidecar.
+    renderer = FakeRenderer()
+    view = _view(renderer=renderer)
+    view.open_for("job:1", role="builder")
+    view.publish_terminal("job:1", "succeeded")
+    path = renderer.status_files[0]
+    mtime = path.stat().st_mtime_ns
+    view.publish_terminal("job:1", "succeeded")  # identical -> skip the write
+    assert path.stat().st_mtime_ns == mtime
+    view.publish_terminal("job:1", "failed")  # a genuine change rewrites
+    assert json.loads(path.read_text())["status"] == "failed"
+
+
+# --- terminal close (policy) ------------------------------------------------
+
+
+def test_close_for_closes_only_tracked_created_surface() -> None:
     pres = FakePresentation()
     view = _view(presentation=pres, settings=_settings(autoclose=True, autoclose_error=False))
     opened = view.open_for("job:1", autoclose_eligible=True)
     assert opened.handle is not None
-    decision = view.on_terminal("job:1", "succeeded")
+    decision = view.close_for("job:1", "succeeded")
     assert decision is AutocloseDecision.CLOSE
     assert pres.closed == [opened.handle]  # closed the exact created handle
     assert view.tracked_sessions() == ()
 
 
-def test_on_terminal_keep_leaves_viewer_open_and_tracked() -> None:
+def test_close_for_keep_leaves_viewer_open_and_tracked() -> None:
     pres = FakePresentation()
     view = _view(presentation=pres, settings=_settings(autoclose=False, autoclose_error=False))
-    view.open_for("job:1")
-    decision = view.on_terminal("job:1", "failed")
+    view.open_for("job:1", autoclose_eligible=True)
+    decision = view.close_for("job:1", "failed")
     assert decision is AutocloseDecision.KEEP
     assert pres.closed == []  # never closed
     assert view.tracked_sessions() == ("job:1",)  # still readable
 
 
-def test_on_terminal_non_success_status_is_error_outcome() -> None:
+def test_close_for_non_success_status_is_error_outcome() -> None:
     pres = FakePresentation()
     view = _view(presentation=pres, settings=_settings(autoclose=True, autoclose_error=False))
-    view.open_for("job:1")
-    assert view.on_terminal("job:1", "cancelled") is AutocloseDecision.KEEP  # non-success
+    view.open_for("job:1", autoclose_eligible=True)
+    assert view.close_for("job:1", "cancelled") is AutocloseDecision.KEEP  # non-success
     assert pres.closed == []
 
 
-def test_on_terminal_untracked_session_closes_nothing() -> None:
+def test_close_for_untracked_session_closes_nothing() -> None:
     pres = FakePresentation()
     view = _view(presentation=pres, settings=_settings(autoclose=True, autoclose_error=True))
     # Never opened (e.g. automatic opening disabled): nothing tracked, no policy, no close.
-    assert view.on_terminal("job:1", "failed") is None
+    assert view.close_for("job:1", "failed") is None
     assert pres.closed == []
 
 
-def test_on_terminal_closes_only_the_finished_session() -> None:
+def test_close_for_closes_only_the_finished_session() -> None:
     pres = FakePresentation()
     view = _view(presentation=pres, settings=_settings(autoclose=True, autoclose_error=False))
     b = view.open_for("builder:1", autoclose_eligible=True).handle
     view.open_for("verifier:1", autoclose_eligible=True)
-    view.on_terminal("builder:1", "succeeded")
+    view.close_for("builder:1", "succeeded")
     assert pres.closed == [b]  # only the finished builder closes
     assert view.tracked_sessions() == ("verifier:1",)  # verifier viewer untouched
+
+
+def test_close_for_run_failed_retains_succeeded_viewer_when_error_flag_off() -> None:
+    # A succeeded job's own viewer is retained when the RUN failed and the
+    # error flag is off: the run outcome (not the job's own status) drives the
+    # close policy for every eligible automatic viewer.
+    pres = FakePresentation()
+    view = _view(presentation=pres, settings=_settings(autoclose=True, autoclose_error=False))
+    view.open_for("builder:1", autoclose_eligible=True)
+    assert view.close_for("builder:1", "succeeded", run_failed=True) is AutocloseDecision.KEEP
+    assert pres.closed == []
+    assert view.tracked_sessions() == ("builder:1",)
+
+
+def test_close_for_run_failed_closes_succeeded_viewer_when_error_flag_on() -> None:
+    # With the error flag on, a failed run closes every eligible automatic
+    # viewer -- including a job whose own status was succeeded.
+    pres = FakePresentation()
+    view = _view(presentation=pres, settings=_settings(autoclose=True, autoclose_error=True))
+    opened = view.open_for("builder:1", autoclose_eligible=True)
+    assert view.close_for("builder:1", "succeeded", run_failed=True) is AutocloseDecision.CLOSE
+    assert pres.closed == [opened.handle]
+
+
+def test_close_for_run_success_closes_eligible_viewer() -> None:
+    # run_failed=False is the success policy: with autoclose on a succeeded run
+    # closes its automatic viewer regardless of the error flag.
+    pres = FakePresentation()
+    view = _view(presentation=pres, settings=_settings(autoclose=True, autoclose_error=False))
+    view.open_for("builder:1", autoclose_eligible=True)
+    assert view.close_for("builder:1", "succeeded", run_failed=False) is AutocloseDecision.CLOSE
+
+
+def test_close_for_run_failed_true_keeps_manual_viewer_never_closed() -> None:
+    # A user-requested viewer is never closed, even when the run failed and both
+    # flags are on.
+    pres = FakePresentation()
+    view = _view(presentation=pres, settings=_settings(autoclose=True, autoclose_error=True))
+    view.open_for("job:1", autoclose_eligible=False)
+    assert view.close_for("job:1", "succeeded", run_failed=True) is AutocloseDecision.KEEP
+    assert pres.closed == []
+
+
+def test_close_for_run_failed_none_falls_back_to_own_status() -> None:
+    # No run grouping supplied -> the job's own status governs (unchanged path).
+    pres = FakePresentation()
+    view = _view(presentation=pres, settings=_settings(autoclose=True, autoclose_error=False))
+    view.open_for("job:1", autoclose_eligible=True)
+    assert view.close_for("job:1", "failed") is AutocloseDecision.KEEP  # own non-success
+    view2 = _view(presentation=pres, settings=_settings(autoclose=True, autoclose_error=False))
+    view2.open_for("job:1", autoclose_eligible=True)
+    assert view2.close_for("job:1", "succeeded") is AutocloseDecision.CLOSE  # own success
 
 
 @pytest.mark.parametrize("status", ["succeeded", "failed", "cancelled"])
@@ -388,7 +476,7 @@ def test_core_publishes_viewer_identity_and_terminal_outcome(status: str) -> Non
     assert json.loads(path.read_text()) == {
         "session_id": "native-session-1", "role": "intern", "status": "following"
     }
-    assert view.on_terminal("native-session-1", status) is AutocloseDecision.KEEP
+    view.publish_terminal("native-session-1", status)
     assert json.loads(path.read_text())["status"] == status
 
 
@@ -409,8 +497,9 @@ def test_ineligible_viewer_publishes_footer_but_never_closes() -> None:
     view.open_for("job:1", autoclose_eligible=False)
     path = renderer.status_files[0]
     assert json.loads(path.read_text())["status"] == "following"
-    assert view.on_terminal("job:1", "succeeded") is AutocloseDecision.KEEP
+    view.publish_terminal("job:1", "succeeded")
     assert json.loads(path.read_text())["status"] == "succeeded"  # footer published
+    assert view.close_for("job:1", "succeeded") is AutocloseDecision.KEEP
     assert pres.closed == []  # never closed
     assert view.tracked_sessions() == ("job:1",)  # still open/readable
 
@@ -424,7 +513,7 @@ def test_eligibility_first_created_retained_on_reuse() -> None:
     second = view.open_for("job:1", confirmed_source=Path("/tmp/x.jsonl"), autoclose_eligible=True)
     assert second.reason == "already open" and second.handle == first.handle
     assert len(pres.open_calls) == 1  # no duplicate tab
-    assert view.on_terminal("job:1", "succeeded") is AutocloseDecision.KEEP
+    assert view.close_for("job:1", "succeeded") is AutocloseDecision.KEEP
     assert pres.closed == []  # manual-first ownership retained: never closes
 
 
@@ -436,5 +525,5 @@ def test_autoclose_eligibility_first_created_retained_for_auto_first() -> None:
     auto = view.open_for("job:1", autoclose_eligible=True)
     manual = view.open_for("job:1", autoclose_eligible=False)
     assert manual.reason == "already open" and manual.handle == auto.handle
-    assert view.on_terminal("job:1", "succeeded") is AutocloseDecision.CLOSE
+    assert view.close_for("job:1", "succeeded") is AutocloseDecision.CLOSE
     assert pres.closed == [auto.handle]  # auto-first ownership retained: closes

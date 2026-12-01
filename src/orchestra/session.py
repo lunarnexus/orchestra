@@ -755,15 +755,30 @@ class SessionRuntime:
             except Exception:  # noqa: BLE001 - best-effort race recheck
                 current = None
             if current is not None and current.is_terminal:
-                # The job finished between the liveness check and the open; settle
-                # the viewer now under the authoritative terminal status.
-                try:
-                    view.on_terminal(native_id, self._liveview_outcome(job_id, str(current.status)))
-                finally:
-                    self._liveview_native.pop(job_id, None)
+                # The job finished between the liveness check and the open. Publish
+                # its footer now, but leave the viewer enrolled: closure is decided
+                # by the same run-completion rule on the guaranteed following
+                # evaluation, never by a per-job close here.
+                with suppress(Exception):  # a footer never fails the open path
+                    view.publish_terminal(native_id, self._liveview_outcome(job_id, str(current.status)))
 
     def _liveview_outcome(self, job_id: str, status: str) -> str:
-        """Translate persisted cancellation evidence for display, not job state."""
+        """Translate the authoritative status into a viewer display label.
+
+        Persisted cancellation evidence is shown as ``cancelled``, and a job
+        that succeeded in the queue yet reported a failure verdict is shown as
+        ``reported_failure`` so its footer distinguishes a reported failure
+        from a clean success. The authoritative queue status is never changed
+        here -- only the viewer's terminal label -- and the verdict check is
+        advisory (the shared results parser over the job's own final answer),
+        so it never fails the display path.
+        """
+        if status == "succeeded":
+            job = self._queue.get_job(job_id)
+            with suppress(Exception):  # a verdict read never breaks display
+                if results.reports_failure(self._state_dir, job.run_id, job):
+                    return "reported_failure"
+            return status
         if status == "failed":
             job = self._queue.get_job(job_id)
             try:
@@ -774,45 +789,113 @@ class SessionRuntime:
                 return "cancelled"
         return status
 
-    def _collect_terminal_closures(self, snap: Any) -> list[tuple[str, str, str]]:
-        """Pop owned, now-terminal viewers from the mapping (under eval lock).
+    def _run_failed(self, snap: Any, run_id: str) -> bool:
+        """True when a run holds ANY hard non-success OR any reported-verdict failure.
 
-        Pure authoritative-state read: returns the ``(job_id, native_id, status)``
-        triples whose viewer this coordinator opened, so the caller performs the
-        blocking close OUTSIDE the evaluation lock. Removes them from the mapping
-        so an evaluation never double-closes or re-evaluates a settled viewer.
+        A run's reported-failure verdict failure is read through the shared
+        advisory parser (the job's own final answer only). A run is considered
+        failed as soon as one job's queue status is not ``succeeded`` (a hard
+        non-success) or one succeeded job reports a failure verdict. This single
+        boolean drives the close policy for every eligible automatic viewer in
+        the run, so a succeeded builder whose verifier failed is retained too.
+        """
+        for job in snap.jobs:
+            if job.run_id != run_id:
+                continue
+            if job.status != "succeeded":
+                return True
+            with suppress(Exception):  # a verdict read never fails settlement
+                if results.reports_failure(self._state_dir, run_id, job):
+                    return True
+        return False
+
+    def _collect_terminal_actions(self, snap: Any) -> list[tuple[str, str, str, bool, bool]]:
+        """Note owned, now-terminal viewers under the eval lock (no blocking work).
+
+        Pure authoritative-state read over the snapshot. For every terminal job
+        this coordinator opened a viewer for, it returns a
+        ``(job_id, native_id, status, run_complete, run_failed)`` action so the
+        caller publishes the footer immediately (outside the lock) and closes
+        the tab only when the whole run is settled, under the run's outcome.
+
+        ``run_complete`` is True when EVERY job sharing the viewer's ``run_id``
+        has reached a terminal status (pending/skipped/non-viewed siblings count
+        because they are the same run's jobs). This defers tab closure past the
+        builder's own terminal event until the run's last job (e.g. its automatic
+        verifier) finishes, so a retained sibling viewer is not closed out from
+        under an operator mid-sequence. ``run_failed`` (see :meth:`_run_failed`)
+        is computed only once a run is complete and only for a run that actually
+        has a tracked viewer. The mapping entry is removed only once its run is
+        complete (the close action is emitted); otherwise it stays enrolled so a
+        later sibling's terminal wake re-examines and releases it.
         """
         if self._liveview is None or not self._liveview_native:
             return []
-        closures: list[tuple[str, str, str]] = []
+        # A run is complete only when none of its jobs remain non-terminal.
+        # Computed from the same snapshot, no extra query or new state.
+        run_complete: dict[str, bool] = {}
+        for job in snap.jobs:
+            if not job.is_terminal:
+                run_complete[job.run_id] = False
+            else:
+                run_complete.setdefault(job.run_id, True)
+        run_failed: dict[str, bool] = {}  # computed once per settled run
+        actions: list[tuple[str, str, str, bool, bool]] = []
         for job in snap.jobs:
             native_id = self._liveview_native.get(job.job_id)
-            if native_id is not None and job.is_terminal:
-                closures.append((job.job_id, native_id, str(job.status)))
-        for job_id, _, _ in closures:
-            self._liveview_native.pop(job_id, None)
-        return closures
+            if native_id is None or not job.is_terminal:
+                continue
+            complete = run_complete.get(job.run_id, False)
+            failed = False
+            if complete:
+                if job.run_id not in run_failed:
+                    run_failed[job.run_id] = self._run_failed(snap, job.run_id)
+                failed = run_failed[job.run_id]
+            actions.append((job.job_id, native_id, str(job.status), complete, failed))
+            if complete:
+                # Only stop tracking once we emit the close; a deferred viewer
+                # must survive to be released by a later sibling-terminal wake.
+                self._liveview_native.pop(job.job_id, None)
+        return actions
 
-    def _close_terminal_viewers(self, closures: list[tuple[str, str, str]]) -> None:
-        """Autoclose terminal viewers (blocking cmux, outside the eval lock).
+    def _settle_terminal_viewers(
+        self, actions: list[tuple[str, str, str, bool, bool]]
+    ) -> None:
+        """Publish footers now; close only run-settled viewers, under run outcome.
 
-        A cmux close failure is visible but never changes the job's persisted
-        outcome. No view action runs once the originating session has closed.
+        Runs the blocking cmux close OUTSIDE the evaluation lock so a slow tab
+        action never stalls dispatch or report handling. Each terminal viewer's
+        own completion footer is published immediately (the per-job action taken
+        the moment its job settled, keeping each job's own outcome); a tab is
+        closed only when its whole run is terminal, and then governed by the
+        run's failure boolean so a succeeded sibling in a failed run is retained
+        too. A cmux failure is visible but never changes the job's persisted
+        outcome, and no view action runs once the originating session has closed.
         """
-        for job_id, native_id, status in closures:
+        for job_id, native_id, status, run_complete, run_failed in actions:
             if self._closed:
                 return
             with self._liveview_lock:
                 if self._closed or self._liveview is None:
                     return
+                outcome = self._liveview_outcome(job_id, status)
                 try:
-                    self._liveview.on_terminal(native_id, self._liveview_outcome(job_id, status))
-                except Exception as exc:  # noqa: BLE001 - a tab close never changes job outcome
+                    self._liveview.publish_terminal(native_id, outcome)
+                except Exception as exc:  # noqa: BLE001 - a footer never changes job outcome
                     print(
-                        f"orchestra live view close warning (job {status}): {exc}",
+                        f"orchestra live view footer warning (job {status}): {exc}",
                         file=sys.stderr,
                         flush=True,
                     )
+                if run_complete:
+                    try:
+                        self._liveview.close_for(native_id, outcome, run_failed=run_failed)
+                    except Exception as exc:  # noqa: BLE001 - a tab close never changes job outcome
+                        print(
+                            f"orchestra live view close warning (job {status}): {exc}",
+                            file=sys.stderr,
+                            flush=True,
+                        )
 
     def _resolve_liveview_target(self, target: str) -> tuple[str, str | None]:
         """Resolve an on-demand target to the native session id to open.
@@ -927,7 +1010,7 @@ class SessionRuntime:
                     # observe it. A manual viewer never closes, so this only
                     # records the authoritative status for display.
                     with suppress(Exception):  # a footer never fails the request
-                        view.on_terminal(
+                        view.publish_terminal(
                             target, self._liveview_outcome(job_id, str(settled.status))
                         )
                     self._liveview_native.pop(job_id, None)
@@ -1491,12 +1574,13 @@ class SessionRuntime:
                 self._request_delivery()
 
             self._arm_timer(snap)
-            # Note owned, now-terminal viewers whose viewer this coordinator
-            # opened. The blocking cmux close runs after the lock is released so
-            # a slow tab close never stalls dispatch or report handling.
-            closures = self._collect_terminal_closures(snap)
+            # Note owned, now-terminal viewers: each completion footer is
+            # published immediately, but a tab is closed only once its whole run
+            # is settled. The blocking cmux close runs after the lock is released
+            # so a slow tab action never stalls dispatch or report handling.
+            terminal_actions = self._collect_terminal_actions(snap)
 
-        self._close_terminal_viewers(closures)
+        self._settle_terminal_viewers(terminal_actions)
 
     def _assemble(
         self, run_ids: tuple[str, ...], snap: Any

@@ -36,6 +36,7 @@ is intentionally NOT duplicated here.
 
 from __future__ import annotations
 
+import json
 import os
 import shutil
 import threading
@@ -83,6 +84,7 @@ class FakeRenderer:
     def __init__(self) -> None:
         self.command_for: list[Path] = []
         self.wait_for: list[bool] = []
+        self.status_files: list[Path] = []
 
     def available(self) -> tuple[bool, str]:
         return (True, "")
@@ -97,6 +99,8 @@ class FakeRenderer:
     ) -> tuple[str, ...]:
         self.command_for.append(source)
         self.wait_for.append(wait)
+        if status_file is not None:
+            self.status_files.append(status_file)
         argv = ("node", "viewer.mjs", str(source))
         return (argv + ("--wait",)) if wait else argv
 
@@ -138,6 +142,7 @@ def _clean_worker_env(
     session_file_dir: Path,
     fail_suffix: str,
     delay: float,
+    verdict_suffix: str = "",
 ) -> None:
     for var in _LEAKED_ENV:
         monkeypatch.delenv(var, raising=False)
@@ -147,6 +152,7 @@ def _clean_worker_env(
     # Read by the controlled Pi stub, launched by the real worker subprocess.
     monkeypatch.setenv("FAKE_PI_SESSION_FILE_DIR", str(session_file_dir))
     monkeypatch.setenv("FAKE_PI_FAIL_SUFFIX", fail_suffix)
+    monkeypatch.setenv("FAKE_PI_VERDICT_SUFFIX", verdict_suffix)
     monkeypatch.setenv("FAKE_PI_DELAY", str(delay))
 
 
@@ -218,6 +224,7 @@ for i, tok in enumerate(argv):
 
 delay = float(os.environ.get("FAKE_PI_DELAY", "0.2"))
 fail_suffix = os.environ.get("FAKE_PI_FAIL_SUFFIX", "")
+verdict_suffix = os.environ.get("FAKE_PI_VERDICT_SUFFIX", "")
 session_dir = os.environ.get("FAKE_PI_SESSION_FILE_DIR", "/tmp")
 session_file = os.path.join(session_dir, sid.replace(":", "_") + ".jsonl")
 
@@ -242,9 +249,15 @@ for raw in sys.stdin:
               "data": {"sessionId": sid, "sessionFile": session_file}})
         emit({"type": "agent_settled", "aborted": aborted})
     elif t == "get_last_assistant_text":
+        # A verdict-failure session settles cleanly (exit/success) but returns a
+        # heading-style FAILED verdict as its final answer text.
+        if verdict_suffix and sid.endswith(verdict_suffix):
+            text = "## Verification Verdict: FAILED\\n\\nfound 3 critical issues"
+        else:
+            text = "ok " + sid
         emit({"id": m.get("id"), "type": "response",
               "command": "get_last_assistant_text",
-              "data": {"text": "ok " + sid}})
+              "data": {"text": text}})
 """
 
 
@@ -303,6 +316,7 @@ class Workflow:
         autoclose: bool,
         autoclose_error: bool,
         fail_suffix: str = "",
+        verdict_suffix: str = "",
         delay: float = 0.2,
     ) -> None:
         self.tmp = tmp_path
@@ -315,6 +329,7 @@ class Workflow:
             pi_sessions=tmp_path / "pi-sessions",
             session_file_dir=tmp_path / "session-files",
             fail_suffix=fail_suffix,
+            verdict_suffix=verdict_suffix,
             delay=delay,
         )
         self.config = load_orchestra_config()
@@ -505,17 +520,19 @@ def test_auto_verifier_success_autocloses_both_owned_viewers(
         w.close()
 
 
-def test_auto_verifier_nonsuccess_keeps_its_own_viewer_open(
+def test_auto_verifier_nonsuccess_retains_whole_run(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Non-success policy on the verifier's OWN viewer via the real workflow.
+    """A hard non-success in a run retains EVERY automatic viewer in that run.
 
-    The verifier (sequence 2) is forced to an authoritative non-success while the
-    builder succeeds. With ``liveview_autoclose=true`` and
-    ``liveview_autoclose_error=false`` the succeeded builder viewer autocloses and
-    the failed verifier viewer is retained for inspection — proving the policy
-    applies to each job's own viewer through the actual dispatch, not a substituted
-    row.
+    Owner-settled policy: the run's outcome drives the close policy for every
+    eligible automatic viewer, not each job's own status. The verifier
+    (sequence 2) is forced to an authoritative non-success while the builder
+    succeeds. With ``liveview_autoclose=true`` and ``liveview_autoclose_error=
+    false`` the run failed, so BOTH the succeeded builder viewer and the failed
+    verifier viewer are retained for inspection -- a succeeded builder is kept
+    open because its sibling failed. The builder's OWN footer still reports its
+    own ``succeeded`` outcome (no relabel).
     """
     # The native session id sanitizes a job id's colon to a dash, so the
     # Submit-queued verifier (sequence 2) runs under a session id ending "-2";
@@ -537,21 +554,99 @@ def test_auto_verifier_nonsuccess_keeps_its_own_viewer_open(
         assert builder_terminal == ["succeeded"], statuses
         assert verifier_terminal and verifier_terminal[0] != "succeeded", statuses
 
-        # Only the builder's succeeded viewer autocloses.
-        assert _wait_for(lambda: len(w.presentation.closed) == 1), (
-            f"exactly the succeeded builder viewer should close; closed "
-            f"{len(w.presentation.closed)}"
+        # The run failed, so NO automatic viewer in it closes (error flag off).
+        # With the error flag off nothing closes regardless of timing, so a
+        # settled run keeps both automatic viewers open for inspection.
+        assert w.presentation.closed == [], (
+            f"a failed run retains every automatic viewer; closed "
+            f"{[h.surface_id for h in w.presentation.closed]}"
         )
-        builder_cmd = next(
-            cmd for _p, cmd, _f in w.presentation.open_calls if cmd[2].endswith("-1.jsonl")
+        # The succeeded builder's OWN footer stays its own outcome (no relabel).
+        builder_footer = next(
+            p for p in w.renderer.status_files
+            if json.loads(p.read_text())["session_id"].endswith("-1")
         )
-        assert w.presentation.closed[0].surface_id == w.presentation.surface_for_command[builder_cmd]
-        # The verifier's own viewer is retained (non-success, error flag false).
-        verifier_cmd = next(
-            cmd for _p, cmd, _f in w.presentation.open_calls if cmd[2].endswith("-2.jsonl")
+        assert json.loads(builder_footer.read_text())["status"] == "succeeded"
+    finally:
+        w.close()
+
+
+def test_auto_verifier_reported_failure_verdict_retains_whole_run(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A verifier that exits 0 but reports a FAILED verdict retains the whole run.
+
+    This is the connected repro the process-status-only closure got wrong: the
+    Submit-queued verifier settles successfully (queue status 'succeeded') yet
+    its final answer is a heading-style ``## Verification Verdict: FAILED``.
+    The advisory report category becomes ``verification_disagreement``; the
+    builder's own footer stays its own ``succeeded`` outcome while the
+    verifier's footer reports ``reported_failure``; and because the RUN failed,
+    BOTH automatic viewers are retained under autoclose-on/error-off -- even
+    though each job's queue status is 'succeeded'.
+    """
+    w = Workflow(
+        tmp_path,
+        monkeypatch,
+        autoclose=True,
+        autoclose_error=False,
+        verdict_suffix="-2",
+    )
+    try:
+        ack = w.dispatch()
+        run_id = ack["run_id"]
+        w.await_two_viewers()
+        statuses = w.await_terminal(run_id)
+        # Queue statuses are unchanged: BOTH jobs succeeded (no state flip).
+        assert all(st == "succeeded" for _role, st in statuses.values()), statuses
+
+        # The advisory report catches the reported failure via the shared parser.
+        report = w.await_report()
+        assert report["category"] == "verification_disagreement"
+
+        # The run failed on the reported verdict, so NO automatic viewer closes.
+        assert w.presentation.closed == [], (
+            f"a reported-failure run retains every automatic viewer; closed "
+            f"{[h.surface_id for h in w.presentation.closed]}"
         )
-        verifier_surface = w.presentation.surface_for_command[verifier_cmd]
-        assert verifier_surface not in {h.surface_id for h in w.presentation.closed}
+
+        # Each job keeps its OWN footer outcome: builder succeeded, verifier
+        # shows the reported-failure display label (not a relabel to 'failed').
+        by_session = {
+            json.loads(p.read_text())["session_id"]: json.loads(p.read_text())["status"]
+            for p in w.renderer.status_files
+        }
+        builder_footer = next(v for k, v in by_session.items() if k.endswith("-1"))
+        verifier_footer = next(v for k, v in by_session.items() if k.endswith("-2"))
+        assert builder_footer == "succeeded", by_session
+        assert verifier_footer == "reported_failure", by_session
+    finally:
+        w.close()
+
+
+def test_auto_verifier_reported_failure_verdict_closes_when_error_flag_on(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The same reported-failure run closes BOTH viewers when the error flag is on."""
+    w = Workflow(
+        tmp_path,
+        monkeypatch,
+        autoclose=True,
+        autoclose_error=True,
+        verdict_suffix="-2",
+    )
+    try:
+        ack = w.dispatch()
+        run_id = ack["run_id"]
+        w.await_two_viewers()
+        statuses = w.await_terminal(run_id)
+        assert all(st == "succeeded" for _role, st in statuses.values()), statuses
+        assert _wait_for(lambda: len(w.presentation.closed) == 2), (
+            f"a failed run with the error flag on closes every automatic viewer; "
+            f"closed {len(w.presentation.closed)}"
+        )
+        closed_surfaces = {h.surface_id for h in w.presentation.closed}
+        assert closed_surfaces == set(w.presentation.surface_for_command.values())
     finally:
         w.close()
 

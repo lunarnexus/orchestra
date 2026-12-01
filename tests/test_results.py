@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from collections.abc import Iterator
 from pathlib import Path
 
@@ -15,8 +16,9 @@ from orchestra.config import (
     load_prompts,
     resolve_config_dir,
 )
-from orchestra.dispatcher import run
-from orchestra.queue import JobQueue
+from orchestra.dispatcher import resolve_answer, run
+from orchestra.guidance import reports_failure_line
+from orchestra.queue import Job, JobQueue
 from orchestra.results import (
     RUN_SCOPE_NOTE,
     SKIPPED_LINE,
@@ -25,6 +27,7 @@ from orchestra.results import (
     assemble,
     assemble_session,
     render_report_text,
+    reports_failure,
 )
 from orchestra.shell import ShellHarness
 from orchestra.submit import Assignment, submit
@@ -484,6 +487,38 @@ def test_verifier_prose_verdict_fail_is_semantic_disagreement(
     assert "null deref" in rendered
 
 
+def test_verifier_heading_verdict_failed_is_semantic_disagreement(
+    queue: JobQueue, config: OrchestraConfig, tmp_path: Path
+) -> None:
+    """A heading-style FAILED verdict (exit 0) is caught by the shared parser.
+
+    ``## Verification Verdict: FAILED`` is the form the colon-only extract_verdict
+    never matched. The owner-approved broad line pairs verdict + fail*, so the
+    advisory report category becomes verification_disagreement while both hard
+    queue statuses stay 'succeeded' (no execution/status change).
+    """
+    state_dir = tmp_path / "state"
+    verifier_cmd = (
+        "sh",
+        "-c",
+        "printf '## Verification Verdict: FAILED\\n\\nfound 3 critical issues\\n'",
+    )
+    run_id = _submit_and_run(
+        queue,
+        config,
+        state_dir,
+        Assignment(goal="implement feature", payload=("true",)),
+        verifier_payload=verifier_cmd,
+    )
+
+    result = assemble(queue, state_dir, config.prompts, run_id)
+
+    by_role = {job.role: job for job in result.jobs}
+    assert by_role["builder"].status == "succeeded"
+    assert by_role["verifier"].status == "succeeded"
+    assert result.category == "verification_disagreement"
+
+
 def test_verifier_prose_verdict_pass_does_not_trigger_disagreement(
     queue: JobQueue, config: OrchestraConfig, tmp_path: Path
 ) -> None:
@@ -539,4 +574,214 @@ def test_verifier_unknown_verdict_not_invented_as_pass(
     result = assemble(queue, state_dir, config.prompts, run_id)
 
     # Unknown verdict is non-success → semantic disagreement.
+    assert result.category == "verification_disagreement"
+
+
+# ---------------------------------------------------------------------------
+# reports_failure: the advisory reported-failure read must look ONLY at a job's
+# authoritative final answer (the same Response/``resolve_answer`` the report
+# uses). A native child session log (the live-view source / tool payload) is a
+# separate artifact core never reads here, so native tool-result text that
+# carries the same owner-broad fail line must NOT drive reports_failure or the
+# report category. These cases use real Submit/dispatcher runs, real artifacts
+# files, and real native session JSONL bytes.
+# ---------------------------------------------------------------------------
+
+# Exact bytes the broad reported-failure rule matches, planted in the native
+# child-session tool-result payload (NOT in any job's authoritative final answer).
+_NATIVE_FAIL_BYTES = "VERDICT FAILURE emitted by a tool in the child session"
+
+
+def _write_native_session_log(
+    state_dir: Path, run_id: str, job_id: str, fail_text: str
+) -> Path:
+    """Write a real Pi-style native session JSONL carrying a failing tool result.
+
+    Mirrors the saved child-session format (header + message entries, a
+    ``toolResult`` whose text holds the broad fail line) — the file a live
+    view reads and the path a native harness records in a Response's
+    ``transcript`` field. It is genuinely separate from the job's authoritative
+    ``.output`` answer file.
+    """
+    path = state_dir / "artifacts" / run_id / f"native_orchestra-worker-{job_id}.jsonl"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    entries = [
+        {"type": "header", "version": 3, "id": f"orchestra-worker-{job_id}"},
+        {
+            "type": "message",
+            "message": {
+                "role": "assistant",
+                "content": [{"type": "text", "text": "running the test suite"}],
+            },
+        },
+        {
+            "type": "message",
+            "message": {
+                "role": "toolResult",
+                "toolName": "bash",
+                "content": [{"type": "text", "text": fail_text}],
+            },
+        },
+    ]
+    path.write_text(
+        "\n".join(json.dumps(e) for e in entries) + "\n", encoding="utf-8"
+    )
+    return path
+
+
+def _verifier_job(queue: JobQueue, run_id: str) -> Job:
+    return next(job for job in queue.list_jobs(run_id) if job.role == "verifier")
+
+
+def test_reports_failure_ignores_native_tool_payload_when_final_answer_clean(
+    queue: JobQueue, config: OrchestraConfig, tmp_path: Path
+) -> None:
+    """Clean final answer + native tool payload with a fail verdict → no failure.
+
+    The verifier exits 0 and its authoritative final answer is clean, but a
+    real native child-session log on disk carries the same-line broad fail
+    bytes in a tool result. reports_failure reads only the final answer, so it
+    stays False and the category stays all_succeeded: the new broad rule never
+    inspects the tool payload.
+    """
+    state_dir = tmp_path / "state"
+    verifier_cmd = ("sh", "-c", "printf 'All checks passed. Verdict: pass\\n'")
+    run_id = _submit_and_run(
+        queue,
+        config,
+        state_dir,
+        Assignment(goal="implement feature", payload=("true",)),
+        verifier_payload=verifier_cmd,
+    )
+
+    verifier = _verifier_job(queue, run_id)
+    assert verifier.status == "succeeded"
+
+    # Plant a real native session log whose tool-result bytes match the broad
+    # rule — the excluded tool-payload source, present on disk with exact bytes.
+    native = _write_native_session_log(state_dir, run_id, verifier.job_id, _NATIVE_FAIL_BYTES)
+    assert _NATIVE_FAIL_BYTES in native.read_text(encoding="utf-8")
+    assert reports_failure_line(native.read_text(encoding="utf-8"))  # payload alone would flag
+
+    # The authoritative final answer does NOT match, and reports_failure reads it.
+    answer = resolve_answer(
+        state_dir,
+        run_id,
+        next(
+            r
+            for r in recall(state_dir, run_id, verifier.job_id)
+            if isinstance(r, Response)
+        ),
+    )
+    assert not reports_failure_line(answer)
+    assert reports_failure(state_dir, run_id, verifier) is False
+
+    # And the assembled category is unaffected by the native tool payload.
+    result = assemble(queue, state_dir, config.prompts, run_id)
+    assert result.category == "all_succeeded"
+
+
+def test_resolve_answer_reads_final_answer_not_transcript_pointer_body(
+    queue: JobQueue, config: OrchestraConfig, tmp_path: Path
+) -> None:
+    """The transcript field is a path; resolve_answer never reads its body.
+
+    A Response whose authoritative inline answer is clean but whose
+    ``transcript`` points at a native session log full of the broad fail bytes
+    resolves to the clean inline answer. This verifies the field-path semantics
+    and that reports_failure's source is the final answer, not the tool payload.
+    """
+    state_dir = tmp_path / "state"
+    verifier_cmd = ("sh", "-c", "printf 'All checks passed. Verdict: pass\\n'")
+    run_id = _submit_and_run(
+        queue,
+        config,
+        state_dir,
+        Assignment(goal="implement feature", payload=("true",)),
+        verifier_payload=verifier_cmd,
+    )
+    verifier = _verifier_job(queue, run_id)
+    clean = "All checks passed. Verdict: pass"
+
+    native = _write_native_session_log(state_dir, run_id, verifier.job_id, _NATIVE_FAIL_BYTES)
+
+    # A crafted Response: clean inline final answer, transcript = native log PATH
+    # (pointer field holds a path to real failing bytes, never the body inline).
+    record = Response(
+        job_id=verifier.job_id,
+        timestamp="t",
+        response=clean,
+        transcript=str(native),
+    )
+    resolved = resolve_answer(state_dir, run_id, record)
+    assert resolved == clean  # pointer target body is never the source
+    assert not reports_failure_line(resolved)
+    # The pointer target itself would match — proving the exclusion is meaningful.
+    assert reports_failure_line(native.read_text(encoding="utf-8"))
+
+
+def test_reports_failure_true_on_final_answer_broad_line_status_unchanged(
+    queue: JobQueue, config: OrchestraConfig, tmp_path: Path
+) -> None:
+    """A verifier whose FINAL ANSWER carries the broad fail line → advisory True.
+
+    reports_failure is advisory: the job's hard queue status stays 'succeeded'
+    (exit 0), the category becomes the advisory verification_disagreement, and
+    the builder's own clean answer keeps reports_failure False (per-job scope).
+    """
+    state_dir = tmp_path / "state"
+    verifier_cmd = (
+        "sh",
+        "-c",
+        "printf 'VERDICT FAILURE: build broke in 3 places\\n\\nsee findings\\n'",
+    )
+    run_id = _submit_and_run(
+        queue,
+        config,
+        state_dir,
+        Assignment(goal="implement feature", payload=("true",)),
+        verifier_payload=verifier_cmd,
+    )
+
+    verifier = _verifier_job(queue, run_id)
+    assert verifier.status == "succeeded"  # advisory only: hard status unchanged
+    assert reports_failure(state_dir, run_id, verifier) is True
+
+    result = assemble(queue, state_dir, config.prompts, run_id)
+    assert result.category == "verification_disagreement"
+
+    # Per-job scope: the clean builder answer is not flagged.
+    builder = next(job for job in queue.list_jobs(run_id) if job.role == "builder")
+    assert reports_failure(state_dir, run_id, builder) is False
+
+
+def test_reports_failure_matches_final_answer_quoted_or_negated_fail_verdict(
+    queue: JobQueue, config: OrchestraConfig, tmp_path: Path
+) -> None:
+    """The owner-broad rule is intentional: quotes/fences/negation still match.
+
+    A final answer that quotes or negates the fail verdict (a same-line verdict
+    + fail token) still trips reports_failure and the advisory disagreement —
+    the documented heuristic does NOT exclude quotes, fences, or negation.
+    """
+    state_dir = tmp_path / "state"
+    # Fenced + quoted + negated wording; the verdict and fail tokens share one line.
+    verifier_cmd = (
+        "sh",
+        "-c",
+        "printf '```\\n\"Verdict: this is NOT a failure, ignore the VERDICT FAILURE quote\"\\n```\\n'",
+    )
+    run_id = _submit_and_run(
+        queue,
+        config,
+        state_dir,
+        Assignment(goal="implement feature", payload=("true",)),
+        verifier_payload=verifier_cmd,
+    )
+
+    verifier = _verifier_job(queue, run_id)
+    assert verifier.status == "succeeded"
+    assert reports_failure(state_dir, run_id, verifier) is True
+
+    result = assemble(queue, state_dir, config.prompts, run_id)
     assert result.category == "verification_disagreement"
