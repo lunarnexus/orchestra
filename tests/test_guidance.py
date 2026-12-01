@@ -495,3 +495,139 @@ def test_is_semantic_failure_success_neutral_unknown_preserved() -> None:
     assert is_semantic_failure("Verdict: n/a\n") is False
     assert is_semantic_failure("Verdict: maybe\n") is True  # unknown non-success
     assert is_semantic_failure("no verdict here") is False
+
+
+# --- formatted verdict: trailing explanation / Markdown emphasis -------------
+# The verdict VALUE must be recognized independently of trailing Markdown
+# emphasis closers (``**``) or explanatory prose. The broad failure-line
+# pattern remains unchanged and wins whenever a fail token shares the line.
+
+
+def test_extract_verdict_markdown_bold_trailing_explanation() -> None:
+    # Exact real-run form: '**Verdict: PASS** — Builder output conforms...'
+    text = "**Verdict: PASS** \u2014 Builder output conforms to spec"
+    assert extract_verdict(text) == "pass"
+
+
+def test_extract_verdict_emphasis_around_label() -> None:
+    # '**Verdict:** PASS' — emphasis closes the label, value follows.
+    assert extract_verdict("**Verdict:** PASS") == "pass"
+    assert extract_verdict("__Verdict:__ passed") == "passed"
+
+
+def test_extract_verdict_bold_standalone_no_trailing() -> None:
+    # '**Verdict: PASS**' (no trailing prose) still works.
+    assert extract_verdict("**Verdict: PASS**") == "pass"
+
+
+def test_extract_verdict_trailing_parenthetical() -> None:
+    # 'Verdict: PASS (all conformance checks pass)' — parenthetical ignored.
+    assert extract_verdict("Verdict: PASS (all conformance checks pass)") == "pass"
+
+
+def test_extract_verdict_trailing_explanation_no_markdown() -> None:
+    # Verdict word followed by explanatory prose (no emphasis closers).
+    assert extract_verdict("Verdict: PASS -- all checks passed") == "pass"
+
+
+def test_extract_verdict_word_boundary_not_prefix() -> None:
+    # 'passenger' is NOT 'pass' (word boundary respected).
+    assert extract_verdict("Verdict: passenger") == "passenger"
+    assert is_semantic_failure("Verdict: passenger") is True
+
+
+def test_is_semantic_failure_false_on_formatted_pass() -> None:
+    # Formatted PASS with explanation must NOT be a semantic failure. A
+    # recognized success token followed by explanatory prose keeps its verdict
+    # (``completed`` + the trailing adverb ``successfully`` is still a success).
+    assert is_semantic_failure("**Verdict: PASS** \u2014 conforms") is False
+    assert is_semantic_failure("**Verdict:** PASS") is False
+    assert is_semantic_failure("Verdict: completed successfully") is False
+
+
+def test_is_semantic_failure_formatted_pass_with_broad_fail_wins() -> None:
+    # Even when extract_verdict resolves a success word, a same-line fail token
+    # makes the broad failure line win.
+    assert is_semantic_failure("**Verdict: PASS** \u2014 no failures") is True  # fail on line
+
+
+# --- reported bug: recognized verdict token must not absorb trailing prose ---
+# Root-cause regression for ``Verdict: PASS with observations`` (the exact real
+# verifier form). The optional second-word group that "fixed" markdown closers
+# still swallowed the following prose word (``pass with``), flipping a clear
+# success into a reported failure. A recognized verdict VALUE is a single token
+# (or the multi-word neutral phrase); trailing explanatory prose is never part
+# of the verdict. The broad same-line fail* matcher is untouched and still wins.
+
+
+def test_extract_verdict_pass_with_trailing_prose_is_not_a_failure() -> None:
+    # The reported bug, verbatim: bare 'Verdict:' + PASS + space-prose.
+    text = "Verdict: PASS with observations"
+    assert extract_verdict(text) == "pass"
+    assert is_semantic_failure(text) is False
+    assert reports_failure_line(text) is False
+
+
+# Every SUCCESS token with an explanatory suffix must classify as success. The
+# suffix deliberately includes lowercase prose that the old optional-second-word
+# group would have absorbed (short gap) and multi-word prose (long gap).
+@pytest.mark.parametrize(
+    "token",
+    ["complete", "completed", "done", "pass", "passed", "success"],
+)
+@pytest.mark.parametrize(
+    "suffix",
+    [
+        " with observations",  # short gap: single lowercase prose word
+        " with a couple of minor observations noted inline",  # long gap prose
+        " -- all conformance checks passed",
+        " for the scoped change",
+    ],
+)
+def test_extract_verdict_success_token_never_absorbs_trailing_prose(
+    token: str, suffix: str
+) -> None:
+    text = f"Verdict: {token}{suffix}"
+    assert extract_verdict(text) == token
+    assert is_semantic_failure(text) is False
+
+
+@pytest.mark.parametrize("token", ["complete", "completed", "done", "pass", "passed", "success"])
+@pytest.mark.parametrize("suffix", [" (all checks pass)", " (**all good**)", " \u2014 conforms"])
+def test_extract_verdict_success_token_markdown_and_parenthetical_suffix(
+    token: str, suffix: str
+) -> None:
+    # Markdown emphasis closers / parentheticals after the token are prose too.
+    text = f"Verdict: {token}{suffix}"
+    assert extract_verdict(text) == token
+    assert is_semantic_failure(text) is False
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "Verdict: not applicable",
+        "Verdict: Not Applicable",
+        "Verdict: NOT APPLICABLE",
+        "**Verdict:** Not Applicable",
+        "Verdict: Not applicable (out of scope)",
+    ],
+)
+def test_extract_verdict_multiword_neutral_across_casing_and_formatting(
+    text: str
+) -> None:
+    # The multi-word neutral phrase must be recognized regardless of casing or
+    # markdown/parenthetical formatting -- never reduced to 'not' (failure).
+    assert extract_verdict(text) is None
+    assert is_semantic_failure(text) is False
+
+
+@pytest.mark.parametrize(
+    "token",
+    ["maybe", "passenger", "inconclusive", "partial", "unknown"],
+)
+def test_extract_verdict_unknown_token_still_reports_failure(token: str) -> None:
+    # A word beginning with a success prefix (passenger) or an unknown verdict is
+    # never invented as pass; it stays a semantic failure.
+    assert extract_verdict(f"Verdict: {token}") == token
+    assert is_semantic_failure(f"Verdict: {token}") is True

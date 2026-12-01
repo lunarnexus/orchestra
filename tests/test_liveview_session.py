@@ -33,6 +33,7 @@ from typing import Any, Literal
 
 import pytest
 
+from orchestra import results
 from orchestra import session as session_mod
 from orchestra.config import load_orchestra_config
 from orchestra.dispatcher import record_response
@@ -602,6 +603,40 @@ def test_all_verdicts_clean_run_autocloses_on_success(
     h.finish(verifier, "succeeded")
 
     assert h.renderer.status_files[1].read_text()  # verifier footer published
+    closed = {h.surface_id for h in h.presentation.closed}
+    assert closed == {"surface-1-uuid", "surface-2-uuid"}, closed
+
+
+def test_builder_pass_with_trailing_prose_reports_all_succeeded_and_closes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Connected regression for the reported verdict-parser bug, run through the
+    # REAL SQLite queue + REAL LiveView coordinator + the shared report/retention
+    # parser (results.reports_failure -> guidance.is_semantic_failure) -- not a
+    # parser unit test in isolation. The builder's authoritative final answer is
+    # the exact real verifier form ``Verdict: PASS with observations`` (bare
+    # colon, so the colon parser DOES capture it; the old regex absorbed the
+    # trailing prose word -> misclassified as a reported failure -> the whole run
+    # was retained). With the fix the builder is a clean success, the verifier is
+    # clean, so the run is all_succeeded: with autoclose master on / error flag
+    # off BOTH automatic viewers close on run completion.
+    h = Harness(tmp_path, monkeypatch, autoclose=True, autoclose_error=False)
+    builder = h.add_job()
+    verifier = h.add_job(prereq=builder)
+    h.identity(builder)
+    h.identity(verifier)
+
+    h.record_answer(builder, "Verdict: PASS with observations \u2014 scoped change conforms")
+    h.finish(builder, "succeeded")
+    h.record_answer(verifier, "## Verification Verdict: PASS\nno issues")
+    h.finish(verifier, "succeeded")
+
+    # The report/retention path must treat the builder as a clean success (the
+    # same shared advisory parser the assembled report uses to decide
+    # all_succeeded vs verification_disagreement).
+    assert results.reports_failure(h.config.runtime.state_dir, RUN, h.queue.get_job(builder)) is False
+    assert results.reports_failure(h.config.runtime.state_dir, RUN, h.queue.get_job(verifier)) is False
+
     closed = {h.surface_id for h in h.presentation.closed}
     assert closed == {"surface-1-uuid", "surface-2-uuid"}, closed
 

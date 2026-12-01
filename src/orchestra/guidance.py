@@ -73,9 +73,17 @@ NEUTRAL_VERDICTS: frozenset[str] = frozenset(
 )
 
 # Pattern matching the Verdict: line convention from return format schemas.
-# Supports optional markdown bold/italic markers around the line.
+# Supports optional markdown bold/italic markers around the label and captures
+# ONLY a recognized verdict VALUE: either the multi-word neutral phrase
+# ``not applicable`` (case-insensitive) or a single verdict token (letters and
+# slash). The verdict vocabulary is decided by SUCCESS_VERDICTS/NEUTRAL_VERDICTS,
+# not by position, so a recognized token is never extended into an arbitrary
+# trailing prose word (e.g. ``PASS with observations`` keeps only ``PASS``);
+# emphasis closers, parentheticals and explanatory prose after the value are
+# naturally excluded because the capture stops at the first non-token character.
 _VERDICT_RE = re.compile(
-    r"^[\*_ ]*[Vv]erdict[\*_ ]*:\s*(.+?)[\*_ ]*\s*$", re.MULTILINE
+    r"^[\*_ ]*[Vv]erdict[\*_ ]*:\s*[\*_ ]*((?i:not applicable|[A-Za-z][A-Za-z/]*))",
+    re.MULTILINE,
 )
 
 # Owner-approved broad reported-failure pattern. ANY single line of a final
