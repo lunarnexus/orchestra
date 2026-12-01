@@ -18,16 +18,26 @@ import test from "node:test";
 import { fileURLToPath } from "node:url";
 
 import {
+  abbreviateSessionId,
   contextMessages,
   parseSessionFile,
   renderItems,
   renderSession,
-  tailToPrint,
+  screenUpdate,
 } from "../extensions/pi/liveview/viewer.mjs";
 
 const ANSI = /\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b\]133;[A-C]\x07/g;
+const CLEAR_FRAME = "\x1b[2J\x1b[H";
 const plain = (lines) => lines.join("\n").replace(ANSI, "");
 const plainStr = (text) => text.replace(ANSI, "");
+// A clear repaints the whole screen, so the CURRENT visible screen is whatever
+// was written after the LAST clear. Inspect that (not the raw cumulative stdout)
+// to assert one coherent snapshot rather than counting markers across re-emits.
+const visibleScreen = (raw) => {
+  const i = raw.lastIndexOf(CLEAR_FRAME);
+  return plainStr(i >= 0 ? raw.slice(i + CLEAR_FRAME.length) : raw);
+};
+const count = (haystack, needle) => haystack.split(needle).length - 1;
 
 const VIEWER = fileURLToPath(new URL("../extensions/pi/liveview/viewer.mjs", import.meta.url));
 
@@ -100,7 +110,7 @@ function sessionPath(withContent = true) {
 }
 
 test("module exposes the public viewer API", () => {
-  for (const fn of [parseSessionFile, contextMessages, renderItems, renderSession, tailToPrint]) {
+  for (const fn of [parseSessionFile, contextMessages, renderItems, renderSession, screenUpdate, abbreviateSessionId]) {
     assert.equal(typeof fn, "function");
   }
 });
@@ -211,24 +221,39 @@ test("native parsing projects entries to context messages", () => {
   rmSync(root, { recursive: true, force: true });
 });
 
-// --- tail-delta safety: no lost updates from a tool result changing earlier lines ---
+// --- screen-update decisions: append-only fast path vs coherent repaint -------
 
-test("tailToPrint prints only the new tail when the render only grew (append-only)", () => {
-  assert.deepEqual(tailToPrint(["U", "A"], ["U", "A", "X", "Y"]), ["X", "Y"]);
+test("screenUpdate appends only the new tail when the render only grew (append-only)", () => {
+  assert.deepEqual(screenUpdate(["U", "A"], 80, ["U", "A", "X", "Y"], 80, true), { action: "append", tail: ["X", "Y"] });
 });
 
-test("tailToPrint prints nothing when the render is unchanged", () => {
-  assert.deepEqual(tailToPrint(["U", "A"], ["U", "A"]), []);
+test("screenUpdate does nothing when the render is unchanged", () => {
+  assert.deepEqual(screenUpdate(["U", "A"], 80, ["U", "A"], 80, true), { action: "none" });
 });
 
-test("tailToPrint re-emits the full render when an earlier line changed", () => {
-  // A late tool result re-renders an earlier tool component: the line at index 2
-  // no longer matches what is on screen. Append-only stdout cannot reposition
-  // already-printed lines, so the whole render is re-emitted — no update is lost
-  // or left stale, at the cost of one re-render in this rare middle-change case.
-  const prev = ["U", "A", "TC1"];
-  const now = ["U", "A", "TC1 -> result", "NEXT"];
-  assert.deepEqual(tailToPrint(prev, now), now);
+test("screenUpdate repaints (not appends) when an earlier line changed", () => {
+  // A late tool result re-renders an earlier tool row: the line at index 2 no
+  // longer matches what is on screen. Append-only stdout cannot reposition it,
+  // so the screen is repainted (clear + redraw) instead of appending a second
+  // copy of the transcript — no update is lost or left stale.
+  assert.deepEqual(screenUpdate(["U", "A", "TC1"], 80, ["U", "A", "TC1 -> result", "NEXT"], 80, true), { action: "repaint" });
+});
+
+test("screenUpdate repaints on resize and paints on the first render", () => {
+  assert.deepEqual(screenUpdate(["U", "A"], 80, ["U", "A"], 60, true), { action: "repaint" }, "a width change repaints every line");
+  assert.deepEqual(screenUpdate([], undefined, ["U"], 80, false), { action: "repaint" }, "first paint establishes the screen");
+});
+
+test("abbreviateSessionId keeps the job suffix so a run's builder and verifier differ", () => {
+  const run = "7645f7f6797f432ea337d3e6a126bf68"; // 32 hex — a naive leading slice drops the suffix
+  const builder = abbreviateSessionId(`orchestra-worker-${run}-1`);
+  const verifier = abbreviateSessionId(`orchestra-worker-${run}-2`);
+  assert.ok(builder.endsWith("-1"), "builder job suffix preserved");
+  assert.ok(verifier.endsWith("-2"), "verifier job suffix preserved");
+  assert.notEqual(builder, verifier, "same run's builder and verifier are distinguishable");
+  assert.ok(builder.length <= 24, "abbreviated id fits the header budget");
+  assert.ok(abbreviateSessionId("native-session-7").endsWith("-7"), "non-worker ids keep their suffix");
+  assert.equal(abbreviateSessionId("short-id"), "short-id", "short ids are unchanged");
 });
 
 for (const [status, label] of [["succeeded", "Completed successfully"], ["failed", "Failed"], ["cancelled", "Cancelled"]]) {
@@ -249,7 +274,7 @@ test(`foreground frames the session and renders ${status} without modifying the 
     assert.ok(await waitFor(() => plainStr(getOut()).includes(label)));
     assert.equal(alive(child), true, "completion retains the viewer");
     assert.deepEqual(readFileSync(path), bytes, "no lifecycle data is written into the source session");
-    assert.equal(plainStr(getOut()).split("TOOLRESULT_MARKER").length - 1, 1, "footer does not duplicate transcript");
+    assert.equal(count(visibleScreen(getOut()), "TOOLRESULT_MARKER"), 1, "footer does not duplicate the transcript on the visible screen");
   } finally {
     await terminate(child);
     rmSync(root, { recursive: true, force: true });
@@ -257,6 +282,90 @@ test(`foreground frames the session and renders ${status} without modifying the 
 });
 
 }
+
+// --- connected regression: a late tool result repaints ONE coherent screen -----
+//
+// Drives the real viewer subprocess through the production sequence: first
+// tool-call observed, then the matching tool result is appended (an earlier
+// line changes), then a later message, then a terminal status. The VISIBLE
+// screen (content after the last clear) must hold exactly one copy of each
+// message plus the footer, with the role and job-suffixed id preserved.
+test("late tool result repaints a single visible transcript (no duplicate) with footer retained", async () => {
+  const run = "7645f7f6797f432ea337d3e6a126bf68";
+  const session = `orchestra-worker-${run}-1`;
+  const root = dir();
+  const path = join(root, `2026-01-01T00-00-00-000Z_${session}.jsonl`);
+  const statusFile = join(root, "viewer-status.json");
+  writeFileSync(statusFile, JSON.stringify({ session_id: session, role: "builder", status: "following" }));
+  // First render: user + assistant tool-call, but NO tool result yet.
+  writeFileSync(
+    path,
+    [
+      hdr(session),
+      user("u1", "REG_USER hello"),
+      asst("a1", "u1", "REG_ASSIST working", [{ type: "toolCall", id: "tc1", name: "read", arguments: { path: "/x" } }]),
+    ].join("\n") + "\n",
+  );
+  const { child, getOut } = spawnViewer([path, `--status-file=${statusFile}`]);
+  try {
+    // 1. first tool-call observed on screen.
+    assert.ok(await waitFor(() => plainStr(getOut()).includes("REG_ASSIST")), "first assistant tool-call rendered");
+    // 2. append the matching tool result: an earlier line now changes.
+    appendFileSync(path, toolres("r1", "a1", "tc1", "read", "REG_RESULT body") + "\n");
+    assert.ok(await waitFor(() => plainStr(getOut()).includes("REG_RESULT")), "tool result rendered after append");
+    // 3. a later message appends (append-only tail).
+    appendFileSync(path, asst("a2", "r1", "REG_NEXT follow-on") + "\n");
+    assert.ok(await waitFor(() => plainStr(getOut()).includes("REG_NEXT")), "later message appended");
+    // 4. terminal status -> footer.
+    writeFileSync(statusFile, JSON.stringify({ session_id: session, role: "builder", status: "succeeded" }));
+    assert.ok(await waitFor(() => plainStr(getOut()).includes("Completed successfully")), "footer shown");
+
+    // VISIBLE screen holds exactly one coherent copy of everything.
+    const screen = visibleScreen(getOut());
+    assert.equal(count(screen, "REG_USER"), 1, "user appears once on the visible screen");
+    assert.equal(count(screen, "REG_ASSIST"), 1, "assistant appears once (no duplicate from the repaint)");
+    assert.equal(count(screen, "REG_RESULT"), 1, "tool result appears once");
+    assert.equal(count(screen, "REG_NEXT"), 1, "later message appears once");
+    assert.equal(count(screen, "Completed successfully"), 1, "footer shown once");
+    assert.match(screen, /builder/, "role preserved on the visible screen");
+    assert.match(screen, /-1\b/, "job id suffix preserved in the abbreviated header");
+    assert.equal(alive(child), true, "viewer retained foreground after completion");
+  } finally {
+    await terminate(child);
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("a repaint after a terminal footer redraws the footer (latch does not hide it)", async () => {
+  const root = dir();
+  const path = join(root, "2026-01-01T00-00-00-000Z_orchestra-worker-ret-1.jsonl");
+  const statusFile = join(root, "viewer-status.json");
+  // Job already terminal at open: the footer is drawn with the first paint.
+  writeFileSync(statusFile, JSON.stringify({ session_id: "orchestra-worker-ret-1", role: "intern", status: "succeeded" }));
+  writeFileSync(
+    path,
+    [
+      hdr("orchestra-worker-ret-1"),
+      user("u1", "RET_USER hello"),
+      asst("a1", "u1", "RET_ASSIST working", [{ type: "toolCall", id: "tc1", name: "read", arguments: { path: "/x" } }]),
+    ].join("\n") + "\n",
+  );
+  const { child, getOut } = spawnViewer([path, `--status-file=${statusFile}`]);
+  try {
+    assert.ok(await waitFor(() => plainStr(getOut()).includes("Completed successfully")), "footer drawn on first paint");
+    // A tool result arrives after the footer: this changes an earlier line and
+    // forces a repaint, which must redraw the footer too (not leave it hidden).
+    appendFileSync(path, toolres("r1", "a1", "tc1", "read", "RET_RESULT body") + "\n");
+    assert.ok(await waitFor(() => plainStr(getOut()).includes("RET_RESULT")), "tool result rendered after footer");
+    const screen = visibleScreen(getOut());
+    assert.equal(count(screen, "RET_ASSIST"), 1, "transcript still one copy after the repaint");
+    assert.ok(screen.includes("RET_RESULT"), "tool result visible after repaint");
+    assert.ok(screen.includes("Completed successfully"), "footer redrawn by the repaint, not hidden by the latch");
+  } finally {
+    await terminate(child);
+    rmSync(root, { recursive: true, force: true });
+  }
+});
 
 // --- foreground waiting mode (confirmed source whose file may not exist yet) ---
 

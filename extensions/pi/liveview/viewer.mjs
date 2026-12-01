@@ -80,8 +80,10 @@ export function contextMessages(entries) {
 /**
  * Render a session's saved messages and tool results into terminal lines using
  * Pi's public native components. Returns the full rendered block for the
- * session's current context (stable, append-only, so a follower prints only
- * the tail that grew since the last render).
+ * session's current context. The follower diffs this against what is on screen
+ * (see {@link screenUpdate}): appending only the new tail when the render merely
+ * grew, and clearing + repainting the whole screen when an earlier line changed
+ * or the terminal width changed.
  */
 export function renderSession(path, options = {}) {
   const width = options.width ?? process.stdout.columns ?? DEFAULT_WIDTH;
@@ -181,22 +183,41 @@ function fail(message) {
   process.exit(1);
 }
 
-// Decide what to print given the lines already on screen (prev) and the newest
-// full render (lines). The saved session is append-only, so the common case is
-// that the on-screen lines are an exact prefix and only the tail grew — print
-// just that tail. A saved tool result, however, re-attaches to an earlier tool
-// component, so a later render can change lines before the tail (an earlier
-// line no longer matches). Append-only stdout cannot reposition already-printed
-// lines, so in that case re-emit the whole current render: no update is lost or
-// left stale, at the cost of one re-render in the rare middle-change case.
-export function tailToPrint(prev, lines) {
+// The visible update to make given what is already on screen (prev at prevWidth)
+// and the newest full render (lines at the current width). The saved session is
+// append-only, so the common case is an exact on-screen prefix with only a new
+// tail — return "append" with just that tail (no clear, no reprint). Two cases
+// cannot be expressed by appending and instead need a coherent full repaint:
+// an earlier line changed (a late tool result re-renders its tool row, so a
+// line before the tail no longer matches) or the width changed (every wrapped
+// line and the header rule re-flow). Append-only stdout cannot reposition
+// already-printed lines, so those must clear + redraw the whole screen rather
+// than append a second copy of the transcript. "none" means nothing changed.
+// `painted` is false only before the first paint (no header drawn yet).
+export function screenUpdate(prev, prevWidth, lines, width, painted) {
+  if (!painted) return { action: "repaint" };
+  if (width !== prevWidth) return { action: "repaint" };
   let common = 0;
   const n = Math.min(prev.length, lines.length);
   while (common < n && prev[common] === lines[common]) common++;
   if (common === prev.length) {
-    return lines.slice(common); // append-only fast path: only the new tail
+    const tail = lines.slice(common);
+    return tail.length ? { action: "append", tail } : { action: "none" };
   }
-  return lines; // an earlier line changed: re-emit the full render
+  return { action: "repaint" };
+}
+
+// Shorten a session id for the header to at most `max` columns while always
+// keeping the trailing job suffix (the `-1` / `-2` that distinguishes a run's
+// builder from its verifier). A plain leading slice would truncate a 32-hex run
+// id straight through that suffix and render two tabs of the same run identical.
+export function abbreviateSessionId(raw, max = 24) {
+  const id = String(raw).replace(/^orchestra-worker-/, "");
+  const suffix = id.match(/-\d+$/)?.[0] ?? "";
+  const core = suffix ? id.slice(0, id.length - suffix.length) : id;
+  if (id.length <= max) return id;
+  const budget = Math.max(1, max - suffix.length - 1); // room for the ellipsis + suffix
+  return `${core.slice(0, budget)}\u2026${suffix}`;
 }
 
 function isReadable(path) {
@@ -233,13 +254,36 @@ const TERMINAL_LABELS = {
 // announce once and keep following until it appears, then render and follow
 // appended entries. Without waiting mode a missing source fails fast. Read-only;
 // stays foreground after the subagent finishes until the surface is closed.
+const CLEAR = "\x1b[2J\x1b[H";
+
+// Paint the entire visible screen in one coherent snapshot: header rule + the
+// current transcript + (when known) the terminal outcome footer. Used for the
+// first paint and for every repaint, so the on-screen result is always exactly
+// one copy of the session with the footer last.
+function paintScreen(header, lines, width, footer) {
+  process.stdout.write(CLEAR);
+  printFrame(header, width);
+  if (lines.length) process.stdout.write(lines.join("\n") + "\n");
+  if (footer) printFrame(footer, width);
+}
+
+// Foreground follow loop. In waiting mode a not-yet-created file is expected:
+// announce once and keep following until it appears, then render and follow
+// appended entries. Without waiting mode a missing source fails fast. Updates
+// are made via screenUpdate: append the new tail when the render only grew, and
+// clear + repaint the whole screen (header, transcript, footer together) when an
+// earlier line changed or the width changed. A status-only change publishes the
+// footer once without repeating the transcript. Read-only; stays foreground
+// after the subagent finishes until the surface is closed.
 function runFollower(path, options, { wait = false, statusFile } = {}) {
   let prev = [];
+  let prevWidth;
+  let painted = false;
   let announcedWaiting = false;
-  let framed = false;
-  let outcome;
+  let header;
+  let footerDrawn;
   let state;
-  process.stdout.write("\x1b[2J\x1b[H");
+  process.stdout.write(CLEAR); // wipe the shell command line that opened the surface
   initTheme(SettingsManager.create(process.cwd()).getTheme());
   const tick = () => {
     state = readStatus(statusFile) ?? state;
@@ -249,24 +293,46 @@ function runFollower(path, options, { wait = false, statusFile } = {}) {
     try {
       // Render first so the header uses the session's configured Pi theme too.
       const lines = readable ? renderSession(path, options).lines : [];
-      if (!framed) {
+      if (header === undefined) {
         const role = state?.role ? ` · ${state.role}` : "";
-        const id = (state?.session_id ?? basename(path, ".jsonl")).replace(/^orchestra-worker-/, "").slice(0, 24);
-        printFrame(`Orchestra Live View${role}\nSession: ${id}`, width);
-        framed = true;
+        const id = abbreviateSessionId(state?.session_id ?? basename(path, ".jsonl"));
+        header = `Orchestra Live View${role}\nSession: ${id}`;
       }
-      if (!readable && !announcedWaiting) {
-        process.stdout.write(WAITING_MESSAGE + "\n");
-        announcedWaiting = true;
+      const footer = TERMINAL_LABELS[state?.status];
+      let update = screenUpdate(prev, prevWidth, lines, width, painted);
+      // The waiting notice is on screen but is not part of `lines`, so switching
+      // to real content repaints to drop it; likewise, growing the transcript
+      // once a footer is already drawn repaints so the footer stays last.
+      const ready = readable && announcedWaiting;
+      if ((update.action === "append" && footerDrawn) || ready) update = { action: "repaint" };
+      if (update.action === "repaint") {
+        if (!readable && wait) {
+          process.stdout.write(CLEAR);
+          printFrame(header, width);
+          if (!announcedWaiting) {
+            process.stdout.write(WAITING_MESSAGE + "\n");
+            announcedWaiting = true;
+          }
+        } else {
+          paintScreen(header, lines, width, footer);
+          if (ready) announcedWaiting = false;
+        }
+        footerDrawn = footer;
+      } else if (update.action === "append") {
+        process.stdout.write(update.tail.join("\n") + "\n");
+        if (footer && footer !== footerDrawn) {
+          printFrame(footer, width);
+          footerDrawn = footer;
+        }
+      } else if (footer && footer !== footerDrawn) {
+        // Status-only change: publish the footer once, without repeating the
+        // transcript (nothing on screen changed otherwise).
+        printFrame(footer, width);
+        footerDrawn = footer;
       }
-      const out = tailToPrint(prev, lines);
-      if (out.length) process.stdout.write(out.join("\n") + "\n");
       prev = lines;
-      const label = TERMINAL_LABELS[state?.status];
-      if (label && outcome !== state.status) {
-        printFrame(label, width);
-        outcome = state.status;
-      }
+      prevWidth = width;
+      painted = true;
     } catch {
       // A partial append may be readable on the next follower tick.
     }

@@ -1165,19 +1165,46 @@ class SessionRuntime:
         path, which the live-view coordinator uses to auto-open a viewer. The
         frame is still ALSO a wake trigger, so terminal/queue handling is
         unchanged; any other line (a lifecycle trigger or a malformed line) stays
-        content-agnostic. A read error simply means the channel closed (the worker
-        exited or its write end broke) — never fatal here. After the channel
-        closes, reap the worker's exit and wake once more so the final outcome is
-        evaluated even if it exited before sending a line.
+        content-agnostic. Frame handling is isolated per line: a frame whose
+        content handling raises (a viewer open, a sidecar write, an identity
+        fault) is dropped with an actionable warning and that frame is still a
+        wake trigger, so every later frame keeps reaching the evaluator. A read
+        error raised by the channel iterator itself simply means the channel
+        closed (the worker exited or its write end broke) — never fatal and never
+        retried here. After the channel closes, reap the worker's exit and wake
+        once more so the final outcome is evaluated even if it exited before
+        sending a line.
         """
         channel: Any = None
-        with suppress(Exception):  # a closed/broken channel is expected on exit
+        try:
             channel = os.fdopen(read_fd, "r")
-            for trigger in channel:
-                if not self._closed:
-                    self._consume_notify_line(trigger)
-                    self.request_evaluation()
+        except Exception:  # noqa: BLE001 - an unopenable channel is expected on exit
+            channel = None
         if channel is not None:
+            # A read error raised by the channel iterator itself means the channel
+            # closed (the worker exited or its write end broke): suppress ends the
+            # loop once, never retrying, so a broken channel can never spin this
+            # thread. Only per-frame content handling is isolated below.
+            with suppress(Exception):  # a closed/broken channel is expected on exit
+                for trigger in channel:
+                    if not self._closed:
+                        # Per-frame isolation: one bad frame (a viewer open that
+                        # raised, a sidecar write failure, an identity-handler
+                        # fault) must never terminate the channel. Drop just that
+                        # frame with an actionable warning so every later
+                        # identity/lifecycle wake still reaches the evaluator.
+                        try:
+                            self._consume_notify_line(trigger)
+                        except Exception as exc:  # noqa: BLE001 - one bad frame never ends the channel
+                            print(
+                                "orchestra live view warning: dropped one "
+                                f"notification frame for {self._parent_session}: {exc}",
+                                file=sys.stderr,
+                                flush=True,
+                            )
+                        # The frame is still a wake trigger regardless of whether
+                        # its content handling succeeded, so evaluation always runs.
+                        self.request_evaluation()
             with suppress(Exception):
                 channel.close()
         else:
