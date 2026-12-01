@@ -408,7 +408,18 @@ const TERMINAL_LABELS = {
 // announce once and keep following until it appears, then render and follow
 // appended entries. Without waiting mode a missing source fails fast. Read-only;
 // stays foreground after the subagent finishes until the surface is closed.
-const CLEAR = "\x1b[2J\x1b[H";
+//
+// The one clear every startup and repaint path emits, in this exact order:
+//   ESC[3J erase scrollback, ESC[2J erase the viewport, ESC[H home the cursor.
+// Clearing only the viewport (2J) leaves the previous frame in the terminal's
+// scrollback, so a repaint stacked another full copy of the transcript above the
+// current one — a retained viewer accumulated stale repaints in its history.
+// Erasing scrollback (3J) first makes each repaint REPLACE the prior frame rather
+// than pile beneath it. Every repaint and the startup wipe reuse this single
+// constant; there is no per-role clear path. It only affects the terminal the
+// viewer runs in: no focused/ambient cmux tab is cleared and nothing is sent to
+// the source.
+const CLEAR = "\x1b[3J\x1b[2J\x1b[H";
 
 // Paint the entire visible screen in one coherent snapshot: header rule + the
 // current transcript + (when known) the terminal outcome footer. Used for the

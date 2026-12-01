@@ -33,6 +33,61 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import Protocol
 
+# Display-only title constants. The coordinator derives a human tab title from
+# facts it already holds (the job's native session id and its role), so the
+# presentation adapter never has to know about roles, job ids, or shortening.
+_WORKER_PREFIX = "orchestra-worker-"
+# The role label used when the native session carries no role (e.g. an
+# arbitrary on-demand session). This is a legitimate display label, not an
+# error fallback -- an empty role is a normal condition for non-job sessions.
+_SESSION_LABEL = "Session"
+# Bounded-width id abbreviation: keep a short head and tail of a long id so a
+# run's jobs stay distinct while the tab title stays short. Fixed, deterministic
+# budget (no general abbreviation/format framework).
+_ID_HEAD = 6
+_ID_TAIL = 4
+
+
+def _abbreviate(core: str) -> str:
+    """Shorten ``core`` to a head + ellipsis + tail when it is long enough.
+
+    Deterministic and bounded: ids at or below the head+tail budget are returned
+    verbatim; longer ones keep the first :data:`_ID_HEAD` and last
+    :data:`_ID_TAIL` characters separated by an ellipsis.
+    """
+    if len(core) <= _ID_HEAD + _ID_TAIL:
+        return core
+    return f"{core[:_ID_HEAD]}\u2026{core[-_ID_TAIL:]}"
+
+
+def _short_job_id(native_id: str) -> str:
+    """A deterministic, bounded-width label derived from a native session id.
+
+    Strips the native worker-launch prefix (it carries no display value) and
+    preserves any terminal ``-<sequence>`` segment so two jobs in one run -- e.g.
+    the ``-1`` builder and the ``-2`` verifier of the same run -- stay distinct.
+    Only the leading run id is abbreviated (short head + tail); the sequence
+    suffix is never shortened.
+    """
+    body = native_id.removeprefix(_WORKER_PREFIX)
+    head, sep, tail = body.rpartition("-")
+    if sep and head:
+        return f"{_abbreviate(head)}{sep}{tail}"
+    return _abbreviate(body)
+
+
+def _tab_title(session_id: str, role: str) -> str:
+    """Compose the human tab title ``role \u00b7 <short-job-id>``.
+
+    ``role`` is the job's role when known (automatic and known-job manual views);
+    an empty/whitespace role -- an arbitrary native session with no associated
+    job -- renders the :data:`_SESSION_LABEL` prefix, a legitimate label rather
+    than a silent error fallback. The id segment comes from
+    :func:`_short_job_id`, so the title is deterministic and bounded.
+    """
+    label = role.strip() or _SESSION_LABEL
+    return f"{label} \u00b7 {_short_job_id(session_id)}"
+
 
 class AutocloseDecision(Enum):
     """Outcome of an autoclose policy evaluation for one finished job."""
@@ -148,10 +203,19 @@ class PresentationAdapter(Protocol):
         ...
 
     def open(
-        self, pane: str, command: tuple[str, ...], follow_focus: bool
+        self, pane: str, command: tuple[str, ...], follow_focus: bool, title: str = ""
     ) -> tuple[ViewerHandle | None, str]:
         """Create one fresh surface in ``pane`` running ``command``; return
-        (handle, "") on success, else (None, reason)."""
+        (handle, "") on success, else (None, reason).
+
+        ``title`` is the core-owned human label for the created tab. The
+        adapter applies it to the exact surface it created (never the ambient or
+        focused surface) and never fails the open because of the title: a
+        successfully created surface is returned even when the later title
+        rename is refused, since an openable-but-untitled viewer is far better
+        than orphaning a live tab. A title failure is reported as a console
+        diagnostic by the adapter, not by returning ``None``.
+        """
         ...
 
     def close(self, handle: ViewerHandle) -> tuple[bool, str]:
@@ -265,8 +329,9 @@ class LiveView:
             source, wait=confirmed_source is not None, status_file=status_file
         )
         assert self._pane is not None  # set by a successful availability()
+        title = _tab_title(session_id, role)
         handle, open_reason = self._presentation.open(
-            self._pane, command, self._settings.follow_focus
+            self._pane, command, self._settings.follow_focus, title=title
         )
         if handle is None:
             return OpenResult(False, None, f"open failed: {open_reason}")

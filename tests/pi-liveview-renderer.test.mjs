@@ -35,21 +35,86 @@ const ANSI = /\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b\]133;[A-C]\x07|\x1b\]8;;[^\x07\x1b]
 // generic fallback body line carries only the panel background, no foreground.
 const FG = /\x1b\[38;2;\d+;\d+;\d+m/;
 const BG = /\x1b\[48;2;\d+;\d+;\d+m/;
-const CLEAR_FRAME = "\x1b[2J\x1b[H";
+// The viewer's one clear: erase scrollback (CSI 3J), erase the viewport
+// (CSI 2J), home the cursor (CSI H). Kept in sync with the CLEAR constant in
+// viewer.mjs; the ordering is load-bearing — scrollback must be erased before
+// the viewport so a repaint replaces the previous frame instead of stacking a
+// stale copy above it in history.
+const CLEAR_FRAME = "\x1b[3J\x1b[2J\x1b[H";
 const plain = (lines) => lines.join("\n").replace(ANSI, "");
 const plainStr = (text) => text.replace(ANSI, "");
-// Bytes written since the LAST paint clear (CSI 2J + home). This is the
+// Bytes written since the LAST paint clear (CSI 3J + 2J + home). This is the
 // paint frame the viewer emitted to redraw the screen: it holds the most
 // recent header+transcript+footer repaint contents, not what a height-bounded
 // terminal viewport actually shows. For tall transcripts the terminal scrolls
 // and earlier post-clear bytes go into history. Tests using this helper inspect
 // the paint frame to assert the viewer's redraw contents (one copy of each
-// marker after the last clear) without depending on a VT viewport model.
+// marker after the last clear) without depending on a VT viewport model. The
+// separate vtScrollbackTrace helper below is what proves scrollback replacement.
 const lastPaintFrame = (raw) => {
   const i = raw.lastIndexOf(CLEAR_FRAME);
   return plainStr(i >= 0 ? raw.slice(i + CLEAR_FRAME.length) : raw);
 };
 const count = (haystack, needle) => haystack.split(needle).length - 1;
+
+// Every viewport clear (CSI 2J) the viewer emits must be immediately preceded by
+// a scrollback erase (CSI 3J), i.e. it always goes through the single CLEAR
+// constant. Returns the number of bare viewport clears (a 2J not preceded by the
+// full CLEAR_FRAME) — 0 means no repaint path clears the viewport while leaving
+// scrollback intact.
+const bareViewportClears = (raw) => {
+  let bare = 0;
+  let i = 0;
+  while ((i = raw.indexOf("\x1b[2J", i)) !== -1) {
+    if (!raw.slice(Math.max(0, i - 4), i + 8).includes(CLEAR_FRAME)) bare++;
+    i += 4;
+  }
+  return bare;
+};
+
+// Minimal VT emulator — only enough to prove a repaint REPLACES the previous
+// frame's scrollback rather than stacking stale copies in history. It models a
+// fixed-height viewport and the lines scrolled above it, plus the three escapes
+// the viewer emits: CSI 3J erases scrollback, CSI 2J erases the viewport, CSI H
+// homes the cursor. OSC sequences (e.g. native OSC 8 hyperlinks) and any other escape are
+// ignored. Bounded to exactly those semantics on purpose — this is not a general
+// terminal emulator, just enough to observe scrollback replacement for the clear
+// the viewer uses.
+function vtScrollbackTrace(raw, { height = 12 } = {}) {
+  let screen = Array.from({ length: height }, () => "");
+  let scrollback = [];
+  let row = 0;
+  const newline = () => {
+    row++;
+    if (row >= height) {
+      scrollback.push(screen.shift());
+      screen.push("");
+      row = height - 1;
+    }
+  };
+  let i = 0;
+  while (i < raw.length) {
+    if (raw[i] === "\x1b") {
+      if (raw.startsWith("\x1b[3J", i)) { scrollback = []; i += 4; continue; }
+      if (raw.startsWith("\x1b[2J", i)) { screen = Array.from({ length: height }, () => ""); i += 4; continue; }
+      if (raw.startsWith("\x1b[H", i)) { row = 0; i += 3; continue; }
+      if (raw[i + 1] === "]") {
+        // OSC (native OSC 8 hyperlinks) terminated by BEL or ST.
+        const bel = raw.indexOf("\x07", i);
+        const st = raw.indexOf("\x1b\\", i);
+        const end = bel < 0 ? st : st < 0 ? bel : Math.min(bel, st);
+        i = end < 0 ? raw.length : (end === st ? end + 2 : end + 1);
+        continue;
+      }
+      let j = i + 2; while (j < raw.length && !/[@-~]/.test(raw[j])) j++; i = j + 1; continue;
+    }
+    if (raw[i] === "\r") { i++; continue; }
+    if (raw[i] === "\n") { newline(); i++; continue; }
+    screen[row] += raw[i];
+    i++;
+  }
+  return { viewport: screen.join("\n"), scrollback };
+}
 
 const VIEWER = fileURLToPath(new URL("../extensions/pi/liveview/viewer.mjs", import.meta.url));
 
@@ -281,7 +346,9 @@ test(`foreground frames the session and renders ${status} without modifying the 
   try {
     assert.ok(await waitFor(() => plainStr(getOut()).includes("TOOLRESULT_MARKER")));
     const initial = plainStr(getOut());
-    assert.ok(getOut().startsWith("\x1b[2J\x1b[H"), "clears the startup shell command");
+    assert.ok(getOut().startsWith(CLEAR_FRAME), "startup wipe erases scrollback then the viewport (CSI 3J 2J H)");
+    assert.ok(getOut().indexOf("\x1b[3J") < getOut().indexOf("\x1b[2J"), "scrollback clear precedes the viewport clear");
+    assert.equal(bareViewportClears(getOut()), 0, "no repaint clears the viewport while leaving scrollback");
     assert.match(initial, /Orchestra Live View.*intern/);
     assert.match(initial, /native-session-1/);
     assert.ok(!initial.includes(label), "no completion inferred from the final saved message");
@@ -347,6 +414,83 @@ test("late tool result repaints a single paint frame (no duplicate) with footer 
     assert.match(screen, /builder/, "role preserved in the last paint frame");
     assert.match(screen, /-1\b/, "job id suffix preserved in the abbreviated header");
     assert.equal(alive(child), true, "viewer retained foreground after completion");
+  } finally {
+    await terminate(child);
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+// --- scrollback replacement (the proven cmux duplication): a repaint must ERASE
+// the terminal's scrollback (CSI 3J) before clearing the viewport, so a stale
+// frame is not left stacked above the current one in history. lastPaintFrame only
+// inspects bytes after the last clear, so it cannot see scrollback — these tests
+// feed the real viewer subprocess through a height-bounded VT model that does.
+
+test("a late tool result repaint erases scrollback instead of stacking a stale copy (VT model)", async () => {
+  const run = "7f85d556a1c94f8f9f2a3b4c5d6e7f80";
+  const session = `orchestra-worker-${run}-1`;
+  const root = dir();
+  const path = join(root, `2026-01-01T00-00-00-000Z_${session}.jsonl`);
+  const statusFile = join(root, "viewer-status.json");
+  writeFileSync(statusFile, JSON.stringify({ session_id: session, role: "builder", status: "following" }));
+  // A tall frame (header + user + assistant tool-call + many filler messages) so
+  // the top user marker scrolls into history at a small viewport height.
+  const fillers = Array.from({ length: 12 }, (_, i) =>
+    asst(`f${i}`, i === 0 ? "a1" : `f${i - 1}`, `FILLER_${i} padding line that forces the top to scroll off`),
+  );
+  writeFileSync(
+    path,
+    [hdr(session), user("u1", "VT_TOP first line"), asst("a1", "u1", "VT_ASSIST call", [{ type: "toolCall", id: "tc1", name: "bash", arguments: { command: "ls" } }]), ...fillers].join("\n") + "\n",
+  );
+  const { child, getOut } = spawnViewer([path, `--status-file=${statusFile}`]);
+  try {
+    assert.ok(await waitFor(() => getOut().includes("VT_TOP")), "tall frame painted");
+    // Append the tool result: an EARLIER line (the tool row) changes, forcing a
+    // coherent repaint, not an append.
+    appendFileSync(path, toolres("r1", "a1", "tc1", "bash", "VT_RESULT body") + "\n");
+    assert.ok(await waitFor(() => getOut().includes("VT_RESULT")), "tool result repaints an earlier line");
+    const raw = getOut();
+
+    const repaints = count(raw, CLEAR_FRAME);
+    assert.ok(repaints >= 2, `at least two repaint clears for the first paint + tool-result repaint (got ${repaints})`);
+    assert.equal(bareViewportClears(raw), 0, "every repaint clears scrollback before the viewport");
+
+    // Model a small viewport: the top user line must scroll into scrollback once,
+    // not once per repaint. Without the scrollback erase the first frame's copy
+    // would persist AND the repaint would scroll another copy above it.
+    const { viewport, scrollback } = vtScrollbackTrace(raw, { height: 8 });
+    const scrolledTop = count(scrollback.join("\n"), "VT_TOP");
+    assert.equal(scrolledTop, 1, `scrollback holds exactly one copy of the scrolled top across ${repaints} repaints`);
+    assert.equal(count(viewport, "VT_TOP"), 0, "the top line is scrolled off the bounded viewport (so scrollback is the only place it can live)");
+
+    // The final painted frame still holds one coherent copy of everything.
+    const frame = lastPaintFrame(raw);
+    assert.equal(count(frame, "VT_TOP"), 1, "user top appears once in the final frame");
+    assert.equal(count(frame, "VT_RESULT"), 1, "tool result appears once in the final frame");
+    assert.equal(alive(child), true, "viewer retained foreground");
+  } finally {
+    await terminate(child);
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("waiting → ready repaint erases scrollback and drops the stale Waiting notice (VT model)", async () => {
+  const root = dir();
+  const path = join(root, "2026-01-01T00-00-00-000Z_orchestra-worker-w2r-1.jsonl");
+  const { child, getOut } = spawnViewer([path, "--wait"]);
+  try {
+    assert.ok(await waitFor(() => getOut().includes("Waiting for session output")), "waiting announced");
+    // Create a tall source: the waiting → ready transition must repaint (drop the
+    // Waiting line) rather than append, and must clear scrollback first.
+    const fillers = Array.from({ length: 12 }, (_, i) => asst(`f${i}`, i === 0 ? "u1" : `f${i - 1}`, `W2R_FILLER_${i} line to force scroll`));
+    writeFileSync(path, [hdr("orchestra-worker-w2r-1"), user("u1", "W2R_TOP top line"), ...fillers].join("\n") + "\n");
+    assert.ok(await waitFor(() => plainStr(getOut()).includes("W2R_TOP")), "renders after creation");
+    const raw = getOut();
+    assert.equal(bareViewportClears(raw), 0, "the ready repaint erases scrollback before the viewport");
+    assert.ok(!lastPaintFrame(raw).includes("Waiting for session output"), "stale Waiting dropped from the final frame");
+    // The Waiting notice painted before creation must not linger in scrollback.
+    const { scrollback, viewport } = vtScrollbackTrace(raw, { height: 8 });
+    assert.equal(count(scrollback.join("\n") + "\n" + viewport, "Waiting for session output"), 0, "no stale Waiting retained in scrollback");
   } finally {
     await terminate(child);
     rmSync(root, { recursive: true, force: true });

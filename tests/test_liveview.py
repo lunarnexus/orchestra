@@ -19,6 +19,8 @@ from orchestra.liveview import (
     LiveView,
     LiveViewSettings,
     ViewerHandle,
+    _short_job_id,
+    _tab_title,
 )
 
 
@@ -70,6 +72,7 @@ class FakePresentation:
         self._open_ok = open_ok
         self.probe_calls = 0
         self.open_calls: list[tuple[str, tuple[str, ...], bool]] = []
+        self.titles: list[str] = []
         self.closed: list[ViewerHandle] = []
 
     def probe(self, caller: CallerContext) -> tuple[bool, str]:
@@ -77,9 +80,14 @@ class FakePresentation:
         return (self._probe_ok, self._probe_detail)
 
     def open(
-        self, pane: str, command: tuple[str, ...], follow_focus: bool
+        self,
+        pane: str,
+        command: tuple[str, ...],
+        follow_focus: bool,
+        title: str = "",
     ) -> tuple[ViewerHandle | None, str]:
         self.open_calls.append((pane, command, follow_focus))
+        self.titles.append(title)
         if not self._open_ok:
             return (None, "surface create rejected")
         surface = f"surface:{len(self.open_calls)}-uuid"
@@ -255,6 +263,83 @@ def test_tracks_independent_viewers_per_session() -> None:
     view.open_for("job:1")
     view.open_for("job:2")
     assert set(view.tracked_sessions()) == {"job:1", "job:2"}
+
+
+# --- descriptive tab title --------------------------------------------------
+
+# A realistic 32-hex run id: its builder job is ``-1`` and verifier job ``-2``.
+_RUN = "a1b2c3d4e5f60718293a4b5c6d7e8f90"
+
+
+def test_short_job_id_strips_worker_prefix_and_keeps_sequence() -> None:
+    # The native worker launch prefix carries no display value; the terminal
+    # ``-<sequence>`` is preserved so a run's jobs stay distinct.
+    assert _short_job_id(f"orchestra-worker-{_RUN}-1") == "a1b2c3\u20268f90-1"
+    assert _short_job_id(f"orchestra-worker-{_RUN}-2") == "a1b2c3\u20268f90-2"
+
+
+def test_short_job_id_is_deterministic_and_bounded() -> None:
+    first = _short_job_id(f"orchestra-worker-{_RUN}-1")
+    assert first == _short_job_id(f"orchestra-worker-{_RUN}-1")  # deterministic
+    assert len(first) < len(_RUN) + 4  # strictly shorter than the raw run id
+
+
+def test_short_job_id_handles_arbitrary_native_id() -> None:
+    # An arbitrary native session id (no worker prefix) is still rendered as a
+    # legitimate bounded label, never an error. A short id passes through.
+    short = _short_job_id("2024-01-01T00-00-00_some-session")
+    assert short  # present and non-empty
+    assert _short_job_id("abc") == "abc"  # short ids pass through verbatim
+
+
+def test_tab_title_known_role_uses_role_and_short_id() -> None:
+    assert _tab_title(f"orchestra-worker-{_RUN}-1", "builder") == "builder \u00b7 a1b2c3\u20268f90-1"
+    assert _tab_title(f"orchestra-worker-{_RUN}-2", "verifier") == "verifier \u00b7 a1b2c3\u20268f90-2"
+
+
+def test_tab_title_empty_role_uses_session_label_not_error() -> None:
+    # An empty/whitespace role is a legitimate label (arbitrary session), not a
+    # silent error fallback.
+    assert _tab_title(f"orchestra-worker-{_RUN}-1", "") == "Session \u00b7 a1b2c3\u20268f90-1"
+    assert _tab_title("whatever-native", "   ").startswith("Session \u00b7 ")
+
+
+def test_open_for_passes_role_title_to_presentation() -> None:
+    pres = FakePresentation()
+    view = _view(presentation=pres)
+    view.open_for(f"orchestra-worker-{_RUN}-1", role="builder", confirmed_source=Path("/tmp/x.jsonl"))
+    assert pres.titles == ["builder \u00b7 a1b2c3\u20268f90-1"]
+
+
+def test_open_for_two_jobs_one_run_get_distinct_titles() -> None:
+    pres = FakePresentation()
+    view = _view(presentation=pres)
+    view.open_for(f"orchestra-worker-{_RUN}-1", role="builder", confirmed_source=Path("/tmp/b.jsonl"))
+    view.open_for(f"orchestra-worker-{_RUN}-2", role="verifier", confirmed_source=Path("/tmp/v.jsonl"))
+    assert pres.titles == [
+        "builder \u00b7 a1b2c3\u20268f90-1",
+        "verifier \u00b7 a1b2c3\u20268f90-2",
+    ]
+    assert pres.titles[0] != pres.titles[1]  # builder/verifier distinct
+
+
+def test_open_for_unknown_role_title_is_session_label() -> None:
+    pres = FakePresentation()
+    view = _view(presentation=pres)
+    view.open_for("arbitrary-native-session")  # no role (manual arbitrary view)
+    assert pres.titles[0].startswith("Session \u00b7 ")
+
+
+def test_open_for_title_failure_does_not_drop_handle() -> None:
+    # The title is core-supplied; the adapter owns applying it. The coordinator
+    # only sees the presentation result: a created handle is always tracked so a
+    # title problem never orphans a live surface (rename-failure reporting lives
+    # in the adapter, exercised in tests/test_cmux.py).
+    pres = FakePresentation()
+    view = _view(presentation=pres)
+    result = view.open_for(f"orchestra-worker-{_RUN}-1", role="builder")
+    assert result.opened is True and result.handle is not None
+    assert view.tracked_sessions() == (f"orchestra-worker-{_RUN}-1",)
 
 
 # --- autoclose policy -------------------------------------------------------

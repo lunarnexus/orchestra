@@ -24,6 +24,7 @@ import os
 import re
 import shlex
 import subprocess
+import sys
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from typing import Any
@@ -202,7 +203,11 @@ class CmuxPresentationAdapter:
         return True, pane
 
     def open(
-        self, pane: str, command: tuple[str, ...], follow_focus: bool
+        self,
+        pane: str,
+        command: tuple[str, ...],
+        follow_focus: bool,
+        title: str = "",
     ) -> tuple[ViewerHandle | None, str]:
         """Create one fresh terminal surface in ``pane`` running ``command``.
 
@@ -210,6 +215,14 @@ class CmuxPresentationAdapter:
         reconstitutes the exact argv without re-interpreting any metacharacter,
         and the explicit ``--focus`` flag is passed from ``follow_focus`` (never
         assumed). The created surface's stable UUID is captured for later close.
+
+        When ``title`` is supplied, the newly created surface's tab is renamed to
+        it with one bounded ``tab-action`` rename targeting the created surface's
+        exact UUID (``new-surface`` itself has no title flag). The rename passes
+        no focus flag, because renaming a tab is not a focus-changing action and
+        the target is the explicit UUID -- never the ambient or focused tab. A
+        rename failure never orphans the created surface: the handle is returned
+        and the failure is reported as a console diagnostic.
         """
         if not pane:
             return None, "cannot open a cmux surface without a target pane"
@@ -250,7 +263,42 @@ class CmuxPresentationAdapter:
             else:
                 detail += f" (no surface_ref in keys={sorted(data)!r})"
             return None, detail
-        return ViewerHandle(session_id="", surface_id=surface_id, pane=pane), ""
+        handle = ViewerHandle(session_id="", surface_id=surface_id, pane=pane)
+        if title:
+            self._rename_tab(handle, title)
+        return handle, ""
+
+    def _rename_tab(self, handle: ViewerHandle, title: str) -> None:
+        """Rename the created surface's tab to ``title``; never orphan the surface.
+
+        One bounded ``tab-action --action rename`` targeting the created surface's
+        exact UUID (``rename-tab`` is its alias). No ``--focus`` flag is passed:
+        rename is not a focus-changing action, and passing an inapplicable flag
+        would only invite an assumption about focus behavior. On any control
+        failure this prints an actionable console diagnostic (the established
+        live-view stderr pattern) but does NOT raise: the surface was created
+        successfully and must stay tracked/owned, so a title failure is loud but
+        non-fatal -- it never turns a live tab into an orphan.
+        """
+        argv = [
+            "--action",
+            "rename",
+            "--surface",
+            handle.surface_id,
+            "--title",
+            title,
+        ]
+        workspace = self._resolve_workspace()
+        if workspace:
+            argv += ["--workspace", workspace]
+        try:
+            self._control(("tab-action",), tuple(argv))
+        except (ControlUnavailable, ValueError) as exc:
+            print(
+                f"orchestra live view tab title failed for surface {handle.surface_id}: {exc}",
+                file=sys.stderr,
+                flush=True,
+            )
 
     def close(self, handle: ViewerHandle) -> tuple[bool, str]:
         """Close exactly the handle's surface identity, scoped to the workspace.

@@ -71,7 +71,11 @@ class FakePresentation:
         return (True, "pane-uuid")
 
     def open(
-        self, pane: str, command: tuple[str, ...], follow_focus: bool
+        self,
+        pane: str,
+        command: tuple[str, ...],
+        follow_focus: bool,
+        title: str = "",
     ) -> tuple[ViewerHandle | None, str]:
         self._counter += 1
         self.open_calls.append((pane, command, follow_focus))

@@ -12,6 +12,8 @@ import shlex
 import subprocess
 from collections.abc import Sequence
 
+import pytest
+
 from orchestra.cmux import (
     CmuxPresentationAdapter,
     caller_from_env,
@@ -355,6 +357,123 @@ def test_open_without_pane_or_command_is_refused() -> None:
     assert adapter.open("", ("pi",), follow_focus=False)[1] == "cannot open a cmux surface without a target pane"
     assert adapter.open(PANE_UUID, (), follow_focus=False)[1] == "cannot open a cmux surface with an empty command"
     assert runner.calls == []
+
+
+# ---- open: descriptive tab title -------------------------------------------
+
+
+def test_open_with_title_renames_created_surface_by_exact_uuid() -> None:
+    # new-surface has no title flag, so the adapter renames the just-created
+    # surface's tab with one bounded tab-action rename targeting its exact UUID.
+    runner = FakeRunner(
+        [
+            (0, identify_payload(), ""),
+            (0, {"surface_id": CREATED_UUID, "surface_ref": "surface:99"}, ""),
+            (0, {"ok": True}, ""),
+        ]
+    )
+    adapter = CmuxPresentationAdapter(runner=runner)
+    adapter.probe(CALLER)
+
+    handle, reason = adapter.open(
+        PANE_UUID, ("pi", "view"), follow_focus=False, title="builder \u00b7 abcde\u2026f123-1"
+    )
+
+    assert reason == "" and handle is not None
+    # exactly one create + one rename (no retry).
+    assert len(runner.calls) == 3
+    rename = runner.last
+    assert "tab-action" in rename
+    assert flag_value(rename, "--action") == "rename"
+    # targets the created surface's stable UUID, never the caller/ambient surface.
+    assert flag_value(rename, "--surface") == CREATED_UUID
+    assert CALLER.surface not in rename
+    assert flag_value(rename, "--title") == "builder \u00b7 abcde\u2026f123-1"
+
+
+def test_open_title_rename_passes_no_focus_flag() -> None:
+    # Renaming a tab is not a focus-changing action; the rename must not assume
+    # or pass a focus flag, so it never steals ambient focus.
+    runner = FakeRunner(
+        [(0, {"surface_id": CREATED_UUID}, ""), (0, {"ok": True}, "")]
+    )
+    adapter = CmuxPresentationAdapter(runner=runner)
+
+    adapter.open(PANE_UUID, ("pi", "view"), follow_focus=True, title="verifier \u00b7 x")
+
+    rename = runner.last
+    assert "tab-action" in rename
+    assert "--focus" not in rename
+
+
+def test_open_title_metacharacters_stay_data_in_rename_argv() -> None:
+    # The title is ONE argv element handed straight to cmux (no local shell), so
+    # shell metacharacters in it remain literal data, never re-interpreted.
+    title = 'a"b\'c$d;e|f&g(h) `id` \\back; "quote"'
+    runner = FakeRunner(
+        [(0, {"surface_id": CREATED_UUID}, ""), (0, {"ok": True}, "")]
+    )
+    adapter = CmuxPresentationAdapter(runner=runner)
+
+    adapter.open(PANE_UUID, ("pi", "view"), follow_focus=False, title=title)
+
+    rename = runner.last
+    assert flag_value(rename, "--title") == title
+
+
+def test_open_title_omitted_when_empty_makes_no_rename_call() -> None:
+    # Default (no title) keeps the original single-call open path: no rename.
+    runner = FakeRunner([(0, {"surface_id": CREATED_UUID}, "")])
+    adapter = CmuxPresentationAdapter(runner=runner)
+
+    handle, reason = adapter.open(PANE_UUID, ("pi", "view"), follow_focus=False)
+
+    assert reason == "" and handle is not None
+    assert len(runner.calls) == 1  # only new-surface, no tab-action rename
+    assert not any("tab-action" in argv for argv in runner.calls)
+
+
+def test_open_rename_failure_keeps_handle_and_warns_loudly(capsys: pytest.CaptureFixture[str]) -> None:
+    # A failed rename must NOT orphan the successfully created surface: the
+    # handle is still returned (so completion/autoclose still own it) and the
+    # actual operation error is reported on stderr, never silently swallowed.
+    runner = FakeRunner(
+        [
+            (0, {"surface_id": CREATED_UUID}, ""),
+            (1, {}, "rename refused"),
+        ]
+    )
+    adapter = CmuxPresentationAdapter(runner=runner, env={"CMUX_WORKSPACE_ID": "ENVWS"})
+
+    handle, reason = adapter.open(
+        PANE_UUID, ("pi", "view"), follow_focus=False, title="builder \u00b7 x-1"
+    )
+
+    # Created surface is preserved as a successful, owned handle.
+    assert handle is not None and handle.surface_id == CREATED_UUID
+    assert reason == ""
+    # The real failure is surfaced to stderr, not hidden.
+    err = capsys.readouterr().err
+    assert "tab title failed" in err
+    assert CREATED_UUID in err
+    assert "rename refused" in err
+
+
+def test_open_rename_transport_failure_keeps_handle_and_warns(capsys: pytest.CaptureFixture[str]) -> None:
+    # A transport-level rename failure (timeout) likewise keeps the handle and
+    # reports the actual reason, never turning a live tab into an orphan.
+    runner = FakeRunner(
+        [(0, {"surface_id": CREATED_UUID}, ""), subprocess.TimeoutExpired]
+    )
+    adapter = CmuxPresentationAdapter(runner=runner, timeout=0.01)
+
+    handle, reason = adapter.open(
+        PANE_UUID, ("pi", "view"), follow_focus=False, title="builder \u00b7 x-1"
+    )
+
+    assert handle is not None and reason == ""
+    err = capsys.readouterr().err
+    assert "tab title failed" in err and "timed out" in err
 
 
 # ---- close ------------------------------------------------------------------

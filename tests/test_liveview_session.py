@@ -106,7 +106,11 @@ class FakePresentation:
         return (self.probe_ok, self.detail)
 
     def open(
-        self, pane: str, command: tuple[str, ...], follow_focus: bool
+        self,
+        pane: str,
+        command: tuple[str, ...],
+        follow_focus: bool,
+        title: str = "",
     ) -> tuple[ViewerHandle | None, str]:
         self.open_calls.append((pane, command, follow_focus))
         surface = f"surface-{len(self.open_calls)}-uuid"
@@ -132,12 +136,16 @@ class FailingOpenPresentation(FakePresentation):
         self.fail_count = fail_count
 
     def open(
-        self, pane: str, command: tuple[str, ...], follow_focus: bool
+        self,
+        pane: str,
+        command: tuple[str, ...],
+        follow_focus: bool,
+        title: str = "",
     ) -> tuple[ViewerHandle | None, str]:
         self.open_calls.append((pane, command, follow_focus))
         if len(self.open_calls) <= self.fail_count:
             return (None, self.reason)
-        return super().open(pane, command, follow_focus)
+        return super().open(pane, command, follow_focus, title=title)
 
 
 class BlockingPresentation(FakePresentation):
@@ -157,11 +165,15 @@ class BlockingPresentation(FakePresentation):
         self._release = release
 
     def open(
-        self, pane: str, command: tuple[str, ...], follow_focus: bool
+        self,
+        pane: str,
+        command: tuple[str, ...],
+        follow_focus: bool,
+        title: str = "",
     ) -> tuple[ViewerHandle | None, str]:
         self._entered.set()
         assert self._release.wait(5.0), "cmux open was never released"
-        return super().open(pane, command, follow_focus)
+        return super().open(pane, command, follow_focus, title=title)
 
 
 # --- fixtures ---------------------------------------------------------------

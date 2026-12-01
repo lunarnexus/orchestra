@@ -108,7 +108,11 @@ class _ObserverPresentation:
         return (True, "pane-uuid")
 
     def open(
-        self, pane: str, command: tuple[str, ...], follow_focus: bool
+        self,
+        pane: str,
+        command: tuple[str, ...],
+        follow_focus: bool,
+        title: str = "",
     ) -> tuple[ViewerHandle | None, str]:
         self.calls.append((pane, command, follow_focus))
         if len(self.calls) == 1:
