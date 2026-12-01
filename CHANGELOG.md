@@ -4,8 +4,14 @@ Notable user-facing changes to Orchestra are recorded here.
 
 ## v0.9.2
 
+### Features
+
+- **Pi liveview:** watch subagents in read-only cmux tabs with native rendering, descriptive titles, and completion status. Open automatically or on demand by session or job ID.
+- **Configurable liveview behavior:** control focus and automatic closure, including retaining failed-run output. Manually opened liveviews remain open.
+
 ### Fixes
 
+- Correctly recognize formatted PASS verdicts with trailing explanations, preventing successful results from being reported as failures.
 - Distinguish user-requested cancellations from execution failures in consolidated reports, without suggesting corrective redispatch.
 - Preserve genuine failure reporting when cancelled and failed jobs appear together.
 - Preserve completed results when a stop request races with completion.
