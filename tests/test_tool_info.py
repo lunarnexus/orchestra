@@ -17,6 +17,7 @@ from typing import Any
 import pytest
 
 from orchestra import cli
+from orchestra.config import load_orchestra_config
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 SESSION = "pi:TI1"
@@ -78,7 +79,7 @@ def test_tool_info_returns_valid_json_with_required_keys(
 
     # status sub-keys
     assert set(info["status"].keys()) == {"label", "description", "params"}
-    assert set(info["status"]["params"].keys()) == {"action", "limit", "runId"}
+    assert set(info["status"]["params"].keys()) == {"action", "limit", "runId", "sessionId"}
 
     # command sub-keys
     assert set(info["command"].keys()) == {"description", "subcommands"}
@@ -99,7 +100,8 @@ def test_tool_info_returns_valid_json_with_required_keys(
 
     # actions
     assert isinstance(info["actions"], list)
-    assert sorted(info["actions"]) == ["doctor", "help", "history", "roles", "status", "stop"]
+    # The model-callable management actions plus the user-request-only live view.
+    assert sorted(info["actions"]) == ["doctor", "help", "history", "liveview", "roles", "status", "stop"]
 
 
 def test_tool_info_all_text_fields_non_empty(
@@ -121,6 +123,7 @@ def test_tool_info_all_text_fields_non_empty(
         info["status"]["params"]["action"],
         info["status"]["params"]["limit"],
         info["status"]["params"]["runId"],
+        info["status"]["params"]["sessionId"],
         info["command"]["description"],
     ]
     for field in text_fields:
@@ -145,6 +148,27 @@ def test_tool_info_status_description_requires_explicit_request(
     assert "explicit" in desc, "tip must gate on an explicit user request"
     assert "poll" in desc, "tip must forbid polling dispatched work"
     assert "automatic" in desc, "tip must state returns arrive automatically"
+
+
+def test_tool_info_liveview_target_guides_to_job_id_not_parent(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Live-view metadata must tell the model to target a subagent by JOB ID.
+
+    Behavioral contract (not exact wording): both the status description and the
+    ``sessionId`` parameter must instruct that viewing a subagent uses the
+    Orchestra job id from the acknowledgement/report, and must distinguish that
+    from the parent session id shown in the report header. Markers keep the
+    editable wording free to reword without breaking the contract.
+    """
+    monkeypatch.setenv("ORCHESTRA_CONFIG", str(_config_dir(tmp_path)))
+    assert cli.main(["tool-info"]) == 0
+    info: dict[str, Any] = json.loads(capsys.readouterr().out)
+    status_desc = info["status"]["description"].lower()
+    session_param = info["status"]["params"]["sessionId"].lower()
+    for text in (status_desc, session_param):
+        assert "job id" in text, "live-view guidance must name the Orchestra job id"
+        assert "parent" in text, "live-view guidance must exclude the parent session id"
 
 
 def test_tool_info_dispatch_description_contains_delegation_guidance(
@@ -201,6 +225,62 @@ def test_tool_info_no_forbidden_fields(
     forbidden = {"defaultRole", "historyDefault", "errorMaps", "default_role", "history_default"}
     for key in forbidden:
         assert key not in info, f"forbidden field {key!r} in tool-info response"
+
+
+# ---------------------------------------------------------------------------
+# capability-gated projection (reusable core-owned function)
+# ---------------------------------------------------------------------------
+
+
+def _load(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Any:
+    monkeypatch.setenv("ORCHESTRA_CONFIG", str(_config_dir(tmp_path)))
+    return load_orchestra_config()
+
+
+def test_projection_available_advertises_liveview_action_and_target_help(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    info = cli.project_tool_metadata(_load(tmp_path, monkeypatch), liveview_available=True)
+    assert "liveview" in info["actions"]
+    assert "sessionId" in info["status"]["params"]
+    assert "live view" in info["status"]["description"].lower()
+
+
+def test_projection_unavailable_hides_only_liveview_from_agent_surface(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    info = cli.project_tool_metadata(_load(tmp_path, monkeypatch), liveview_available=False)
+    # The live-view action disappears from the agent-facing enum and its help text.
+    assert "liveview" not in info["actions"]
+    assert "sessionId" not in info["status"]["params"]
+    assert "live view" not in info["status"]["description"].lower()
+    assert "liveview" not in info["status"]["description"].lower()
+    # No other management action is removed: every non-liveview action remains.
+    assert sorted(info["actions"]) == sorted(cli.MANAGEMENT_HANDLERS)
+    # The manual /orch surface and core operation are untouched: the slash
+    # subcommand list still advertises liveview for the user-facing command.
+    assert "liveview" in info["command"]["subcommands"]
+
+
+def test_projection_unavailable_keeps_management_help(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Hiding liveview must not strip the general orch_status usage guidance.
+    info = cli.project_tool_metadata(_load(tmp_path, monkeypatch), liveview_available=False)
+    desc = info["status"]["description"].lower()
+    assert "explicit" in desc and "poll" in desc and "automatic" in desc
+    # The remaining management parameter help stays present.
+    assert set(info["status"]["params"]) == {"action", "limit", "runId"}
+
+
+def test_projection_dispatch_unchanged_by_capability(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    config = _load(tmp_path, monkeypatch)
+    on = cli.project_tool_metadata(config, liveview_available=True)
+    off = cli.project_tool_metadata(config, liveview_available=False)
+    assert on["dispatch"] == off["dispatch"]
+    assert on["command"] == off["command"]
 
 
 # ---------------------------------------------------------------------------

@@ -281,6 +281,18 @@ def _worker_notifier(notify_fd: int | None) -> Callable[[JobEvent], None] | None
     core state. A closed reader (the connection is gone) surfaces as a write or
     flush error, which is swallowed here so a lost reader can NEVER stop healthy
     execution or its durable finalization.
+
+    Two frame kinds share this one channel. A lifecycle event writes the
+    existing ``{run_id, job_id, status}`` wake trigger. A native-identity event
+    (a :class:`JobEvent` carrying a confirmed native session id/file) writes a
+    self-describing ``{type: "session_identity", run_id, job_id,
+    native_session_id, native_session_file}`` frame instead, so the core session
+    observer can later hand the confirmed path to the live-view opener. The
+    notifier advertises ``wants_session_identity`` so the dispatcher only runs
+    the native query when this channel will actually carry the fact; it opts in
+    only when the runtime has ``liveview_enabled`` on (the confirmed native path
+    exists solely to auto-open a viewer), and stays out when the config cannot
+    be read so no per-job native query runs for a consumer that is absent.
     """
     if notify_fd is None or notify_fd < 0:
         return None
@@ -291,26 +303,40 @@ def _worker_notifier(notify_fd: int | None) -> Callable[[JobEvent], None] | None
         # aborting a healthy execution over a missing wake channel.
         return None
     stream_lock = threading.Lock()
+    # Opt-in for native-session-identity transport, gated on auto live-view.
+    # Fail-closed: an unreadable config means no live-view consumer, so no
+    # per-job native query is issued.
+    try:
+        wants_identity = load_orchestra_config().runtime.liveview_enabled
+    except Exception:  # noqa: BLE001 - no live-view consumer if config is unreadable
+        wants_identity = False
 
     def notify(event: JobEvent) -> None:
+        native_id = getattr(event, "native_session_id", None)
+        native_file = getattr(event, "native_session_file", None)
+        if native_id is not None or native_file is not None:
+            frame: dict[str, object] = {
+                "type": "session_identity",
+                "run_id": event.run_id,
+                "job_id": event.job_id,
+                "native_session_id": native_id,
+                "native_session_file": native_file,
+            }
+        else:
+            frame = {
+                "run_id": event.run_id,
+                "job_id": event.job_id,
+                "status": event.status,
+            }
         try:
             with stream_lock:
-                channel.write(
-                    json.dumps(
-                        {
-                            "run_id": event.run_id,
-                            "job_id": event.job_id,
-                            "status": event.status,
-                        },
-                        separators=(",", ":"),
-                    )
-                    + "\n"
-                )
+                channel.write(json.dumps(frame, separators=(",", ":")) + "\n")
                 channel.flush()
         except (OSError, ValueError):
             # A closed/broken reader never affects execution or durable record.
             return
 
+    notify.wants_session_identity = wants_identity  # type: ignore[attr-defined]
     return notify
 
 
@@ -358,7 +384,7 @@ def _cmd_session(args: argparse.Namespace) -> None:
     launched execution (each in its own process group) runs to a durable outcome.
     """
     from orchestra.session import SessionRuntime, encode_line
-    from orchestra.session import _StdinSource as FrameSource
+    from orchestra.session import StdinSource as FrameSource
 
     config = _load(args)
     queue = _queue(config)
@@ -727,6 +753,10 @@ Session operations:
   history --session-id ID [--limit N]   The last N completed runs for the session, newest first.
   stop --session-id ID --run-id RUN     Cancel an active run owned by the session.
   roles                                 List configured roles, models, and skills (read-only).
+  liveview --session-id ID              (session runtime) open a read-only live view of
+    one session in the caller's cmux pane. Pass the Orchestra job id from the dispatch
+    acknowledgement/report (for example 'run:1') to view a subagent, or a native session
+    id for an arbitrary local session. On-demand only, when the user explicitly asks.
   session-return --session-id ID --run-id RUN [--run-id RUN ...]
     Assembles one consolidated return across the explicitly listed completed
     runs of the session. Assembly is blocked loudly while any job of the
@@ -871,17 +901,62 @@ ORCH_SUBCOMMANDS: tuple[str, ...] = (
     "history",
     "stop",
     "roles",
+    "liveview",
     "do",
+)
+
+# Agent-facing management-tool wording, split so the live-view guidance can be
+# withheld when the capability is unavailable. The base clause covers every
+# management action; the live-view clause and the ``sessionId`` target help are
+# appended only when the shared availability check succeeds for the session.
+# (``/orch liveview`` and the core operation are unaffected by this gate.)
+_STATUS_DESCRIPTION_BASE = (
+    "Only use this tool when the user explicitly asks for an Orchestra status, "
+    "history, control, diagnostic, or help action. Do not call it to monitor, "
+    "poll, or wait on dispatched work; returns arrive to this session "
+    "automatically. Query session and global job status, list recent history, "
+    "cancel an active run, show help, run diagnostics, or list configured "
+    "roles (read-only)."
+)
+_STATUS_DESCRIPTION_LIVEVIEW = (
+    "Open a read-only live view of one session only when the user explicitly "
+    "asks to view it (action 'liveview' with its sessionId). To view a "
+    "subagent, pass the Orchestra job id printed in the dispatch acknowledgement "
+    "or report (for example 'run:1'), not the parent session id shown in the "
+    "report header. A native session id is also accepted to view an arbitrary "
+    "local session."
+)
+_STATUS_PARAM_SESSION_ID = (
+    "Live-view target: the Orchestra job id from the dispatch acknowledgement/"
+    "report to view a subagent (not the parent session id in the report header), "
+    "or a native session id to view an arbitrary local session."
 )
 
 
 def _cmd_tool_info(args: argparse.Namespace) -> None:
     """Emit core tool metadata as one JSON object for host registration.
 
-    Dispatch description integrates a factual operation explanation with the
-    configured delegation_guidance prompt entry.
+    The baseline (load-time) projection advertises every model-callable action,
+    including live view: a host refines it per session from the core-owned
+    capability it learns during session initialization (see
+    :func:`project_tool_metadata`).
     """
     config = _load(args)
+    print(json.dumps(project_tool_metadata(config, liveview_available=True), separators=(",", ":")), flush=True)
+
+
+def project_tool_metadata(config: OrchestraConfig, *, liveview_available: bool) -> dict[str, object]:
+    """Compose the host-registration tool metadata from core config, capability-gated.
+
+    One reusable projection, shared by the load-time ``tool-info`` CLI and the
+    session-initialization reply so a host never derives a second copy. When
+    ``liveview_available`` is False, the live-view action is hidden from the
+    agent-facing management tool's action enum, description, and target help so
+    the model is not offered a path that cannot succeed. This touches only the
+    agent-facing projection: the ``/orch liveview`` subcommand, the core
+    operation, and manual viewing are unaffected and remain fully available,
+    and no other management action changes.
+    """
     delegation = config.prompts["delegation_guidance"]
     role_names = sorted(
         {"default"}
@@ -897,50 +972,46 @@ def _cmd_tool_info(args: argparse.Namespace) -> None:
         "consolidated return when every dispatched job finishes.\n\n"
         + delegation
     )
-    print(
-        json.dumps(
-            {
-                "dispatch": {
-                    "label": "Dispatch",
-                    "description": dispatch_desc,
-                    "params": {
-                        "goal": "The assignment text for the subagent.",
-                        "additionalContext": "Supplementary context text for the assignment.",
-                        "role": role_description,
-                        "taskLabel": "Short display label for this dispatch (optional).",
-                    },
-                },
-                "status": {
-                    "label": "Status",
-                    "description": (
-                        "Only use this tool when the user explicitly asks for an "
-                        "Orchestra status, history, control, diagnostic, or help "
-                        "action. Do not call it to monitor, poll, or wait on "
-                        "dispatched work; returns arrive to this session "
-                        "automatically. "
-                        "Query session and global job status, list recent history, "
-                        "cancel an active run, show help, run diagnostics, or "
-                        "list configured roles (read-only)."
-                    ),
-                    "params": {
-                        "action": "Operation to perform.",
-                        "limit": "Maximum number of history entries to return.",
-                        "runId": "Run identifier for stop actions.",
-                    },
-                },
-                "command": {
-                    "description": (
-                        "Orchestra orchestration: dispatch work to subagents, "
-                        "track active runs, retrieve consolidated returns."
-                    ),
-                    "subcommands": list(ORCH_SUBCOMMANDS),
-                },
-                "actions": list(MANAGEMENT_HANDLERS),
+
+    status_params: dict[str, str] = {
+        "action": "Operation to perform.",
+        "limit": "Maximum number of history entries to return.",
+        "runId": "Run identifier for stop actions.",
+    }
+    status_description = _STATUS_DESCRIPTION_BASE
+    actions = list(MANAGEMENT_HANDLERS)
+    if liveview_available:
+        status_params["sessionId"] = _STATUS_PARAM_SESSION_ID
+        status_description = f"{status_description} {_STATUS_DESCRIPTION_LIVEVIEW}"
+        actions = actions + ["liveview"]
+
+    return {
+        "dispatch": {
+            "label": "Dispatch",
+            "description": dispatch_desc,
+            "params": {
+                "goal": "The assignment text for the subagent.",
+                "additionalContext": "Supplementary context text for the assignment.",
+                "role": role_description,
+                "taskLabel": "Short display label for this dispatch (optional).",
             },
-            separators=(",", ":"),
-        ),
-        flush=True,
-    )
+        },
+        "status": {
+            "label": "Status",
+            "description": status_description,
+            "params": status_params,
+        },
+        "command": {
+            "description": (
+                "Orchestra orchestration: dispatch work to subagents, "
+                "track active runs, retrieve consolidated returns."
+            ),
+            # The manual /orch subcommand list is the user surface; live view
+            # stays listed here regardless of agent-facing availability.
+            "subcommands": list(ORCH_SUBCOMMANDS),
+        },
+        "actions": actions,
+    }
 
 
 if __name__ == "__main__":  # pragma: no cover

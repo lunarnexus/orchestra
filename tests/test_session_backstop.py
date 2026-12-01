@@ -2,7 +2,7 @@
 
 Gap under test (source-owned race): ``SessionRuntime.serve`` computes its poll
 timeout from ``_poll_timeout()`` *before* reading the source. The dispatch
-admission thread arms ``_next_due`` (via ``evaluate`` -> ``_arm_timer``) only
+admission thread arms ``_next_due`` (via ``_evaluate`` -> ``_arm_timer``) only
 after it has forked the worker and emitted the acknowledgement. If the serve
 loop re-enters ``source.poll(timeout=None)`` before that arming — which is the
 common case because the loop loops back within microseconds while Submit still
@@ -11,7 +11,7 @@ thread later sets ``_next_due`` but cannot wake the already-blocked poll, so the
 periodic backstop never fires until an unrelated inbound frame arrives.
 
 This test reproduces the race end to end with a REAL OS pipe feeding a REAL
-``_StdinSource`` + ``serve`` loop (not a fake poll double), a REAL launched
+``StdinSource`` + ``serve`` loop (not a fake poll double), a REAL launched
 worker subprocess running a controlled never-responding fake-pi (so the job
 stays running, the owned worker stays alive, and no completion/observer event
 ever fires), and the TEST ``interval`` constructor parameter (0.15s).
@@ -43,7 +43,7 @@ from orchestra.session import (
     KIND_REQUEST,
     KIND_STATUS,
     SessionRuntime,
-    _StdinSource,
+    StdinSource,
     encode_line,
 )
 from orchestra.terminate import launch_start_time, terminate_group
@@ -176,11 +176,11 @@ def test_backstop_wakes_idle_core_while_work_outstanding(tmp_path: Path, monkeyp
         config=config,
     )
 
-    # REAL OS pipe feeding a REAL _StdinSource (a fake poll double would hide the
+    # REAL OS pipe feeding a REAL StdinSource (a fake poll double would hide the
     # select(timeout=None) block that this race is about).
     read_fd, write_fd = os.pipe()
     source_stream = os.fdopen(read_fd, "rb", buffering=0)
-    serve_thread = threading.Thread(target=runtime.serve, args=(_StdinSource(source_stream),), daemon=True)
+    serve_thread = threading.Thread(target=runtime.serve, args=(StdinSource(source_stream),), daemon=True)
     serve_thread.start()
 
     worker_pgid: int | None = None

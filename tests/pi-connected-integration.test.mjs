@@ -139,7 +139,7 @@ try {
   const statusActionProp = tools.get('orch_status').parameters.properties.action;
   const actionEnum = statusActionProp.enum ?? statusActionProp.anyOf?.[0]?.enum;
   assert.ok(actionEnum, 'action parameter exposes enum from core actions');
-  assert.deepEqual([...actionEnum].sort(), ['doctor', 'help', 'history', 'roles', 'status', 'stop']);
+  assert.deepEqual([...actionEnum].sort(), ['doctor', 'help', 'history', 'liveview', 'roles', 'status', 'stop']);
 
   // /orch command description comes from core.
   const cmd = commands.get('orch');

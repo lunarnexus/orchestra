@@ -291,6 +291,27 @@ def render_report_text(session_return: SessionReturn) -> str:
     return "\n".join(lines) + "\n"
 
 
+def reports_failure(state_dir: Path | str, run_id: str, job: Job) -> bool:
+    """Advisory reported-failure check for one job's authoritative final answer.
+
+    Reads ONLY the job's authoritative final answer -- the same Response record
+    and :func:`orchestra.dispatcher.resolve_answer` the assembled report uses,
+    never native tool output or surrounding context -- and applies the one
+    shared guidance reported-verdict parser (:func:`is_semantic_failure`).
+
+    This is advisory display/retention evidence only: it never mutates the
+    authoritative queue status, a :class:`Outcome`, dependency release, or any
+    execution/verification semantics. A non-succeeded job reports no verdict
+    failure here because its hard status already carries the non-success.
+    """
+    if job.status != "succeeded":
+        return False
+    for record in recall(state_dir, run_id, job.job_id):
+        if isinstance(record, Response) and record.job_id == job.job_id:
+            return is_semantic_failure(resolve_answer(state_dir, run_id, record))
+    return False
+
+
 def _job_return(
     job: Job,
     responses: Mapping[str, Response],

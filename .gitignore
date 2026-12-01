@@ -3,13 +3,13 @@ __pycache__/
 .pytest_cache/
 .mypy_cache/
 .ruff_cache/
+.codegraph/
 .venv/
 build/
 dist/
 *.egg-info/
 node_modules/
 /PLAN.md
-DECISIONS.md
 state/
 logs/
 .env

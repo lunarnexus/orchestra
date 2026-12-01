@@ -4,22 +4,13 @@ Future work only. Completed items belong in `CHANGELOG.md`.
 
 ## TODO
 
-### End-to-end coverage
-
+- [ ] Statistics for various things like failed verifications, builder failures, Reviewer and Appsec revisions, etc.  We'd like to see how useful these roles are in practice, outside of just benchmarks. 
 - [ ] Full review of /orch commands
 - [ ] Fix prune
 - [ ] Add comprehensive end-to-end tests covering dispatch, execution, reporting, delivery to the originating session, and persisted end-state, including failures and recovery. Exercise real core, SQLite, and supervision with controlled external boundaries, and verify installed live-Pi delivery separately.
 
-### Repository promotion
-
-- [ ] Document how owner-managed local `SPEC.md` and `docs/DECISIONS.md` are provisioned in fresh checkouts, where these ignored files are not supplied by Git.
-
-### Benchmark follow-up
-
 - [ ] Coordinate with the `orchestra-bench` agent on Orchestra2 metrics extraction so accepted/rejected dispatches and active/completed jobs match lifecycle evidence. Implementation and verification belong in the benchmark repository.
 - [ ] Evaluate the next benchmark for delegated-scope ownership, prompt return delivery without blocking sleeps, and trust in successful builder or combined builder/verifier results. Confirm automatic verification starts only after covered builder jobs succeed and does not recur on verifiers. Check that review inputs remain stable and the orchestrator obtains user authorization before implementing scope-expanding suggestions.
-
-### Live-host validation
 
 - [ ] Verify orchestrator SPSI in the installed originating Pi session: the configured orchestrator skill appears in native system instructions while Orchestra is enabled, preserves existing instructions without accumulation, disappears when disabled, and is not injected into subagents. Connected controlled-host coverage is not installed live-host proof.
 
@@ -31,11 +22,7 @@ Future work only. Completed items belong in `CHANGELOG.md`.
 
 - [ ] Validate the dispatch-control fixes on the test server in the originating Pi chat: core-configured tool metadata visible before the first agent turn, management-tool exposure, acknowledgement IDs and optional labels from tool/slash dispatch, session-owned cancellation, readable status, prompt-triggered footer convergence, and automatic return with persisted outcomes. Verify dispatcher death after acknowledgement automatically returns a persisted failure to the idle originating chat, while healthy execution survives originating-chat loss. Use the installed extension in the originating live Pi chat; local controlled-host tests do not substitute for this proof.
 
-### Role-state naming (after test-server validation)
-
 - [ ] Rename catalog role-state values `manual` → `true` and `disabled` → `false`; choose a precise replacement for `auto` with the owner before implementation. Preserve the distinction between directly dispatchable, disabled, and automation-only roles. Defer naming and configuration/parser/test updates until dispatch-control fixes are verified, committed, and pushed for test-server validation.
-
-### Guidance tuning
 
 - [ ] Evaluate discrepancy-driven verification: confirm verifiers inspect scoped changes and reuse builder evidence, run targeted checks only for identified discrepancies, and report actual commands, results, and counts without requiring Git metadata.
 
@@ -52,8 +39,6 @@ Future work only. Completed items belong in `CHANGELOG.md`.
 - [ ] **Timed wakeup:** schedule a one-shot gentle reminder in the originating session after a delay, with an optional note and cancellation. Explore a general agent tool and automatic attachment to dispatch runs, with completed work suppressing its reminder. Check core state before waking the model; deliver an available result instead of a redundant reminder. Keep reminders separate from hard-timeout enforcement. Decide scheduler ownership, restart behavior, and delivery guarantees before implementation.
 
 - [ ] **Subagent Live View:** local-only `session_view(sessionId)` tool for arbitrary Pi sessions, not just Orchestra jobs. Open a new tab in the caller's exact cmux pane with `--focus false`; never reuse an occupied surface. Render history and follow saved messages/tool results within a few seconds using Pi's exported message/tool components; token streaming is unnecessary. Keep the viewer read-only and independent of agent execution. Quickly check session readability, renderer availability, and cmux/caller context; fail promptly without retries, installs, SSH support, or fallback into existing surfaces. Verify same-pane/no-focus opening, appended-message display, source immutability, and independent viewer closure. POC validated native rendering of 49 saved messages and simulated streaming; live Orchestra RPC attachment was not tested. Disposable reference: `/tmp/orchestra-live-view-poc.4OEFpx/` (`viewer.mjs`, `test.mjs`, `README.md`); scratch files may disappear. Session JSONL provides completed messages; reuse Pi's public `AssistantMessageComponent`/`ToolExecutionComponent` and built-in tool renderers rather than copying the UI or starting another Pi session.
-
-### Later
 
 - [ ] Named operations: named configuration entries that resolve to `submit()` calls (e.g. `auto_verify` submitting a verify operation). Deferred; revisit when a second operation is actually needed.
 - [ ] Retry tracking: track failure-category recurrence per session in guidance; when the same category repeats, escalate the return hint from tactical (e.g. "decompose and redispatch") to evaluative ("step back, analyze against original goals, propose a new approach"). New failure handling distinct from single failures, so it qualifies as a spec addition; wording TBD.

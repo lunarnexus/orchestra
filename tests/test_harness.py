@@ -208,29 +208,6 @@ def test_terminate_does_not_overwrite_earlier_timeout_termination(
     assert outcome.reason is None
 
 
-def test_request_wrap_up_is_documented_no_op(harness: ShellHarness) -> None:
-    handle = ShellHandle()
-    outcome_box: list[Outcome] = []
-
-    def run() -> None:
-        outcome_box.append(
-            harness.execute(CommandJob("j7", ("/bin/sleep", "1")), Budgets(), handle)
-        )
-
-    thread = threading.Thread(target=run)
-    thread.start()
-    try:
-        _wait_started(handle)
-        harness.request_wrap_up(handle)  # no-op; must not raise or disturb the job
-        thread.join(timeout=10)
-    finally:
-        if thread.is_alive():
-            harness.terminate(handle)
-            thread.join(timeout=5)
-    assert outcome_box[0].success
-    assert not outcome_box[0].terminated
-
-
 def test_command_not_found_is_loud(harness: ShellHarness) -> None:
     with pytest.raises(HarnessError, match="no-such-command-xyz"):
         harness.execute(CommandJob("j8", ("no-such-command-xyz",)), Budgets())

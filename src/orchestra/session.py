@@ -9,14 +9,14 @@ Responsibilities held here (all decisions about Orchestra state live in core,
 not the adapter):
 
 * Run exactly one evaluation path. Every relevant event — a host event, a
-  native result, or the periodic backstop — wakes the same ``evaluate`` pass:
+  native result, or the periodic backstop — wakes the same ``_evaluate`` pass:
   reconcile confirmed-dead dispatchers within the existing safe scope, read the
   authoritative queue ``snapshot``, render status, assemble at most one prepared
   session report from ``Results`` when the snapshot is ready, and request native
   delivery when the native session is available.
 * Coalesce bursts: at most one evaluation runs with one queued follow-up.
 * Run a single active-work timer while work is outstanding and stop it when no
-  work is outstanding or the connection closes. It invokes the same ``evaluate``;
+  work is outstanding or the connection closes. It invokes the same ``_evaluate``;
   it never wakes the model and never retries a report on its own.
 * Track native availability and compaction. A report is prepared in core and
   delivered only while the native session is available; compaction defers it.
@@ -55,8 +55,11 @@ from pathlib import Path
 from typing import Any
 
 from orchestra import reconcile, results
+from orchestra.artifacts import ArtifactsError
 from orchestra.config import OrchestraConfig
-from orchestra.queue import JobQueue
+from orchestra.dispatcher import recorded_reasons
+from orchestra.guidance import CANCEL_REASON_MARK
+from orchestra.queue import JobQueue, QueueError
 from orchestra.status import render_running_meter, render_status, running_role_counts
 from orchestra.status import status as status_query
 from orchestra.submit import SubmitError
@@ -79,7 +82,7 @@ ACTIVE_WORK_INTERVAL = 10.0
 # action catalog. Execution (dispatch) launches independent workers.
 READ_OPERATIONS = frozenset({"snapshot", "status"})
 CONTROL_OPERATIONS = frozenset(
-    {"dispatch", "history", "stop", "roles", "help", "doctor", "initial-mode", "mode", "orchestrator-instructions"}
+    {"dispatch", "history", "stop", "roles", "help", "doctor", "initial-mode", "mode", "orchestrator-instructions", "liveview"}
 )
 
 # Native context capture: the operation name the runtime asks the host to
@@ -92,6 +95,56 @@ NATIVE_CONTEXT_TIMEOUT = 120.0
 # touching the queue before giving up (bounded teardown; never waits on the
 # independent execution those threads launched, which is never joined).
 ADMISSION_JOIN_TIMEOUT = 10.0
+
+
+def _default_liveview_factory(config: OrchestraConfig) -> Any:
+    """Build the core :class:`LiveView` for a native Pi + cmux attachment.
+
+    The integration boundary: it constructs the core coordinator with the Pi
+    renderer adapter and the cmux presentation adapter and the cmux-derived
+    caller context. The core coordinator itself imports neither Pi nor cmux; only
+    here, at the harness integration seam, are those native adapters wired in, so
+    the same core policy can drive any harness. Returns ``None`` when there is no
+    cmux caller context (e.g. a plain terminal), so LiveView is silently
+    unavailable rather than guessing a target pane. Imports are deferred so an
+    attachment without live-view configuration never pays for the native modules.
+    """
+    from orchestra.cmux import CmuxPresentationAdapter, caller_from_env
+    from orchestra.liveview import LiveView, LiveViewSettings
+    from orchestra.pi_harness import PiLiveViewRenderer
+
+    caller = caller_from_env()
+    if caller is None:
+        return None
+    runtime = config.runtime
+    settings = LiveViewSettings(
+        enabled=runtime.liveview_enabled,
+        follow_focus=runtime.liveview_follow_focus,
+        autoclose=runtime.liveview_autoclose,
+        autoclose_error=runtime.liveview_autoclose_error,
+    )
+    return LiveView(
+        settings,
+        PiLiveViewRenderer(),
+        CmuxPresentationAdapter(),
+        caller,
+    )
+
+
+def _task_display_name(task_label: Any, goal: str) -> str:
+    """The human tab-title name for a dispatch: the taskLabel whole, else a short goal.
+
+    A caller-supplied ``taskLabel`` is preserved verbatim (it is the human's own
+    chosen short label); only the goal fallback is shortened to a bounded first
+    line. An empty/whitespace label is treated as not supplied, so the goal
+    fallback drives the title. Returns "" only when there is neither a usable
+    label nor goal text -- then the title degrades to the role alone.
+    """
+    from orchestra.liveview import shorten_display
+
+    if isinstance(task_label, str) and task_label.strip():
+        return task_label.strip()
+    return shorten_display(goal)
 
 
 class ConnectionClosed(RuntimeError):
@@ -133,7 +186,7 @@ class _Timeout:
 TIMEOUT = _Timeout()
 
 
-class _StdinSource:
+class StdinSource:
     """Production frame source: byte-buffered, burst-safe line reader.
 
     Two JSON frames can arrive in a single OS write. A selector watching the
@@ -237,6 +290,7 @@ class SessionRuntime:
         monotonic: Callable[[], float] = time.monotonic,
         interval: float = ACTIVE_WORK_INTERVAL,
         config: OrchestraConfig | None = None,
+        liveview_factory: Callable[[OrchestraConfig], Any] | None = None,
     ) -> None:
         if not parent_session:
             raise ValueError("parent_session must be bound from native adapter args")
@@ -259,7 +313,7 @@ class SessionRuntime:
         # admission thread, and any worker-observer thread wake the same
         # evaluator. The lock guards the coherent snapshot -> prepared/report ->
         # delivery decision region as well as _evaluating/_followup, so at most
-        # one thread runs evaluate() and a concurrent native receipt cannot mutate
+        # one thread runs _evaluate() and a concurrent native receipt cannot mutate
         # report state half-way through the snapshot decision (no duplicate
         # re-prepare of an acknowledged run).
         self._eval_lock = threading.RLock()
@@ -299,6 +353,33 @@ class SessionRuntime:
 
         # Bind the queue-owned session state (idempotent terminal baseline).
         self._queue.open_session(self._parent_session)
+
+        # LiveView coordination (read-only subagent viewing). The core-owned
+        # coordinator is built lazily once per attachment from the native
+        # adapters (renderer + cmux presentation + cmux-derived caller context);
+        # a no-config runtime or a non-cmux terminal yields None. Availability
+        # is probed once and cached inside the coordinator. ``_liveview_lock``
+        # serializes the coordinator's blocking native tab operations so they
+        # never run under the evaluation lock (dispatch/report handling stays
+        # responsive). ``_liveview_native`` maps a known job id to the native
+        # session id its viewer was opened under (automatic AND user-requested
+        # alike), so authoritative terminal transitions observed in the snapshot
+        # publish exactly that viewer's completion footer. Whether the same
+        # transition also closes the viewer is decided per-viewer by the
+        # coordinator's autoclose-eligibility ownership, not by this mapping.
+        self._liveview_factory = liveview_factory if liveview_factory is not None else _default_liveview_factory
+        self._liveview: Any = None
+        self._liveview_built = False
+        self._liveview_lock = threading.Lock()
+        self._liveview_warned = False
+        self._liveview_native: dict[str, str] = {}
+        # Transient per-run task display names, captured at dispatch from the
+        # caller-supplied taskLabel (preserved whole) or a shortened assignment
+        # goal. Keyed by run id so a run's builder and automatic verifier share
+        # one human task name while their tab roles differ. In-memory only: no
+        # durable queue/schema field, and it is reused (not recomputed) by every
+        # automatic open and on-demand view of the same run in this attachment.
+        self._run_titles: dict[str, str] = {}
 
     # -- identity ----------------------------------------------------------
 
@@ -353,14 +434,65 @@ class SessionRuntime:
                 raise ProtocolError("frame must be a JSON object")
             kind = message.get("kind")
             if kind == KIND_REQUEST:
-                return self._handle_request(message)
-            if kind == KIND_HOST_EVENT:
+                # A live-view open performs a bounded NATIVE wait (renderer probe
+                # plus a cmux open) under the coordinator's own ``_liveview_lock``.
+                # The evaluation lock must never be held across a native wait, so
+                # a live-view request is validated here and its native work runs
+                # after the lock is released below — keeping dispatch, report
+                # delivery, and status responsive to a slow or unavailable viewer.
+                deferred = self._liveview_request(message)
+                if deferred is None:
+                    return self._handle_request(message)
+            elif kind == KIND_HOST_EVENT:
                 self._handle_host_event(message)
                 return None
-            if kind == KIND_NATIVE_RESULT:
+            elif kind == KIND_NATIVE_RESULT:
                 self._handle_native_result(message)
                 return None
-            raise ProtocolError(f"unknown message kind {kind!r}")
+            else:
+                raise ProtocolError(f"unknown message kind {kind!r}")
+        # Out of the evaluation lock: run only the live-view native wait. It
+        # re-checks the closed state under ``_liveview_lock`` and keeps the same
+        # reply/error framing the in-lock control path would have produced.
+        req_id, arguments = deferred
+        return self._finish_liveview(req_id, arguments)
+
+    def _liveview_request(
+        self, message: Mapping[str, Any]
+    ) -> tuple[Any, Mapping[str, Any]] | None:
+        """Identify a validated live-view request for deferred (off-lock) handling.
+
+        Returns ``(req_id, arguments)`` for a ``liveview`` request, or ``None``
+        for any other operation so the normal in-lock path handles it unchanged.
+        A malformed live-view frame raises the SAME ``ProtocolError`` the ordinary
+        request path would, so deferring the native wait never relaxes framing.
+        """
+        if message.get("operation") != "liveview":
+            return None
+        req_id = message.get("id")
+        if not isinstance(req_id, (str, int)):
+            raise ProtocolError("request id must be a string or integer")
+        arguments = message.get("arguments", {})
+        if not isinstance(arguments, dict):
+            raise ProtocolError("request arguments must be an object")
+        return req_id, arguments
+
+    def _finish_liveview(
+        self, req_id: Any, arguments: Mapping[str, Any]
+    ) -> dict[str, Any] | None:
+        """Run the deferred live-view native open OUTSIDE the evaluation lock.
+
+        The reply/error framing matches ``_handle_control``: a genuine core error
+        is relayed as an error reply (never a fake success), while the runtime-
+        closed signal propagates as ``ConnectionClosed`` exactly as the in-lock
+        ``handle`` entry point would have raised it.
+        """
+        try:
+            return self._reply(req_id, self._op_liveview(arguments))
+        except ConnectionClosed:
+            raise
+        except Exception as exc:  # noqa: BLE001 - relay the real core error, never fake success
+            return self._error(req_id, str(exc))
 
     def _handle_request(self, message: Mapping[str, Any]) -> dict[str, Any] | None:
         req_id = message.get("id")
@@ -444,8 +576,28 @@ class SessionRuntime:
             if operation == "doctor":
                 return self._reply(req_id, self._op_doctor())
             if operation == "initial-mode":
-                mode = self._require_config().runtime.default_mode
-                return self._reply(req_id, {"mode": mode, "text": mode})
+                from orchestra import cli
+
+                config = self._require_config()
+                mode = config.runtime.default_mode
+                # Reuse the existing initialization reply to also carry the
+                # core-owned, capability-filtered management-tool metadata, so
+                # the host advertises the live-view action only when the shared
+                # availability check succeeds. One probe: this evaluates the
+                # coordinator's cached availability once (the same result the
+                # automatic and manual open paths later reuse), never a second
+                # or per-request probe.
+                tools = cli.project_tool_metadata(
+                    config, liveview_available=self._liveview_available()
+                )
+                return self._reply(
+                    req_id,
+                    {
+                        "mode": mode,
+                        "text": mode,
+                        "tools": {"actions": tools["actions"], "status": tools["status"]},
+                    },
+                )
             if operation == "mode":
                 return self._reply(req_id, self._op_mode(arguments))
             if operation == "orchestrator-instructions":
@@ -533,12 +685,478 @@ class SessionRuntime:
         text = resolve_instructions(skills_dir, names)
         return {"instructions": text}
 
+    # -- live view (read-only subagent session viewing) --------------------
+
+    def _ensure_liveview(self) -> Any:
+        """Build the LiveView coordinator once per attachment (under its lock).
+
+        Returns ``None`` for a no-config runtime or a non-cmux caller, so live
+        view is simply unavailable and never guesses a target. The factory only
+        constructs adapters (no blocking control call); availability probing is
+        the coordinator's own once-cached step.
+        """
+        if self._liveview_built:
+            return self._liveview
+        view: Any = None
+        if self._config is not None:
+            try:
+                view = self._liveview_factory(self._config)
+            except Exception:  # noqa: BLE001 - a failed build is unavailable, never fatal
+                view = None
+        self._liveview = view
+        self._liveview_built = True
+        return view
+
+    def _liveview_available(self) -> bool:
+        """Return whether live view is available for this attachment, without ever
+        failing initialization.
+
+        Builds the coordinator once and consults its single cached availability
+        (the same result the automatic and manual open paths use later, so this
+        never triggers a duplicate probe). A missing coordinator (no cmux caller
+        context) or a failed/unavailable probe means False. Availability is a
+        presentation concern and must never abort session initialization, so any
+        unexpected error is treated as unavailable rather than raised.
+        """
+        with self._liveview_lock:
+            if self._closed:
+                return False
+            view = self._ensure_liveview()
+            if view is None:
+                return False
+            try:
+                available, _detail = view.availability()
+            except Exception:  # noqa: BLE001 - capability is advisory, never fatal to init
+                return False
+            return bool(available)
+
+    def _liveview_warn_once(self, reason: str) -> None:
+        """Surface the first live-view-unavailable reason once (no per-job noise).
+
+        A viewer failure must never change a job outcome, so this is a visible
+        diagnostic on the session's stderr (the host connection forwards it),
+        emitted a single time per attachment rather than once per dispatch.
+        """
+        if self._liveview_warned:
+            return
+        self._liveview_warned = True
+        print(f"orchestra live view unavailable: {reason}", file=sys.stderr, flush=True)
+
+    def _liveview_open_failed(self, job_id: str, native_id: str, reason: str) -> None:
+        """Surface a failed automatic viewer open with its actual reason.
+
+        A viewer failure must never change a job outcome, so this is a visible
+        diagnostic on the session's stderr rather than a fallback. Unlike the
+        once-per-attachment availability note, every real failed open is reported
+        so an operational cmux failure is never hidden behind an earlier
+        unavailable diagnostic. The reason is the coordinator's own
+        :class:`~orchestra.liveview.OpenResult` reason, reported verbatim (no
+        message parsing), so the host operator sees the true failure. The failed
+        frame is simply not enrolled, so no fabricated viewer handle is tracked.
+        """
+        print(
+            f"orchestra live view failed to open for job {job_id} "
+            f"(native session {native_id}): {reason}",
+            file=sys.stderr,
+            flush=True,
+        )
+
+    def _handle_session_identity(
+        self,
+        job_id: Any,
+        run_id: Any,
+        native_id: Any,
+        native_file: Any,
+    ) -> None:
+        """Auto-open a viewer for a strictly-owned, active job from a trusted frame.
+
+        Runs on the worker-observer thread OUTSIDE the evaluation lock, so the
+        cmux open never delays dispatch/report handling. The frame's native id and
+        path are native runtime facts (from the harness's own ``get_state``),
+        never prompt text. A frame for an unknown, foreign, or already-terminal
+        job opens nothing: ownership and liveness come from the authoritative
+        queue, and an unavailable/auto-disabled view opens nothing. After a
+        successful open the mapping lets a later authoritative terminal
+        transition autoclose exactly this viewer; a job that went terminal in the
+        race window is closed/retained immediately.
+        """
+        if self._closed or not isinstance(job_id, str) or not isinstance(native_id, str):
+            return
+        with self._liveview_lock:
+            if self._closed:
+                return
+            view = self._ensure_liveview()
+            if view is None or not view.automatic_open_enabled:
+                return  # no cmux caller context, or auto opening disabled (on-demand still works)
+            try:
+                job = self._queue.get_job(job_id)
+            except Exception:  # noqa: BLE001 - unknown/foreign job cannot open a tab
+                return
+            if job.parent_session != self._parent_session or job.run_id != run_id:
+                return  # foreign: not this session's owned job
+            if job.is_terminal:
+                return  # identity-after-terminal race: nothing live to follow
+            available, detail = view.availability()
+            if not available:
+                self._liveview_warn_once(detail)
+                return
+            if not isinstance(native_file, str) or not native_file:
+                return  # no confirmed path from the native runtime: no empty tab
+            result = view.open_for(
+                native_id,
+                confirmed_source=Path(native_file),
+                role=job.role,
+                task_name=self._run_titles.get(run_id, ""),
+                autoclose_eligible=True,
+            )
+            if not result.opened:
+                # A failed open is an operational live-view concern, never a job
+                # failure: report the actual result reason (verbatim, no message
+                # parsing) naming this job/session so it is never silently dropped,
+                # and leave the job unenrolled (no fabricated viewer handle).
+                self._liveview_open_failed(job_id, native_id, result.reason)
+                return
+            self._liveview_native[job_id] = native_id
+            try:
+                current = self._queue.get_job(job_id)
+            except Exception:  # noqa: BLE001 - best-effort race recheck
+                current = None
+            if current is not None and current.is_terminal:
+                # The job finished between the liveness check and the open. Publish
+                # its footer now, but leave the viewer enrolled: closure is decided
+                # by the same run-completion rule on the guaranteed following
+                # evaluation, never by a per-job close here.
+                with suppress(Exception):  # a footer never fails the open path
+                    view.publish_terminal(native_id, self._liveview_outcome(job_id, str(current.status)))
+
+    def _liveview_outcome(self, job_id: str, status: str) -> str:
+        """Translate the authoritative status into a viewer display label.
+
+        Persisted cancellation evidence is shown as ``cancelled``, and a job
+        that succeeded in the queue yet reported a failure verdict is shown as
+        ``reported_failure`` so its footer distinguishes a reported failure
+        from a clean success. The authoritative queue status is never changed
+        here -- only the viewer's terminal label -- and the verdict check is
+        advisory (the shared results parser over the job's own final answer),
+        so it never fails the display path.
+        """
+        if status == "succeeded":
+            job = self._queue.get_job(job_id)
+            with suppress(Exception):  # a verdict read never breaks display
+                if results.reports_failure(self._state_dir, job.run_id, job):
+                    return "reported_failure"
+            return status
+        if status == "failed":
+            job = self._queue.get_job(job_id)
+            try:
+                reason = recorded_reasons(self._state_dir, job.run_id).get(job_id, "")
+            except ArtifactsError:
+                return status  # no cancellation evidence: preserve the authoritative failure
+            if CANCEL_REASON_MARK in reason:
+                return "cancelled"
+        return status
+
+    def _run_failed(self, snap: Any, run_id: str) -> bool:
+        """True when a run holds ANY hard non-success OR any reported-verdict failure.
+
+        A run's reported-failure verdict failure is read through the shared
+        advisory parser (the job's own final answer only). A run is considered
+        failed as soon as one job's queue status is not ``succeeded`` (a hard
+        non-success) or one succeeded job reports a failure verdict. This single
+        boolean drives the close policy for every eligible automatic viewer in
+        the run, so a succeeded builder whose verifier failed is retained too.
+        """
+        for job in snap.jobs:
+            if job.run_id != run_id:
+                continue
+            if job.status != "succeeded":
+                return True
+            with suppress(Exception):  # a verdict read never fails settlement
+                if results.reports_failure(self._state_dir, run_id, job):
+                    return True
+        return False
+
+    def _collect_terminal_actions(self, snap: Any) -> list[tuple[str, str, str, bool, bool]]:
+        """Note owned, now-terminal viewers under the eval lock (no blocking work).
+
+        Pure authoritative-state read over the snapshot. For every terminal job
+        this coordinator opened a viewer for, it returns a
+        ``(job_id, native_id, status, run_complete, run_failed)`` action so the
+        caller publishes the footer immediately (outside the lock) and closes
+        the tab only when the whole run is settled, under the run's outcome.
+
+        ``run_complete`` is True when EVERY job sharing the viewer's ``run_id``
+        has reached a terminal status (pending/skipped/non-viewed siblings count
+        because they are the same run's jobs). This defers tab closure past the
+        builder's own terminal event until the run's last job (e.g. its automatic
+        verifier) finishes, so a retained sibling viewer is not closed out from
+        under an operator mid-sequence. ``run_failed`` (see :meth:`_run_failed`)
+        is computed only once a run is complete and only for a run that actually
+        has a tracked viewer. The mapping entry is removed only once its run is
+        complete (the close action is emitted); otherwise it stays enrolled so a
+        later sibling's terminal wake re-examines and releases it.
+        """
+        if self._liveview is None or not self._liveview_native:
+            return []
+        # A run is complete only when none of its jobs remain non-terminal.
+        # Computed from the same snapshot, no extra query or new state.
+        run_complete: dict[str, bool] = {}
+        for job in snap.jobs:
+            if not job.is_terminal:
+                run_complete[job.run_id] = False
+            else:
+                run_complete.setdefault(job.run_id, True)
+        run_failed: dict[str, bool] = {}  # computed once per settled run
+        actions: list[tuple[str, str, str, bool, bool]] = []
+        for job in snap.jobs:
+            native_id = self._liveview_native.get(job.job_id)
+            if native_id is None or not job.is_terminal:
+                continue
+            complete = run_complete.get(job.run_id, False)
+            failed = False
+            if complete:
+                if job.run_id not in run_failed:
+                    run_failed[job.run_id] = self._run_failed(snap, job.run_id)
+                failed = run_failed[job.run_id]
+            actions.append((job.job_id, native_id, str(job.status), complete, failed))
+            if complete:
+                # Only stop tracking once we emit the close; a deferred viewer
+                # must survive to be released by a later sibling-terminal wake.
+                self._liveview_native.pop(job.job_id, None)
+        return actions
+
+    def _settle_terminal_viewers(
+        self, actions: list[tuple[str, str, str, bool, bool]]
+    ) -> None:
+        """Publish footers now; close only run-settled viewers, under run outcome.
+
+        Runs the blocking cmux close OUTSIDE the evaluation lock so a slow tab
+        action never stalls dispatch or report handling. Each terminal viewer's
+        own completion footer is published immediately (the per-job action taken
+        the moment its job settled, keeping each job's own outcome); a tab is
+        closed only when its whole run is terminal, and then governed by the
+        run's failure boolean so a succeeded sibling in a failed run is retained
+        too. A cmux failure is visible but never changes the job's persisted
+        outcome, and no view action runs once the originating session has closed.
+        """
+        for job_id, native_id, status, run_complete, run_failed in actions:
+            if self._closed:
+                return
+            with self._liveview_lock:
+                if self._closed or self._liveview is None:
+                    return
+                outcome = self._liveview_outcome(job_id, status)
+                try:
+                    self._liveview.publish_terminal(native_id, outcome)
+                except Exception as exc:  # noqa: BLE001 - a footer never changes job outcome
+                    print(
+                        f"orchestra live view footer warning (job {status}): {exc}",
+                        file=sys.stderr,
+                        flush=True,
+                    )
+                if run_complete:
+                    try:
+                        self._liveview.close_for(native_id, outcome, run_failed=run_failed)
+                    except Exception as exc:  # noqa: BLE001 - a tab close never changes job outcome
+                        print(
+                            f"orchestra live view close warning (job {status}): {exc}",
+                            file=sys.stderr,
+                            flush=True,
+                        )
+
+    def _resolve_liveview_target(self, target: str) -> tuple[str, str | None]:
+        """Resolve an on-demand target to the native session id to open.
+
+        A known Orchestra job id — the identifier printed in the dispatch
+        acknowledgement (``#<seq> <run_id>:<sequence> (<role>)``) and in each
+        report job line — resolves through the configured harness mapping to the
+        subagent's actual native session id (the worker session launched for that
+        job), NEVER the originating/parent session shown in the report header.
+        This reuses :meth:`_pi_worker_session_id`, so the ``orchestra-worker-``
+        prefix and the ``:`` -> ``-`` shape are defined in exactly one place and
+        are never applied blindly to arbitrary input.
+
+        A target that is not a known job id — a native session id, including the
+        parent a user deliberately asks to view — passes through unchanged: an
+        arbitrary supported local session remains intentionally viewable, so
+        there is no ownership ban on this read-only operation. A known job whose
+        harness has no live-view mapping (e.g. a shell job) raises an actionable
+        error rather than inventing a session.
+
+        Returns the native session id to open plus the resolved job id (or
+        ``None`` when the target was passed through as a native id).
+        """
+        try:
+            job = self._queue.get_job(target)
+        except QueueError:
+            return target, None
+        worker_id = self._pi_worker_session_id(job)
+        if worker_id is None:
+            raise ValueError(
+                f"job {job.job_id} uses a harness with no live view; pass its "
+                "native session id directly if it is viewable"
+            )
+        return worker_id, job.job_id
+
+    def _task_name_for_job(self, job: Any) -> str:
+        """Resolve a known job's tab-title task name for an on-demand view.
+
+        Prefers this attachment's transient run title (the caller-supplied
+        taskLabel preserved whole, or the shortened assignment goal captured at
+        dispatch). For a job whose run was not dispatched in this attachment,
+        falls back to the assignment goal read from the job's own structured
+        ``Task`` artifact record -- never a guess over free text. Submit writes
+        that prompt as blank-line-separated sections in a stable order (role
+        header, then the assignment goal), so the goal is read as the second
+        section of the machine ``prompt`` field and shortened for display. A
+        record with fewer than two sections (never produced by Submit) falls back
+        to the field's own first line. A missing or unreadable artifact yields ""
+        so the title degrades to the role alone rather than inventing a task or
+        appending an id.
+        """
+        from orchestra.artifacts import Task, recall
+        from orchestra.liveview import shorten_display
+
+        captured = self._run_titles.get(job.run_id)
+        if captured:
+            return captured
+        try:
+            records = recall(self._state_dir, job.run_id, job.job_id)
+        except ArtifactsError:
+            return ""
+        for record in reversed(records):
+            if isinstance(record, Task):
+                sections = record.prompt.split("\n\n")
+                goal = sections[1] if len(sections) > 1 else (sections[0] if sections else "")
+                return shorten_display(goal)
+        return ""
+
+    def _op_liveview(self, arguments: Mapping[str, Any]) -> dict[str, Any]:
+        """On-demand read-only view of one session (user-request-only).
+
+        Available regardless of ``liveview_enabled`` (that setting gates only
+        automatic opening) and subject to the normal Orchestra mode/tool controls
+        already enforced before this operation is reached. The ``sessionId``
+        accepts either an Orchestra job id from the dispatch acknowledgement or
+        report (resolved to the subagent's native session, never the parent) or
+        an arbitrary native session id (passed through, including a deliberately
+        viewed parent). The source path is resolved from the native runtime, never
+        taken from the request; an arbitrary on-demand source that is not readable
+        fails fast rather than opening an empty viewer.
+
+        A viewer opened for a known Orchestra job is enrolled in the core's
+        authoritative completion observation so it shows the same terminal-status
+        footer as an automatic viewer, but it is never autoclosed: a manual viewer
+        is not autoclose-eligible regardless of the autoclose settings. An
+        arbitrary (non-job) session has no authoritative job outcome, so it gets
+        no invented terminal status.
+        """
+        session_id = arguments.get("sessionId")
+        if not isinstance(session_id, str) or not session_id.strip():
+            raise ValueError("liveview requires a sessionId")
+        # A job id resolves to its subagent's native session through the harness
+        # mapping; a native id passes through. Runs before the view lock: it only
+        # reads authoritative queue/config state, never native control.
+        target, job_id = self._resolve_liveview_target(session_id.strip())
+        role = ""
+        task_name = ""
+        if job_id is not None:
+            try:
+                job = self._queue.get_job(job_id)
+            except QueueError:  # pragma: no cover - just resolved above
+                job = None
+            if job is not None:
+                role = job.role
+                task_name = self._task_name_for_job(job)
+        with self._liveview_lock:
+            # Re-check the closed state under the view lock: this operation now
+            # runs outside the evaluation lock, so ``close`` may have landed
+            # between validation and the native open. A closed runtime opens
+            # nothing (it raises the same ConnectionClosed the locked entry
+            # point would have raised).
+            if self._closed:
+                raise ConnectionClosed("session runtime is closed")
+            view = self._ensure_liveview()
+            if view is None:
+                raise ValueError(
+                    "live view is not available for this session (no cmux caller context)"
+                )
+            available, detail = view.availability()
+            if not available:
+                raise ValueError(f"live view is not available: {detail}")
+            # If this job already has an automatic viewer open, reuse the native
+            # id that surface was tracked under so the request dedupes against the
+            # existing surface (no duplicate tab, no autoclose-ownership change)
+            # rather than opening a second one under a predicted id.
+            key = self._liveview_native.get(job_id) if job_id is not None else None
+            target = key or target
+            # A user-requested viewer is never autoclose-eligible (default flag);
+            # it still records its job's authoritative terminal status as a footer.
+            result = view.open_for(
+                target, role=role, task_name=task_name, autoclose_eligible=False
+            )
+            if (
+                result.opened
+                and result.reason == "opened"
+                and job_id is not None
+                and key is None
+            ):
+                # Enroll a freshly opened known-job viewer in the SAME completion
+                # observation the automatic path uses, so a later authoritative
+                # terminal transition publishes this viewer's footer identically.
+                # Ownership stays manual, so that transition never closes it.
+                self._liveview_native[job_id] = target
+                try:
+                    settled = self._queue.get_job(job_id)
+                except QueueError:  # pragma: no cover - just resolved above
+                    settled = None
+                if settled is not None and settled.is_terminal:
+                    # The job already reached a terminal outcome: publish the
+                    # footer now, since an idle session may never wake again to
+                    # observe it. A manual viewer never closes, so this only
+                    # records the authoritative status for display.
+                    with suppress(Exception):  # a footer never fails the request
+                        view.publish_terminal(
+                            target, self._liveview_outcome(job_id, str(settled.status))
+                        )
+                    self._liveview_native.pop(job_id, None)
+        if not result.opened:
+            raise ValueError(f"live view could not open: {result.reason}")
+        state = "opened" if result.reason == "opened" else result.reason
+        return {
+            "session_id": target,
+            "text": f"Live view {state} for session {target}.\n",
+        }
+
+    def _pi_worker_session_id(self, job: Any) -> str | None:
+        """The Pi worker session id for ``job``, or ``None`` if it is not a Pi job.
+
+        The single Pi harness->worker-id mapping, reused by both the native
+        session-id projection and the on-demand live-view target resolution, so
+        the ``orchestra-worker-`` prefix and the role->harness check live in one
+        place and are never duplicated. Derived from the SAME plugin session-id
+        function used to launch Pi (via :func:`worker_session_id`), and only for
+        a job whose role's configured harness is Pi; a shell/Hermes or unknown
+        role, or a runtime with no configuration, yields ``None`` rather than a
+        guessed id.
+        """
+        if self._config is None:
+            return None
+        from orchestra.pi_harness import worker_session_id
+
+        role = self._config.catalog.roles.get(job.role)
+        if role is None:
+            return None
+        harness = self._config.harnesses.get(role.harness_config)
+        if harness is None or harness.harness != "pi":
+            return None
+        return worker_session_id(job.job_id)
+
     def _native_session_ids(self, snap: Any) -> list[str]:
         """Native Pi session handles for the session's owned Pi jobs.
 
-        Derived from the SAME plugin session-id function used to launch Pi, so
-        there is no duplicated ``orchestra-worker-`` prefix anywhere, and only
-        for jobs whose role's configured harness is Pi. These are transient
+        Uses :meth:`_pi_worker_session_id` (the shared harness mapping) for every
+        job in the snapshot, deduplicating the result. These are transient
         transport handles for the native renderer: nothing is cached here and no
         queue row or cost data is copied. A runtime with no configuration has no
         harness mapping and emits an empty list (injected no-config tests).
@@ -550,23 +1168,11 @@ class SessionRuntime:
         sessions and non-Pi roles are still excluded (they are not this
         session's subagent usage).
         """
-        if self._config is None:
-            return []
-        from orchestra.pi_harness import worker_session_id
-
-        harnesses = self._config.harnesses
-        roles = self._config.catalog.roles
         ids: list[str] = []
         seen: set[str] = set()
         for job in snap.jobs:
-            role = roles.get(job.role)
-            if role is None:
-                continue
-            harness = harnesses.get(role.harness_config)
-            if harness is None or harness.harness != "pi":
-                continue
-            session_id = worker_session_id(job.job_id)
-            if session_id not in seen:
+            session_id = self._pi_worker_session_id(job)
+            if session_id is not None and session_id not in seen:
                 seen.add(session_id)
                 ids.append(session_id)
         return ids
@@ -651,6 +1257,10 @@ class SessionRuntime:
         # completes during launch cannot flip readiness true — and so cannot
         # have its report delivered — before the acceptance reply below is
         # emitted, because the open admission keeps the session non-ready.
+        # Record this run's transient tab title first, so the worker's trusted
+        # identity frame can auto-open a viewer titled with the human task rather
+        # than any id; one entry covers the run's builder and automatic verifier.
+        self._run_titles[submission.run_id] = _task_display_name(task_label, goal)
         launch_error: Exception | None = None
         try:
             self._launch_worker(submission)
@@ -680,7 +1290,7 @@ class SessionRuntime:
         errors on a failed job with no response and the failed accepted jobs and
         their skipped dependencies stay inspectable.
         """
-        from orchestra.dispatcher import _record
+        from orchestra.dispatcher import record_response
 
         try:
             failed = self._queue.fail_unstarted(submission.run_id, self._parent_session)
@@ -689,7 +1299,7 @@ class SessionRuntime:
         reason = f"failed: execution launch failed: {exc}"
         for job in failed:
             if job.status == "failed":
-                _record(self._state_dir, submission.run_id, job.job_id, reason, "")
+                record_response(self._state_dir, submission.run_id, job.job_id, reason, "")
 
     def _launch_worker(self, submission: Any) -> None:
         """Launch the independent dispatcher worker for an accepted run.
@@ -763,21 +1373,53 @@ class SessionRuntime:
     ) -> None:
         """Wake the evaluator on each worker progress event, then reap its exit.
 
-        Each line read from the notification channel is a minimal wake trigger
-        (the event as a trigger only): the observer copies none of its contents
-        into core state and instead wakes the SAME evaluator, which re-reads the
-        authoritative queue. A read error simply means the channel closed (the
-        worker exited or its write end broke) — never fatal here. After the
-        channel closes, reap the worker's exit and wake once more so the final
-        outcome is evaluated even if it exited before sending a line.
+        Each line read from the notification channel is a wake trigger: the
+        observer wakes the SAME evaluator, which re-reads the authoritative queue.
+        One frame kind carries extra content the core consumes directly: a native
+        ``session_identity`` frame reports a job's trusted native session id and
+        path, which the live-view coordinator uses to auto-open a viewer. The
+        frame is still ALSO a wake trigger, so terminal/queue handling is
+        unchanged; any other line (a lifecycle trigger or a malformed line) stays
+        content-agnostic. Frame handling is isolated per line: a frame whose
+        content handling raises (a viewer open, a sidecar write, an identity
+        fault) is dropped with an actionable warning and that frame is still a
+        wake trigger, so every later frame keeps reaching the evaluator. A read
+        error raised by the channel iterator itself simply means the channel
+        closed (the worker exited or its write end broke) — never fatal and never
+        retried here. After the channel closes, reap the worker's exit and wake
+        once more so the final outcome is evaluated even if it exited before
+        sending a line.
         """
         channel: Any = None
-        with suppress(Exception):  # a closed/broken channel is expected on exit
+        try:
             channel = os.fdopen(read_fd, "r")
-            for _trigger in channel:
-                if not self._closed:
-                    self.request_evaluation()
+        except Exception:  # noqa: BLE001 - an unopenable channel is expected on exit
+            channel = None
         if channel is not None:
+            # A read error raised by the channel iterator itself means the channel
+            # closed (the worker exited or its write end broke): suppress ends the
+            # loop once, never retrying, so a broken channel can never spin this
+            # thread. Only per-frame content handling is isolated below.
+            with suppress(Exception):  # a closed/broken channel is expected on exit
+                for trigger in channel:
+                    if not self._closed:
+                        # Per-frame isolation: one bad frame (a viewer open that
+                        # raised, a sidecar write failure, an identity-handler
+                        # fault) must never terminate the channel. Drop just that
+                        # frame with an actionable warning so every later
+                        # identity/lifecycle wake still reaches the evaluator.
+                        try:
+                            self._consume_notify_line(trigger)
+                        except Exception as exc:  # noqa: BLE001 - one bad frame never ends the channel
+                            print(
+                                "orchestra live view warning: dropped one "
+                                f"notification frame for {self._parent_session}: {exc}",
+                                file=sys.stderr,
+                                flush=True,
+                            )
+                        # The frame is still a wake trigger regardless of whether
+                        # its content handling succeeded, so evaluation always runs.
+                        self.request_evaluation()
             with suppress(Exception):
                 channel.close()
         else:
@@ -787,6 +1429,28 @@ class SessionRuntime:
             proc.wait()
         if not self._closed:
             self.request_evaluation()
+
+    def _consume_notify_line(self, raw: str) -> None:
+        """Consume one notification-channel line; identity frames auto-open viewers.
+
+        Only a self-describing ``session_identity`` frame carries content the core
+        acts on directly; every other line (a plain lifecycle trigger or a
+        malformed line) is left content-agnostic — the caller still wakes the
+        evaluator. Parsing never raises out of the observer: a malformed identity
+        frame must not crash the wake path or open a tab.
+        """
+        try:
+            frame = json.loads(raw)
+        except (ValueError, TypeError):
+            return
+        if not isinstance(frame, dict) or frame.get("type") != "session_identity":
+            return
+        self._handle_session_identity(
+            frame.get("job_id"),
+            frame.get("run_id"),
+            frame.get("native_session_id"),
+            frame.get("native_session_file"),
+        )
 
     def _dispatch_ack(self, submission: Any, task_label: Any) -> dict[str, Any]:
         """Assemble the complete core-owned dispatch acknowledgement."""
@@ -930,14 +1594,16 @@ class SessionRuntime:
     # -- evaluation --------------------------------------------------------
 
     def request_evaluation(self) -> None:
-        """Wake the shared evaluator, coalescing a single queued follow-up.
+        """The entry point for evaluation: wake the evaluator, coalescing one follow-up.
 
-        At most one evaluation runs at a time; a request that arrives while one
-        is in progress schedules exactly one follow-up pass after it finishes.
-        Protected by ``_eval_lock`` so admission and observer threads cannot
-        race on evaluation state or run evaluate() concurrently. A closed
-        runtime never evaluates: an observer waking after ``close`` returns
-        without querying a queue the owner may already have closed.
+        Every event path uses this method; ``_evaluate`` is internal and is only
+        ever driven from here, so no caller can reach an evaluation pass outside
+        this gate. At most one evaluation runs at a time; a request that arrives
+        while one is in progress schedules exactly one follow-up pass after it
+        finishes. Protected by ``_eval_lock`` so admission and observer threads
+        cannot race on evaluation state or run ``_evaluate`` concurrently. A
+        closed runtime never evaluates: an observer waking after ``close``
+        returns without querying a queue the owner may already have closed.
         """
         with self._eval_lock:
             if self._closed:
@@ -948,7 +1614,7 @@ class SessionRuntime:
             self._evaluating = True
         try:
             while True:
-                self.evaluate()
+                self._evaluate()
                 with self._eval_lock:
                     if not self._followup:
                         break
@@ -957,8 +1623,11 @@ class SessionRuntime:
             with self._eval_lock:
                 self._evaluating = False
 
-    def evaluate(self) -> None:
+    def _evaluate(self) -> None:
         """Run one evaluation pass over the authoritative queue state.
+
+        Internal: driven only by ``request_evaluation``, which owns admission,
+        serialization, and coalescing.
 
         Reconcile confirmed-dead dispatchers in the existing safe scope, take
         the queue snapshot, emit status, prepare at most one report when ready,
@@ -1015,6 +1684,13 @@ class SessionRuntime:
                 self._request_delivery()
 
             self._arm_timer(snap)
+            # Note owned, now-terminal viewers: each completion footer is
+            # published immediately, but a tab is closed only once its whole run
+            # is settled. The blocking cmux close runs after the lock is released
+            # so a slow tab action never stalls dispatch or report handling.
+            terminal_actions = self._collect_terminal_actions(snap)
+
+        self._settle_terminal_viewers(terminal_actions)
 
     def _assemble(
         self, run_ids: tuple[str, ...], snap: Any

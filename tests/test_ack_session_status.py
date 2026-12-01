@@ -116,7 +116,7 @@ def test_ack_has_session_status_snapshot_after_submit(
     # Snapshot is session-specific: SESSION had 1 running + 1 pending seeded, and
     # this real dispatch added 1 more pending (snapshot, not yet claimed). Foreign
     # running and the terminal session job are excluded.
-    assert ack["session_status"] == "Session jobs: 1 running, 2 pending."
+    assert ack["session_status"] == "Session jobs: 1 dispatched, 2 pending."
 
 
 def test_ack_session_status_reflects_queue_not_global_slots(
@@ -131,7 +131,7 @@ def test_ack_session_status_reflects_queue_not_global_slots(
     ack = json.loads(next(l for l in capsys.readouterr().out.strip().split("\n") if l.strip()))
     # OTHER had 1 running + 0 pending seeded; dispatch added 1 pending. SESSION's
     # active jobs must NOT be counted here.
-    assert ack["session_status"] == "Session jobs: 1 running, 1 pending."
+    assert ack["session_status"] == "Session jobs: 1 dispatched, 1 pending."
 
 
 def test_render_session_counts_formatting(tmp_path: Path) -> None:
@@ -142,5 +142,5 @@ def test_render_session_counts_formatting(tmp_path: Path) -> None:
     queue.claim_next(global_limit=4, per_session_limit=2, dispatcher_token="t")
     assert r.status == "pending"
     data = status_query(queue, SESSION)
-    assert render_session_counts(data) == "Session jobs: 1 running, 1 pending."
+    assert render_session_counts(data) == "Session jobs: 1 dispatched, 1 pending."
     queue.close()

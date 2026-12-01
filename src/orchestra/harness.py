@@ -1,10 +1,11 @@
 """Shared harness plugin contract for Orchestra 2.
 
 One plugin per supported runtime implements this contract: run the assigned
-work, cooperatively ask it to wrap up, and hard-terminate it. The dispatcher
-owns budget clocks and decisions; plugins own launch, signaling, and kill
-mechanics. This module never reads configuration or the job queue; budgets
-arrive as arguments.
+work to completion and hard-terminate it on demand. The dispatcher owns the
+hard-timeout clock and cancellation, terminating a running job by handle;
+each plugin owns its cooperative budgets — the soft timeout and turn limit —
+steering the running work to wrap up from inside ``execute``. This module
+never reads configuration or the job queue; budgets arrive as arguments.
 """
 
 from __future__ import annotations
@@ -71,6 +72,20 @@ class Handle(Protocol):
     after launch, before the child's first prompt. It is invoked as
     ``on_launch(pgid, child_start)`` where ``child_start`` is None when the
     identity could not be read.
+
+    ``on_session_identity`` is an optional callback the dispatcher attaches to
+    a handle (via attribute, duck-typed) only when an origin observer has opted
+    in to receiving the harness's native session identity for the running job.
+    A harness that can learn a native session id and its confirmed on-disk
+    session file reports them exactly once, after launch, by invoking
+    ``on_session_identity(native_session_id, native_session_file)``. It is a
+    native-identity report, NOT a readiness signal: ``native_session_file`` may
+    be None (the harness could not confirm a path) or may point at a file the
+    harness has not yet written to disk. A harness with no native session
+    concept, or one whose callback is unset, simply never invokes it. The
+    callback must never affect execution; the dispatcher suppresses its errors
+    at the call site. It is intentionally not a required protocol member so
+    harnesses without a native session (e.g. shell) need not declare it.
     """
 
     on_launch: Callable[[int, float | None], None] | None
@@ -86,17 +101,16 @@ class Harness(Protocol):
         """Run the job to completion and return the outcome.
 
         ``handle`` lets the dispatcher hold execution state before the call
-        returns, so it can request wrap-up or terminate while the job runs.
+        returns, so it can terminate the job while it runs. Cooperative
+        budgets (``budgets.soft_timeout`` and ``budgets.turn_limit``) are
+        enforced by the harness inside ``execute``; the hard timeout is
+        enforced by the dispatcher calling ``terminate`` on this handle.
         Passing None has the plugin create its own handle.
         """
         ...
 
     def new_handle(self) -> Handle:
         """Return a fresh handle the dispatcher can pass to execute."""
-        ...
-
-    def request_wrap_up(self, handle: Handle) -> None:
-        """Cooperatively ask a running job to wrap up; no-op where meaningless."""
         ...
 
     def terminate(self, handle: Handle, reason: str | None = None) -> None:

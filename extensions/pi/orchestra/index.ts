@@ -75,7 +75,7 @@ interface UiCtx {
 /** Fixed contract returned by `python3 -m orchestra tool-info` (registration only). */
 interface ToolInfo {
   dispatch: { label: string; description: string; params: { goal: string; additionalContext: string; role: string; taskLabel: string } };
-  status: { label: string; description: string; params: { action: string; limit: string; runId: string } };
+  status: { label: string; description: string; params: { action: string; limit: string; runId: string; sessionId: string } };
   command: { description: string; subcommands: string[] };
   actions: string[];
 }
@@ -855,39 +855,60 @@ export default async function orchestraExtension(pi: ExtensionAPI) {
     },
   });
 
-  pi.registerTool({
-    name: "orch_status",
-    label: toolInfo.status.label,
-    description: toolInfo.status.description,
-    parameters: Type.Object({
-      action: StringEnum(toolInfo.actions as [string, ...string[]], { description: toolInfo.status.params.action }),
-      limit: Type.Optional(Type.Number({ description: toolInfo.status.params.limit })),
-      runId: Type.Optional(Type.String({ description: toolInfo.status.params.runId })),
-    }),
-    async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
-      const typed = params as { action?: string; limit?: number; runId?: string };
-      const connection = conn;
-      const action = typeof typed.action === "string" ? typed.action : "";
-      if (!connection || connection.isClosed) {
-        return toolResult("orchestra is not connected to its core session for this native session.", true);
-      }
-      if (!ownsConnection(ctx, connection)) {
-        return toolResult("orchestra ignored a tool request from a native session that no longer owns its core connection.", true);
-      }
-      if (!action) {
-        return toolResult("orch_status requires an action.", true);
-      }
-      // The action is the core operation name; the whole params object is the
-      // argument object. Core reads only the fields it uses (runId, limit) and
-      // ignores unknown arguments. No adapter-side action semantics.
-      try {
-        const reply = await connection.request(action, typed as Record<string, unknown>);
-        return toolResult(resultText(reply));
-      } catch (error) {
-        return toolResult(errorText(error), true);
-      }
-    },
-  });
+  // Build the model-facing management tool from a core-owned metadata bundle so
+  // the same definition can be registered at load (full baseline) and re-registered
+  // during session_start with the capability-filtered projection. Pi replaces a
+  // same-name tool on re-registration (Map.set + refreshTools), so the agent sees
+  // the live-view action only when core reports the capability available.
+  type StatusToolMeta = {
+    actions: string[];
+    status: { label: string; description: string; params: { action: string; limit: string; runId: string; sessionId?: string } };
+  };
+  function orchStatusDefinition(meta: StatusToolMeta) {
+    const sessionIdHelp =
+      typeof meta.status.params.sessionId === "string" && meta.status.params.sessionId.length > 0
+        ? meta.status.params.sessionId
+        : undefined;
+    return {
+      name: "orch_status",
+      label: meta.status.label,
+      description: meta.status.description,
+      parameters: Type.Object({
+        action: StringEnum(meta.actions as [string, ...string[]], { description: meta.status.params.action }),
+        limit: Type.Optional(Type.Number({ description: meta.status.params.limit })),
+        runId: Type.Optional(Type.String({ description: meta.status.params.runId })),
+        // The sessionId target help belongs to the live-view action alone; when
+        // the capability is unavailable core omits both, so the model is not
+        // offered a target field for an action it cannot call.
+        ...(sessionIdHelp !== undefined ? { sessionId: Type.Optional(Type.String({ description: sessionIdHelp })) } : {}),
+      }),
+      async execute(_toolCallId: string, params: unknown, _signal: unknown, _onUpdate: unknown, ctx: unknown) {
+        const typed = params as { action?: string; limit?: number; runId?: string; sessionId?: string };
+        const connection = conn;
+        const action = typeof typed.action === "string" ? typed.action : "";
+        if (!connection || connection.isClosed) {
+          return toolResult("orchestra is not connected to its core session for this native session.", true);
+        }
+        if (!ownsConnection(ctx, connection)) {
+          return toolResult("orchestra ignored a tool request from a native session that no longer owns its core connection.", true);
+        }
+        if (!action) {
+          return toolResult("orch_status requires an action.", true);
+        }
+        // The action is the core operation name; the whole params object is the
+        // argument object. Core reads only the fields it uses (runId, limit) and
+        // ignores unknown arguments. No adapter-side action semantics.
+        try {
+          const reply = await connection.request(action, typed as Record<string, unknown>);
+          return toolResult(resultText(reply));
+        } catch (error) {
+          return toolResult(errorText(error), true);
+        }
+      },
+    };
+  }
+
+  pi.registerTool(orchStatusDefinition({ actions: toolInfo.actions, status: toolInfo.status }));
 
   pi.registerCommand("orch", {
     description: toolInfo.command.description,
@@ -962,6 +983,16 @@ export default async function orchestraExtension(pi: ExtensionAPI) {
           return;
         }
         await run("stop", { runId });
+        return;
+      }
+      if (subcommand === "liveview") {
+        // On-demand read-only view of one native session (user-request-only).
+        const sessionId = rest[0];
+        if (!sessionId) {
+          emitOutput(ui, "Usage: /orch liveview <session-id>", "warning");
+          return;
+        }
+        await run("liveview", { sessionId });
         return;
       }
       if (subcommand === "do") {
@@ -1061,11 +1092,30 @@ export default async function orchestraExtension(pi: ExtensionAPI) {
     connection.hostEvent("session_start");
 
     // Apply the core-owned initial mode to the native active-tool set (transient;
-    // the mode is not cached in the adapter). A failure exposes its real cause
-    // and leaves the tools disabled — there is no fallback-on.
+    // the mode is not cached in the adapter). The same reply carries the core-
+    // owned, capability-filtered management-tool metadata; re-register orch_status
+    // with it BEFORE setToolsActive so the agent-facing live-view action matches
+    // this session's actual capability, then apply the mode so the final active
+    // set stays mode-correct (re-registration re-activates the tool). A failure
+    // exposes its real cause and leaves the tools disabled — there is no fallback-on.
     try {
       const reply = await connection.request("initial-mode", {});
-      const mode = (reply.result as { mode?: unknown } | undefined)?.mode;
+      const result = reply.result as { mode?: unknown; tools?: unknown } | undefined;
+      const mode = result?.mode;
+      const meta = result?.tools;
+      if (
+        meta &&
+        typeof meta === "object" &&
+        Array.isArray((meta as { actions?: unknown }).actions) &&
+        (meta as { actions: unknown[] }).actions.every((a) => typeof a === "string") &&
+        (meta as { actions: string[] }).actions.length > 0 &&
+        typeof (meta as { status?: { description?: unknown } }).status?.description === "string"
+      ) {
+        // Core owns the exact enum, description, and parameter help (including
+        // whether sessionId is present); the adapter applies it verbatim and
+        // interprets no capability of its own.
+        pi.registerTool(orchStatusDefinition(meta as StatusToolMeta));
+      }
       setToolsActive(modeEnabled(mode, "initial-mode"));
     } catch (error) {
       setToolsActive(false);

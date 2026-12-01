@@ -15,6 +15,14 @@ class StatusError(ValueError):
     """Raised on invalid input types for status functions."""
 
 
+# Display-only label overrides for the per-job status column. The authoritative
+# queue state value is unchanged; only the rendered word differs. The claimed
+# interval is shown as ``dispatched`` (work handed to a subagent) rather than
+# the internal ``running`` state value. Statuses absent from this map (pending
+# and the terminal outcomes) render their raw value verbatim.
+_STATUS_DISPLAY: dict[str, str] = {"running": "dispatched"}
+
+
 @dataclass(frozen=True)
 class StatusEntry:
     """One active (pending or running) session job."""
@@ -142,7 +150,7 @@ def render_session_counts(data: StatusData) -> str:
     """
     running = sum(1 for entry in data.session_jobs if entry.status == "running")
     pending = sum(1 for entry in data.session_jobs if entry.status == "pending")
-    return f"Session jobs: {running} running, {pending} pending."
+    return f"Session jobs: {running} dispatched, {pending} pending."
 
 
 def running_role_counts(data: StatusData) -> dict[str, int]:
@@ -191,7 +199,7 @@ def render_status(data: StatusData, mode: str) -> str:
         lines.append("This session: no active jobs.")
     lines.append("")
     lines.append(
-        f"Global: {data.global_running} running, {data.global_pending} pending"
+        f"Global: {data.global_running} dispatched, {data.global_pending} pending"
     )
     completed = data.last_completed
     if completed is not None:
@@ -219,7 +227,7 @@ def _sequence_of(job_ids: tuple[str, ...]) -> dict[str, int]:
 
 def _entry_line(entry: StatusEntry, sequence_of: dict[str, int]) -> str:
     line = f"  #{entry.sequence}".ljust(7) + entry.role.ljust(12)
-    line += entry.status.ljust(10) + f"run {entry.run_id}"
+    line += _STATUS_DISPLAY.get(entry.status, entry.status).ljust(10) + f"run {entry.run_id}"
     if entry.waiting_on:
         refs = ", ".join(f"#{sequence_of[job_id]}" for job_id in entry.waiting_on)
         line += f"   (waiting on {refs})"

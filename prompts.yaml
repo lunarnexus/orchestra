@@ -8,7 +8,7 @@
 # in the background. The orchestrator does not poll.
 # ---------------------------------------------------------------------------
 dispatch_ack: |-
-  Assignment accepted and running in the background. The subagent owns the
+  Assignment accepted. The subagent owns the
   delegated scope until its return. Do not edit or independently verify tha
   scope. Keep delegated inputs stable, including files under read-only review.
   If your remaining work overlaps that scope, finish it before dispatching or

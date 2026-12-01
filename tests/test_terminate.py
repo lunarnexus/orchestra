@@ -9,10 +9,13 @@ from __future__ import annotations
 import os
 import signal
 import subprocess
+import sys
 import time
 from collections.abc import Callable
 
 import psutil
+
+import pytest
 
 from orchestra.terminate import Termination, terminate_group
 
@@ -38,6 +41,13 @@ def _group_alive(pgid: int) -> bool:
     except PermissionError:
         return False  # macOS: group leader is an unreaped zombie -> gone
     return True
+
+
+def _status_or_none(pgid: int) -> str | None:
+    try:
+        return psutil.Process(pgid).status()
+    except psutil.Error:
+        return None
 
 
 def test_gone_result_when_leader_already_exited() -> None:
@@ -169,6 +179,155 @@ def test_leader_gone_with_surviving_member_is_unverified_not_gone() -> None:
         finally:
             if _group_alive(pgid):
                 os.killpg(pgid, signal.SIGKILL)
+
+
+def test_status_read_race_after_identity_classifies_gone(monkeypatch: pytest.MonkeyPatch) -> None:
+    """TOCTOU: the leader slot exists when psutil.Process(pgid) is built but
+    the process exits before ``status()`` is read, so ``status()`` raises
+    NoSuchProcess. That disappearance must be classified as identity "gone"
+    (the group-empty check then decides GONE vs UNVERIFIED) instead of
+    escaping terminate_group and aborting reconciliation."""
+    proc = _spawn(["/bin/sleep", "60"])
+    pgid = proc.pid
+    created = psutil.Process(pgid).create_time()
+
+    def boom(self: psutil.Process) -> None:
+        raise psutil.NoSuchProcess(pgid)
+
+    # Construction still succeeds; only the status read disappears.
+    monkeypatch.setattr(psutil.Process, "status", boom)
+    try:
+        # A real same-group member is still alive, so this must come back as
+        # UNVERIFIED (leader gone + survivor), never an escaping exception and
+        # never a false GONE.
+        result = terminate_group(pgid, created)
+    finally:
+        monkeypatch.undo()
+        proc.terminate()
+        proc.wait()
+    assert result.outcome is Termination.UNVERIFIED
+
+
+def test_create_time_read_race_after_identity_classifies_gone(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Symmetric race: ``create_time()`` raises NoSuchProcess after a successful
+    construction. Must be classified as identity "gone", not raised."""
+    proc = _spawn(["/bin/sleep", "60"])
+    pgid = proc.pid
+    created = psutil.Process(pgid).create_time()
+
+    def boom(self: psutil.Process) -> None:
+        raise psutil.NoSuchProcess(pgid)
+
+    monkeypatch.setattr(psutil.Process, "create_time", boom)
+    try:
+        result = terminate_group(pgid, created)
+    finally:
+        monkeypatch.undo()
+        proc.terminate()
+        proc.wait()
+    assert result.outcome is Termination.UNVERIFIED
+
+
+def test_status_read_access_denied_is_unverified_not_signaled(monkeypatch: pytest.MonkeyPatch) -> None:
+    """An attribute read that raises AccessDenied (e.g. a leader re-adopted
+    outside our permission) must be treated as identity "inaccessible": signal
+    nothing and return UNVERIFIED, matching the construction-time branch."""
+    proc = _spawn(["/bin/sleep", "60"])
+    pgid = proc.pid
+    created = psutil.Process(pgid).create_time()
+
+    def boom(self: psutil.Process) -> None:
+        raise psutil.AccessDenied(pgid)
+
+    monkeypatch.setattr(psutil.Process, "status", boom)
+    try:
+        result = terminate_group(pgid, created)
+        alive = proc.poll() is None  # never signaled by the inaccessible branch
+    finally:
+        monkeypatch.undo()
+        proc.terminate()
+        proc.wait()
+    assert result.outcome is Termination.UNVERIFIED
+    assert alive
+
+
+def test_create_time_read_access_denied_is_unverified_not_signaled(monkeypatch: pytest.MonkeyPatch) -> None:
+    """AccessDenied from ``create_time()`` is handled the same way: nothing is
+    signaled and the group is reported UNVERIFIED."""
+    proc = _spawn(["/bin/sleep", "60"])
+    pgid = proc.pid
+    created = psutil.Process(pgid).create_time()
+
+    def boom(self: psutil.Process) -> None:
+        raise psutil.AccessDenied(pgid)
+
+    monkeypatch.setattr(psutil.Process, "create_time", boom)
+    try:
+        result = terminate_group(pgid, created)
+        alive = proc.poll() is None
+    finally:
+        monkeypatch.undo()
+        proc.terminate()
+        proc.wait()
+    assert result.outcome is Termination.UNVERIFIED
+    assert alive
+
+
+def test_zombie_leader_classifies_gone_without_signaling() -> None:
+    """Existing zombie classification preserved: a leader that has exited but
+    is held unreaped (so ``psutil.Process(pgid).status()`` reports ZOMBIE) is
+    identity "gone". With no other live member the result is GONE and nothing
+    is signaled. Semantics are preserved, not redefined."""
+    # Start the group under a tiny init that exits its own leader immediately
+    # while leaving it unreaped (a zombie) for psutil to observe.
+    script = "import time; time.sleep(0)"
+    proc = _spawn([sys.executable, "-c", script])
+    pgid = proc.pid
+    created = psutil.Process(pgid).create_time()
+    # Let the leader exit but do NOT reap it, so it lingers as a zombie.
+    assert _wait(
+        lambda: _status_or_none(pgid) == psutil.STATUS_ZOMBIE, timeout=5.0
+    )
+    result = terminate_group(pgid, created)
+    proc.wait()  # reap our zombie
+    assert result.outcome is Termination.GONE
+
+
+def test_zombie_short_circuits_before_create_time_read(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Zombie classification must short-circuit before ``create_time()``.
+
+    A real unreaped leader is observed in the ZOMBIE state, then ``create_time``
+    is forced to raise AccessDenied (the platform-dependent failure psutil can
+    hit for a zombie). Because a zombie is already dead, identity is decided as
+    "gone" from the status read alone and creation time is never consulted, so
+    the group-empty check still yields GONE and nothing is signaled. Were the
+    zombie path to read ``create_time`` first, this AccessDenied would
+    reclassify the same leader as "inaccessible" -> UNVERIFIED, stranding a
+    genuinely dead job in reconciliation. A real zombie alone cannot detect
+    that on macOS (create_time succeeds there), hence the forced raise."""
+    script = "import time; time.sleep(0)"
+    proc = _spawn([sys.executable, "-c", script])
+    pgid = proc.pid
+    created = psutil.Process(pgid).create_time()
+    # Let the leader exit but do NOT reap it, so psutil observes ZOMBIE.
+    assert _wait(
+        lambda: _status_or_none(pgid) == psutil.STATUS_ZOMBIE, timeout=5.0
+    )
+
+    def boom(self: psutil.Process) -> None:
+        raise psutil.AccessDenied(pgid)
+
+    monkeypatch.setattr(psutil.Process, "create_time", boom)
+    try:
+        result = terminate_group(pgid, created)
+    finally:
+        monkeypatch.undo()
+        proc.wait()  # reap our zombie
+    # GONE proves create_time was never reached: the gone path signals nothing
+    # and a read that raised would have flipped this to UNVERIFIED instead.
+    assert result.outcome is Termination.GONE
 
 
 def test_none_identity_path_returns_gone_for_exited_process() -> None:

@@ -31,7 +31,7 @@ from typing import Literal
 from orchestra.artifacts import Response, append, recall
 from orchestra.guidance import CANCEL_REASON_MARK
 from orchestra.harness import Budgets, CommandJob, Handle, Harness, HarnessError, Outcome
-from orchestra.queue import Job, JobQueue, Status, run_id_of
+from orchestra.queue import Job, JobQueue, Status
 
 # The dispatcher's success marker: the job's own returned text is the recorded
 # response, so the marker is only the body when a job returned nothing.
@@ -59,12 +59,22 @@ class JobEvent:
     state that is not yet real. The event carries the originating session,
     run, and job identity plus the new status; it is fully generic, with no
     role-specific handling.
+
+    ``native_session_id``/``native_session_file`` are an additive, optional
+    native-session identity the harness confirms while a job runs. They are
+    populated only on a native-identity event and only when an origin observer
+    opted in; a normal lifecycle event leaves both None. They report the
+    harness's own native session id and its confirmed on-disk file (which may
+    not exist yet), never a readiness signal, and never a change to the durable
+    ``status`` state model.
     """
 
     job_id: str
     run_id: str
     session_id: str
     status: Status
+    native_session_id: str | None = None
+    native_session_file: str | None = None
 
 
 def _emit(
@@ -120,16 +130,6 @@ def recorded_reasons(state_dir: Path | str, run_id: str) -> dict[str, str]:
 
 def _output_path(state_dir: Path | str, run_id: str, job_id: str) -> Path:
     return Path(state_dir) / "artifacts" / run_id / f"{job_id}.output"
-
-
-def output_path(state_dir: Path | str, job_id: str) -> Path:
-    """Path to one job's own captured-output file, located from its id alone.
-
-    A dependent reads an upstream job's actual returned text from this file, so
-    the answer is reachable from the job id whether or not it was small enough
-    to inline in the run record.
-    """
-    return _output_path(state_dir, run_id_of(job_id), job_id)
 
 
 def _failure_reason(outcome: Outcome) -> str:
@@ -212,7 +212,7 @@ def _transcript_body(output: str, error: str) -> str:
     return f"{output.rstrip(chr(10))}\n\n{_STDERR_HEADER}\n{error}"
 
 
-def _record(
+def record_response(
     state_dir: Path | str,
     run_id: str,
     job_id: str,
@@ -386,6 +386,33 @@ def _execute_job(
         # than silently killing this worker and leaving the job stuck in
         # "running" forever. See the never-die-never-hang invariant below.
         handle.on_launch = _register
+        # Opt in: transport the harness's confirmed native session identity to
+        # the origin observer over the SAME worker channel. Only wired when the
+        # supplied channel callback advertises ``wants_session_identity`` (the
+        # core session's worker notifier does; the inline dispatch stdout
+        # callback does not), so no native query runs for callers that never
+        # consume it. The callback rides the generic event channel and never
+        # affects execution (``_emit`` suppresses its errors).
+        if on_event is not None and getattr(on_event, "wants_session_identity", False):
+
+            def _forward_identity(
+                native_id: str, native_file: str | None
+            ) -> None:
+                _emit(
+                    on_event,
+                    JobEvent(
+                        job.job_id,
+                        run_id,
+                        job.parent_session,
+                        "running",
+                        native_session_id=native_id,
+                        native_session_file=native_file,
+                    ),
+                )
+
+            # ``on_session_identity`` is intentionally not a Handle protocol
+            # member (shell has no native session), so it is attached by name.
+            setattr(handle, "on_session_identity", _forward_identity)  # noqa: B010
         with state.cond:
             state.handles[job.job_id] = handle
         if job.hard_timeout is not None:
@@ -399,7 +426,7 @@ def _execute_job(
         argv = tuple(payloads.get(job.job_id, ()))
         if not argv:
             was_pending = _pending_ids(queue, run_id)
-            _record(state_dir, run_id, job.job_id, "failed: no command payload", "")
+            record_response(state_dir, run_id, job.job_id, "failed: no command payload", "")
             queue.complete_job(job.job_id, "failed")
             _emit(on_event, JobEvent(job.job_id, run_id, job.parent_session, "failed"))
             _emit_skipped(on_event, queue, run_id, was_pending)
@@ -414,7 +441,7 @@ def _execute_job(
         )
         reason = SUCCEEDED if outcome.success else _failure_reason(outcome)
         was_pending = _pending_ids(queue, run_id) if not outcome.success else set()
-        _record(state_dir, run_id, job.job_id, reason, outcome.output, outcome.error)
+        record_response(state_dir, run_id, job.job_id, reason, outcome.output, outcome.error)
         status: Literal["succeeded", "failed"] = "succeeded" if outcome.success else "failed"
         queue.complete_job(job.job_id, status)
         _emit(on_event, JobEvent(job.job_id, run_id, job.parent_session, status))
@@ -423,7 +450,7 @@ def _execute_job(
     except Exception as exc:  # noqa: BLE001 - worker must never die silently
         # Unexpected failure: record it and mark the job failed, never hang.
         with suppress(Exception):
-            _record(state_dir, run_id, job.job_id, f"failed: {exc}", "")
+            record_response(state_dir, run_id, job.job_id, f"failed: {exc}", "")
         was_pending = _pending_ids(queue, run_id)
         with suppress(Exception):
             queue.complete_job(job.job_id, "failed")

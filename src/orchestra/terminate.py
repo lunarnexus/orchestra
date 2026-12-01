@@ -77,15 +77,27 @@ def _identity(pgid: int, expected_start: float) -> str:
     Returns ``owned`` (match), ``gone`` (slot empty), ``recycled`` (different
     process now holds the slot), or ``inaccessible`` (cannot read).
     """
+    # Construction and the identity reads share one guard: the process can exit
+    # or change permission between building the handle and reading its status
+    # and creation time (a TOCTOU race). A disappearance after construction is
+    # the same "gone" as an empty slot; an access denial on any read is the
+    # same "inaccessible" as a denial at construction. The zombie check returns
+    # between the two reads so creation time is never consulted for an
+    # already-dead leader (some platforms raise AccessDenied for it, which
+    # would otherwise strand a genuinely dead job as UNVERIFIED). This never
+    # signals, so it can only ever under-classify, never signal an unverified
+    # group.
     try:
         proc = psutil.Process(pgid)
+        status = proc.status()
+        if status == psutil.STATUS_ZOMBIE:
+            return "gone"  # already dead, awaiting reap by init
+        create_time = proc.create_time()
     except psutil.NoSuchProcess:
         return "gone"
     except psutil.AccessDenied:
         return "inaccessible"
-    if proc.status() == psutil.STATUS_ZOMBIE:
-        return "gone"  # already dead, awaiting reap by init
-    if abs(proc.create_time() - expected_start) > _START_TOLERANCE:
+    if abs(create_time - expected_start) > _START_TOLERANCE:
         return "recycled"
     return "owned"
 

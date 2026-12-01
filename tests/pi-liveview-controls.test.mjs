@@ -1,0 +1,254 @@
+import assert from 'node:assert/strict';
+import { readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { dirname, join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { createJiti } from 'jiti';
+import { createLiveCoreHost, makeContext, text } from './helpers/pi-live-core-host.mjs';
+
+// Exercise the real extension's live-view surface against the REAL Orchestra 2
+// core runtime and SQLite queue: the model-callable orch_status(action='liveview',
+// sessionId=...) tool action and the /orch liveview <session-id> slash command
+// must both forward to the core-owned live-view operation and render the core's
+// reply (or a native usage warning) readably — never a local success and never a
+// raw transport envelope. No cmux caller context exists in the controlled test
+// environment, so the core truthfully reports live view unavailable; that proves
+// the request reached core and the outcome is core-owned. No cmux tab or focus is
+// ever touched.
+
+const repoRoot = join(dirname(fileURLToPath(import.meta.url)), '..');
+const host = createLiveCoreHost({ repoRoot });
+
+const HOST = 'pi:';
+
+const hooks = new Map();
+const tools = new Map();
+
+try {
+  const jiti = createJiti(import.meta.url);
+  const { default: activate } = await jiti.import('../extensions/pi/orchestra/index.ts');
+  const commands = new Map();
+  const entries = [];
+  let active = [];
+  await activate({
+    on: (name, handler) => hooks.set(name, handler),
+    registerTool: (tool) => tools.set(tool.name, tool),
+    registerCommand: (name, definition) => commands.set(name, definition),
+    registerEntryRenderer() {},
+    appendEntry: (type, data) => entries.push({ type, data }),
+    getActiveTools: () => [...active],
+    setActiveTools: (value) => { active = [...value]; },
+    sendUserMessage: () => {},
+  });
+
+  const statusTool = tools.get('orch_status');
+  assert.ok(statusTool, 'orch_status must be registered');
+  const command = commands.get('orch');
+  assert.ok(command, '/orch must be registered');
+
+  const outputs = () =>
+    entries.filter((e) => e.type === 'orchestra-output').map((e) => e.data?.text ?? '').join('\n');
+
+  // The liveview action is routed to the core-owned live-view operation, and the
+  // tool declares a sessionId parameter so the model can address one session
+  // (the load-time registration captured in statusTool; pi-tool-info.test.mjs
+  // pins that the action enum matches core actions; the request probe below
+  // proves the liveview action routes to the core).
+  const props = statusTool.parameters?.properties ?? {};
+  assert.ok('sessionId' in props, 'orch_status must expose a sessionId parameter for live view');
+
+  host.trackSession(HOST + 'C1');
+  const ctx1 = makeContext('C1');
+  await hooks.get('session_start')({}, ctx1);
+  assert.ok(active.includes('orch_status'), 'session start activates orch_status');
+
+  // --- 0: capability-gated registration (no cmux caller in this environment) --
+  // With no cmux caller context the core reports live view unavailable, so the
+  // agent-facing orch_status re-registered during session_start must hide the
+  // liveview action and its sessionId target help while keeping every other
+  // management action. The manual /orch liveview command stays fully available
+  // (sections 3-5), and a live-view action that still reaches the core is
+  // answered by the core itself (sections 1-2), never by the adapter.
+  const registered = tools.get('orch_status');
+  assert.ok(registered, 'orch_status remains registered when live view is unavailable');
+  const regProps = registered.parameters?.properties ?? {};
+  const regAction = regProps.action;
+  const regEnum = regAction?.enum ?? regAction?.anyOf?.[0]?.enum ?? [];
+  assert.ok(!regEnum.includes('liveview'), 'liveview is hidden from the orch_status action enum when unavailable');
+  assert.ok(!('sessionId' in regProps), 'sessionId target help is hidden when live view is unavailable');
+  assert.ok(regEnum.includes('status') && regEnum.includes('history') && regEnum.includes('stop'),
+    'the non-liveview management actions stay advertised when live view is unavailable');
+  // The full-baseline registration captured before session_start still advertises
+  // the action; the live registration is what the model sees after init.
+  const preProps = statusTool.parameters?.properties ?? {};
+  const preEnum = preProps.action?.enum ?? preProps.action?.anyOf?.[0]?.enum ?? [];
+  assert.ok(preEnum.includes('liveview'), 'the load-time baseline still advertises liveview before the capability gate');
+
+  // --- 1: the liveview tool action forwards sessionId to the core -----------
+  // Exercises the core routing directly (a model cannot select a hidden action
+  // from the enum, but the execute path still forwards it for defense in depth).
+  const before = host.requests('liveview').length;
+  const res = await statusTool.execute('t1', { action: 'liveview', sessionId: 'some-native-session' }, undefined, undefined, ctx1);
+  assert.equal(host.requests('liveview').length, before + 1, 'the liveview action reaches the core live-view operation');
+  const fwd = host.requests('liveview').at(-1);
+  assert.equal(fwd.arguments.sessionId, 'some-native-session', 'the sessionId argument is forwarded verbatim');
+  // With no cmux caller context the core truthfully refuses; the tool surfaces a
+  // core error (never a success) naming live view.
+  assert.equal(res.isError, true, 'live view without a cmux caller context is a visible failure, not a success');
+  assert.match(text(res), /live view/i, 'the core live-view reason is surfaced to the model');
+
+  // --- 2: a liveview action with no sessionId is rejected by the core -------
+  const noId = await statusTool.execute('t2', { action: 'liveview' }, undefined, undefined, ctx1);
+  assert.equal(noId.isError, true, 'liveview requires a sessionId');
+  assert.match(text(noId), /sessionId/i, 'the core names the missing sessionId');
+
+  // --- 3: /orch liveview <id> renders the core reply readably ---------------
+  entries.length = 0;
+  const slashBefore = host.requests('liveview').length;
+  await command.handler('liveview some-native-session', ctx1);
+  const slashOut = outputs();
+  assert.equal(host.requests('liveview').length, slashBefore + 1, '/orch liveview forwards to the core live-view operation');
+  assert.ok(slashOut.length > 0, '/orch liveview produces output');
+  assert.ok(!slashOut.trimStart().startsWith('{'), '/orch liveview renders readable text, not a raw JSON envelope');
+  assert.match(slashOut, /live view/i, '/orch liveview renders the core live-view outcome');
+
+  // --- 4: /orch liveview with no id warns on the native path, never reaches core
+  const warnNotes = [];
+  const guardedBefore = host.requests('liveview').length;
+  await command.handler('liveview', makeContext('C1', { notes: warnNotes }));
+  assert.ok(
+    warnNotes.some((n) => /Usage: \/orch liveview/i.test(n)),
+    `/orch liveview with no id shows usage guidance (got: ${JSON.stringify(warnNotes)})`,
+  );
+  assert.equal(host.requests('liveview').length, guardedBefore, '/orch liveview with no id never reaches the core');
+
+  // --- 5: the slash command advertises liveview for first-token completion ---
+  const completions = command.getArgumentCompletions('live');
+  assert.ok(Array.isArray(completions) && completions.some((c) => c.value === 'liveview'),
+    'liveview is offered as a /orch subcommand completion');
+
+  // --- 6: capability transition across repeated session_starts (both directions) ---
+  // The SAME extension runtime re-registers orch_status on every session_start
+  // with the core-owned, capability-filtered projection carried by that session's
+  // FRESH initial-mode reply, then applies the core mode to the active-tool set.
+  // Live view is available only when a cmux caller context resolves (caller env
+  // present AND the cmux control probe succeeds); toggling that boundary flips the
+  // projection. This proves the adapter reflects each fresh payload exactly —
+  // action enum, description, and sessionId target help all MATCH the core reply,
+  // not a hardcoded expectation — and that the final active-tool set is driven by
+  // the core mode even after re-registration. Both directions are exercised:
+  // available -> unavailable -> available. No real cmux is touched: a scripted fake
+  // answers the control probe, and with no caller env the core truthfully reports
+  // the capability unavailable (the path the earlier sections already pinned).
+
+  // A scripted fake `cmux` on PATH (host.temp is already first on PATH) answers
+  // only the read-only `identify` control probe with a caller object matching the
+  // requested workspace/surface, so the presentation probe resolves a pane. Any
+  // other subcommand exits nonzero — it is never a pass-through to a real cmux.
+  writeFileSync(
+    join(host.temp, 'cmux'),
+    `#!${process.execPath}\n`
+    + 'const a = process.argv.slice(2);\n'
+    + "const flag = (n) => { const i = a.indexOf(n); return i >= 0 ? a[i + 1] : ''; };\n"
+    + "if (a.includes('identify')) {\n"
+    + "  const w = flag('--workspace'), s = flag('--surface');\n"
+    + "  process.stdout.write(JSON.stringify({ caller: { workspace_id: w, surface_id: s, pane_id: 'pane-' + s } }));\n"
+    + '  process.exit(0);\n'
+    + '}\n'
+    + 'process.exit(2);\n',
+    { mode: 0o755 },
+  );
+
+  // Toggle the cmux caller boundary the core reads at session_start.
+  function setCaller(on) {
+    if (on) {
+      process.env.CMUX_WORKSPACE_ID = 'ws-test';
+      process.env.CMUX_SURFACE_ID = 'surface-test';
+    } else {
+      delete process.env.CMUX_WORKSPACE_ID;
+      delete process.env.CMUX_SURFACE_ID;
+    }
+  }
+
+  // The most recent core->host initial-mode reply (the fresh per-session projection
+  // and mode) the adapter re-registered from, read back from the transport tee.
+  function latestInitialModeResult() {
+    const results = host.frames()
+      .filter((f) => f.dir === 'out' && f.frame.kind === 'reply'
+        && f.frame.result && 'mode' in f.frame.result && 'tools' in f.frame.result)
+      .map((f) => f.frame.result);
+    return results.at(-1);
+  }
+
+  // Assert the LIVE registered orch_status mirrors the fresh core metadata exactly.
+  function assertRegisteredMatchesFresh(label) {
+    const fresh = latestInitialModeResult();
+    assert.ok(fresh && fresh.tools, `${label}: a fresh initial-mode projection reached the host`);
+    const live = tools.get('orch_status');
+    assert.ok(live, `${label}: orch_status is re-registered`);
+    const props = live.parameters?.properties ?? {};
+    const action = props.action;
+    const regEnum = action?.enum ?? action?.anyOf?.[0]?.enum ?? [];
+    assert.deepEqual(regEnum, fresh.tools.actions,
+      `${label}: the registered action enum matches the fresh core actions`);
+    assert.equal(live.description, fresh.tools.status.description,
+      `${label}: the registered description matches the fresh core description`);
+    assert.equal('sessionId' in props, 'sessionId' in (fresh.tools.status.params ?? {}),
+      `${label}: the sessionId target help is present exactly when the fresh core offers it`);
+    return { fresh, live };
+  }
+
+  // --- 6a: available (caller resolves) — the projection reappears ---
+  setCaller(true);
+  host.trackSession(HOST + 'C2');
+  await hooks.get('session_start')({}, makeContext('C2'));
+  {
+    const { fresh } = assertRegisteredMatchesFresh('available');
+    assert.ok(fresh.tools.actions.includes('liveview'),
+      'available: the fresh core metadata advertises the liveview action');
+    assert.ok('sessionId' in (fresh.tools.status.params ?? {}),
+      'available: the fresh core metadata advertises sessionId target help');
+    assert.match(fresh.tools.status.description, /live view/i,
+      'available: the fresh core description carries the live-view clause');
+    assert.ok(active.includes('orch_status'), 'available + mode on: orch_status is active');
+  }
+
+  // --- 6b: unavailable (no caller) — the projection is withdrawn again ---
+  setCaller(false);
+  host.trackSession(HOST + 'C3');
+  await hooks.get('session_start')({}, makeContext('C3'));
+  {
+    const { fresh } = assertRegisteredMatchesFresh('unavailable');
+    assert.ok(!fresh.tools.actions.includes('liveview'),
+      'unavailable: the fresh core metadata withdraws the liveview action');
+    assert.ok(!('sessionId' in (fresh.tools.status.params ?? {})),
+      'unavailable: the fresh core metadata withdraws sessionId target help');
+    assert.ok(active.includes('orch_status'), 'unavailable + mode on: orch_status stays active for the other actions');
+  }
+
+  // --- 6c: available again, mode off — re-registered AND final set respects mode ---
+  // The live-view projection reappears (available direction of the transition), yet
+  // the final active-tool set is driven by the core mode applied after registration,
+  // so a mode-off session leaves orch_status inactive even though it was just
+  // re-registered. This is the ordering guarantee the adapter relies on.
+  writeFileSync(join(host.configDir, 'config.yaml'),
+    readFileSync(join(host.configDir, 'config.yaml'), 'utf8').replace(/default_mode:.*/, "default_mode: 'off'"));
+  setCaller(true);
+  host.trackSession(HOST + 'C4');
+  await hooks.get('session_start')({}, makeContext('C4'));
+  {
+    const { fresh } = assertRegisteredMatchesFresh('available + mode off');
+    assert.ok(fresh.tools.actions.includes('liveview'),
+      'mode off still re-registers the available projection (liveview action present)');
+    assert.ok('sessionId' in (fresh.tools.status.params ?? {}),
+      'mode off still re-registers the available projection (sessionId present)');
+    assert.equal(fresh.mode, 'off', 'mode off: the core reports mode off');
+    assert.ok(!active.includes('orch_status'),
+      'final active set respects mode after re-registration: orch_status is inactive while off');
+  }
+
+  console.log('Pi live-view controls passed');
+} finally {
+  try { hooks.get('session_shutdown')({}, makeContext('C1')); } catch { /* best-effort */ }
+  await host.teardown();
+  try { rmSync(host.temp, { recursive: true, force: true }); } catch { /* already removed */ }
+}

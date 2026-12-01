@@ -61,7 +61,7 @@ def test_empty_session_and_queue(tmp_path: Path) -> None:
     assert data.global_pending == 0
     assert data.last_completed is None
     out = render_status(data, "on")
-    assert out == "Orchestra: on\n\nThis session: no active jobs.\n\nGlobal: 0 running, 0 pending\n"
+    assert out == "Orchestra: on\n\nThis session: no active jobs.\n\nGlobal: 0 dispatched, 0 pending\n"
     assert "Last completed" not in out
     queue.close()
 
@@ -93,7 +93,10 @@ def test_running_and_pending_chain_with_waiting_on(tmp_path: Path) -> None:
     assert pending_entry.waiting_on == (str(first.job_id),)
     out = render_status(data, "on")
     assert "Orchestra: on" in out
-    assert "#1" in out and "builder" in out and "running" in out
+    # Display label only: the per-job column shows "dispatched" for the claimed
+    # interval while the structured value pinned above stays the "running" state.
+    assert "#1" in out and "builder" in out and "dispatched" in out
+    assert "running" not in out
     assert "#2" in out and "verifier" in out and "pending" in out
     assert "(waiting on #1)" in out
     assert "run runA" in out
@@ -177,7 +180,7 @@ def test_global_counts_include_other_sessions_without_detail(tmp_path: Path) -> 
     assert data.global_running == 1
     assert data.global_pending == 1
     out = render_status(data, "on")
-    assert "Global: 1 running, 1 pending" in out
+    assert "Global: 1 dispatched, 1 pending" in out
     assert "other" not in out
     queue.close()
 

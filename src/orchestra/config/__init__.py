@@ -76,6 +76,10 @@ class RuntimeConfig:
     concurrency: ConcurrencyConfig
     retention_days: int
     default_mode: str
+    liveview_enabled: bool = True
+    liveview_follow_focus: bool = True
+    liveview_autoclose: bool = False
+    liveview_autoclose_error: bool = False
 
 
 @dataclass(frozen=True)
@@ -154,6 +158,10 @@ def load_runtime_config(path: str | Path) -> RuntimeConfig:
         "concurrency",
         "retention_days",
         "default_mode",
+        "liveview_enabled",
+        "liveview_follow_focus",
+        "liveview_autoclose",
+        "liveview_autoclose_error",
     }
     _reject_unknown_keys(raw, allowed, str(path))
     concurrency = _load_concurrency(_require(raw, "concurrency", str(path)))
@@ -176,6 +184,14 @@ def load_runtime_config(path: str | Path) -> RuntimeConfig:
         concurrency=concurrency,
         retention_days=_positive_int(_require(raw, "retention_days", str(path)), "'retention_days'"),
         default_mode=default_mode,
+        liveview_enabled=_bool_value(raw.get("liveview_enabled", True), "'liveview_enabled'"),
+        liveview_follow_focus=_bool_value(
+            raw.get("liveview_follow_focus", True), "'liveview_follow_focus'"
+        ),
+        liveview_autoclose=_bool_value(raw.get("liveview_autoclose", False), "'liveview_autoclose'"),
+        liveview_autoclose_error=_bool_value(
+            raw.get("liveview_autoclose_error", False), "'liveview_autoclose_error'"
+        ),
     )
 
 
@@ -440,4 +456,10 @@ def _path_value(value: Any, key: str, config_dir: Path) -> Path:
 def _positive_int(value: Any, key: str) -> int:
     if isinstance(value, bool) or not isinstance(value, int) or value < 1:
         raise ConfigError(f"{key} must be a positive integer")
+    return value
+
+
+def _bool_value(value: Any, key: str) -> bool:
+    if not isinstance(value, bool):
+        raise ConfigError(f"{key} must be a boolean")
     return value
