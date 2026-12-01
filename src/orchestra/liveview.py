@@ -13,9 +13,15 @@ the same session twice. Whether to *attempt* an open is decided by the caller
 while user-requested viewing uses the same :meth:`LiveView.open_for` regardless
 of that setting. ``open_for`` enforces the no-empty-viewer rule itself.
 
-Autoclose closure is evaluated only for a session whose viewer this
-coordinator actually created, so it is bounded to created-surface ownership and
-to the connected originating session that constructed the coordinator.
+Completion observation and autoclose ownership are separate. A terminal
+outcome observed for any viewer this coordinator created always publishes the
+core-owned status (the viewer's completion footer); whether that same outcome
+also *closes* the viewer is governed by the per-viewer autoclose-eligibility
+flag captured at open time. So a user-requested (manual) viewer records its
+job's terminal status exactly like an automatic one yet is never autoclosed,
+regardless of the autoclose settings. Closure remains bounded to created-surface
+ownership and to the connected originating session that constructed the
+coordinator.
 """
 
 from __future__ import annotations
@@ -170,6 +176,11 @@ class LiveView:
         self._availability: tuple[bool, str] | None = None
         self._pane: str | None = None
         self._handles: dict[str, ViewerHandle] = {}
+        # Autoclose ownership captured when each viewer was first created.
+        # Reusing an existing viewer never changes it, so a manually opened
+        # viewer cannot become autoclose-eligible merely because a later
+        # automatic open resolves to the same session.
+        self._autoclose_eligible: dict[str, bool] = {}
         self._status_dir: TemporaryDirectory[str] | None = None
         self._status_files: dict[str, Path] = {}
         self._states: dict[str, dict[str, str]] = {}
@@ -202,9 +213,21 @@ class LiveView:
         return self._availability
 
     def open_for(
-        self, session_id: str, *, confirmed_source: Path | None = None, role: str = ""
+        self,
+        session_id: str,
+        *,
+        confirmed_source: Path | None = None,
+        role: str = "",
+        autoclose_eligible: bool = False,
     ) -> OpenResult:
         """Open one viewer for ``session_id`` through the shared open path.
+
+        ``autoclose_eligible`` records the viewer's origin/ownership: it is True
+        only for a viewer opened automatically as part of dispatch, and False
+        (the default) for a user-requested viewer. It is captured once, when the
+        viewer is first created; an idempotent reuse of an already-tracked viewer
+        never changes it. It controls only closure (see :meth:`on_terminal`),
+        never whether the viewer is opened or follows its source.
 
         ``confirmed_source`` is a session source path the native runtime has
         already confirmed for this session (supplied only by the trusted
@@ -227,6 +250,8 @@ class LiveView:
             return OpenResult(False, None, detail)
         existing = self._handles.get(session_id)
         if existing is not None:
+            # First-created ownership is retained: a reused viewer keeps the
+            # eligibility it was created with, never adopting the caller's.
             return OpenResult(True, existing, "already open")
         if confirmed_source is not None:
             source = confirmed_source
@@ -246,6 +271,7 @@ class LiveView:
         if handle is None:
             return OpenResult(False, None, f"open failed: {open_reason}")
         self._handles[session_id] = handle
+        self._autoclose_eligible[session_id] = autoclose_eligible
         return OpenResult(True, handle, "opened")
 
     def _publish_status(self, session_id: str, status: str, *, role: str = "") -> Path:
@@ -290,13 +316,20 @@ class LiveView:
 
         Acts only when a viewer was created for ``session_id`` (created-surface
         ownership), so a job whose viewer was never opened triggers no policy
-        evaluation and closes nothing. ``success`` is True only for the
-        authoritative ``"succeeded"`` status; every other terminal status is a
-        non-success. Returns ``None`` when no viewer is tracked.
+        evaluation, publishes nothing, and closes nothing. The authoritative
+        status is published for every tracked viewer so its footer reflects the
+        outcome, but closure applies only to a viewer whose origin is
+        autoclose-eligible (an automatic viewer): a user-requested viewer always
+        stays open. ``success`` is True only for the authoritative
+        ``"succeeded"`` status; every other terminal status is a non-success.
+        Returns ``None`` when no viewer is tracked, else the autoclose decision
+        (an ineligible viewer reports :attr:`AutocloseDecision.KEEP`).
         """
         if session_id not in self._handles:
             return None
         self._publish_status(session_id, status)
+        if not self._autoclose_eligible.get(session_id, False):
+            return AutocloseDecision.KEEP
         decision = self.autoclose_decision(status == "succeeded")
         if decision is AutocloseDecision.CLOSE:
             handle = self._handles.pop(session_id)

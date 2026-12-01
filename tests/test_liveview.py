@@ -335,7 +335,7 @@ def test_autoclose_decision_full_truth_table(
 def test_on_terminal_closes_only_tracked_created_surface() -> None:
     pres = FakePresentation()
     view = _view(presentation=pres, settings=_settings(autoclose=True, autoclose_error=False))
-    opened = view.open_for("job:1")
+    opened = view.open_for("job:1", autoclose_eligible=True)
     assert opened.handle is not None
     decision = view.on_terminal("job:1", "succeeded")
     assert decision is AutocloseDecision.CLOSE
@@ -372,8 +372,8 @@ def test_on_terminal_untracked_session_closes_nothing() -> None:
 def test_on_terminal_closes_only_the_finished_session() -> None:
     pres = FakePresentation()
     view = _view(presentation=pres, settings=_settings(autoclose=True, autoclose_error=False))
-    b = view.open_for("builder:1").handle
-    view.open_for("verifier:1")
+    b = view.open_for("builder:1", autoclose_eligible=True).handle
+    view.open_for("verifier:1", autoclose_eligible=True)
     view.on_terminal("builder:1", "succeeded")
     assert pres.closed == [b]  # only the finished builder closes
     assert view.tracked_sessions() == ("verifier:1",)  # verifier viewer untouched
@@ -390,3 +390,51 @@ def test_core_publishes_viewer_identity_and_terminal_outcome(status: str) -> Non
     }
     assert view.on_terminal("native-session-1", status) is AutocloseDecision.KEEP
     assert json.loads(path.read_text())["status"] == status
+
+
+# --- autoclose ownership (origin) vs completion observation -----------------
+
+
+def test_ineligible_viewer_publishes_footer_but_never_closes() -> None:
+    # A user-requested (ineligible) viewer records the authoritative terminal
+    # status like an automatic viewer, yet never closes even when BOTH autoclose
+    # flags are true.
+    renderer = FakeRenderer()
+    pres = FakePresentation()
+    view = _view(
+        renderer=renderer,
+        presentation=pres,
+        settings=_settings(autoclose=True, autoclose_error=True),
+    )
+    view.open_for("job:1", autoclose_eligible=False)
+    path = renderer.status_files[0]
+    assert json.loads(path.read_text())["status"] == "following"
+    assert view.on_terminal("job:1", "succeeded") is AutocloseDecision.KEEP
+    assert json.loads(path.read_text())["status"] == "succeeded"  # footer published
+    assert pres.closed == []  # never closed
+    assert view.tracked_sessions() == ("job:1",)  # still open/readable
+
+
+def test_eligibility_first_created_retained_on_reuse() -> None:
+    # A viewer first opened manually stays manual: a later automatic open that
+    # resolves to the same session must NOT make it autoclose-eligible.
+    pres = FakePresentation()
+    view = _view(presentation=pres, settings=_settings(autoclose=True, autoclose_error=True))
+    first = view.open_for("job:1", autoclose_eligible=False)
+    second = view.open_for("job:1", confirmed_source=Path("/tmp/x.jsonl"), autoclose_eligible=True)
+    assert second.reason == "already open" and second.handle == first.handle
+    assert len(pres.open_calls) == 1  # no duplicate tab
+    assert view.on_terminal("job:1", "succeeded") is AutocloseDecision.KEEP
+    assert pres.closed == []  # manual-first ownership retained: never closes
+
+
+def test_autoclose_eligibility_first_created_retained_for_auto_first() -> None:
+    # The converse: a viewer first opened automatically keeps its eligibility
+    # when a later manual request reuses the same session surface.
+    pres = FakePresentation()
+    view = _view(presentation=pres, settings=_settings(autoclose=True, autoclose_error=False))
+    auto = view.open_for("job:1", autoclose_eligible=True)
+    manual = view.open_for("job:1", autoclose_eligible=False)
+    assert manual.reason == "already open" and manual.handle == auto.handle
+    assert view.on_terminal("job:1", "succeeded") is AutocloseDecision.CLOSE
+    assert pres.closed == [auto.handle]  # auto-first ownership retained: closes

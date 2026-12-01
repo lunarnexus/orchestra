@@ -42,6 +42,9 @@ RUN = "aabbccddeeff00112233445566778899"
 class FakeRenderer:
     def __init__(self) -> None:
         self.resolve_result: tuple[Path | None, str] = (None, "not found")
+        # Every status sidecar the coordinator handed to a viewer command, in
+        # open order, so a test can read the core-owned completion footer.
+        self.status_files: list[Path] = []
 
     def available(self) -> tuple[bool, str]:
         return (True, "")
@@ -52,6 +55,8 @@ class FakeRenderer:
     def viewer_command(
         self, source: Path, *, wait: bool = False, status_file: Path | None = None
     ) -> tuple[str, ...]:
+        if status_file is not None:
+            self.status_files.append(status_file)
         argv = ("node", "viewer.mjs", str(source))
         return (argv + ("--wait",)) if wait else argv
 
@@ -299,3 +304,96 @@ def test_auto_viewer_autocloses_on_failure_with_error_flag(
 
     h.finish(job, "failed")
     assert len(h.presentation.closed) == 1
+
+
+# --- completion footer for user-requested viewers of KNOWN jobs --------------
+
+
+def _child_id(job_id: str) -> str:
+    from orchestra.pi_harness import worker_session_id
+
+    return worker_session_id(job_id)
+
+
+@pytest.mark.parametrize("outcome", ["succeeded", "failed", "cancelled"])
+def test_manual_completed_known_job_gets_footer_and_never_closes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, outcome: str
+) -> None:
+    """A manual viewer of an already-terminal known job shows the authoritative
+    status immediately and never closes, with BOTH autoclose flags true."""
+    from orchestra.dispatcher import record_response
+    from orchestra.guidance import CANCEL_REASON_MARK
+
+    h = Harness(tmp_path, monkeypatch, autoclose=True, autoclose_error=True)
+    h.renderer.resolve_result = (Path("/tmp/manual-child.jsonl"), "")
+
+    job = h.add_job()
+    if outcome == "cancelled":
+        record_response(h.config.runtime.state_dir, RUN, job, CANCEL_REASON_MARK, "")
+    h.finish(job, "succeeded" if outcome == "succeeded" else "failed")
+
+    reply = h.request_manual_view(job)  # manual open of the COMPLETED known job
+    assert reply is not None and "error" not in reply
+    assert json.loads(h.renderer.status_files[0].read_text())["status"] == outcome
+    assert h.presentation.closed == []  # manual viewer is never autoclosed
+
+
+def test_manual_active_known_job_gets_later_footer_and_never_closes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A manual viewer opened for an active known job enters the SAME completion
+    observation an automatic viewer uses, so a later terminal transition publishes
+    the footer, yet the manual viewer still never closes."""
+    h = Harness(tmp_path, monkeypatch, autoclose=True, autoclose_error=True)
+    h.renderer.resolve_result = (Path("/tmp/manual-child.jsonl"), "")
+
+    job = h.add_job()  # not yet terminal
+    reply = h.request_manual_view(job)
+    assert reply is not None and "error" not in reply
+    path = h.renderer.status_files[0]
+    assert json.loads(path.read_text())["status"] == "following"
+
+    h.finish(job, "succeeded")
+    assert json.loads(path.read_text())["status"] == "succeeded"  # footer appears
+    assert h.presentation.closed == []
+
+
+def test_manual_first_reused_by_auto_stays_manual(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A viewer first opened manually keeps manual ownership when a later
+    automatic identity frame resolves to the same surface: no second tab, and it
+    is still never autoclosed (with both flags true)."""
+    h = Harness(tmp_path, monkeypatch, autoclose=True, autoclose_error=True)
+    h.renderer.resolve_result = (Path("/tmp/manual-child.jsonl"), "")
+
+    job = h.add_job()
+    reply = h.request_manual_view(job)  # manual open while active
+    assert reply is not None and "error" not in reply
+    assert len(h.presentation.open_calls) == 1
+
+    h.send_identity(job, _child_id(job), "/tmp/auto-child.jsonl")  # auto reuse
+    assert len(h.presentation.open_calls) == 1  # reuses the manual surface
+
+    h.finish(job, "succeeded")
+    assert h.presentation.closed == []  # manual ownership retained
+    assert json.loads(h.renderer.status_files[0].read_text())["status"] == "succeeded"
+
+
+def test_manual_arbitrary_native_session_gets_no_invented_footer(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An arbitrary (non-Orchestra-job) manual viewer has no authoritative job
+    outcome, so a later unrelated job completion must not fabricate a footer."""
+    h = Harness(tmp_path, monkeypatch, autoclose=True, autoclose_error=True)
+    h.renderer.resolve_result = (Path("/tmp/arbitrary.jsonl"), "")
+
+    reply = h.request_manual_view("some-arbitrary-native-session")
+    assert reply is not None and "error" not in reply
+    path = h.renderer.status_files[0]
+    assert json.loads(path.read_text())["status"] == "following"
+
+    job = h.add_job()
+    h.finish(job, "succeeded")
+    assert json.loads(path.read_text())["status"] == "following"  # unchanged
+    assert h.presentation.closed == []

@@ -345,9 +345,12 @@ class SessionRuntime:
         # is probed once and cached inside the coordinator. ``_liveview_lock``
         # serializes the coordinator's blocking native tab operations so they
         # never run under the evaluation lock (dispatch/report handling stays
-        # responsive). ``_liveview_native`` maps an owned job id to the native
-        # session id its viewer was opened under, so authoritative terminal
-        # transitions observed in the snapshot can autoclose exactly that viewer.
+        # responsive). ``_liveview_native`` maps a known job id to the native
+        # session id its viewer was opened under (automatic AND user-requested
+        # alike), so authoritative terminal transitions observed in the snapshot
+        # publish exactly that viewer's completion footer. Whether the same
+        # transition also closes the viewer is decided per-viewer by the
+        # coordinator's autoclose-eligibility ownership, not by this mapping.
         self._liveview_factory = liveview_factory if liveview_factory is not None else _default_liveview_factory
         self._liveview: Any = None
         self._liveview_built = False
@@ -716,7 +719,12 @@ class SessionRuntime:
                 return
             if not isinstance(native_file, str) or not native_file:
                 return  # no confirmed path from the native runtime: no empty tab
-            result = view.open_for(native_id, confirmed_source=Path(native_file), role=job.role)
+            result = view.open_for(
+                native_id,
+                confirmed_source=Path(native_file),
+                role=job.role,
+                autoclose_eligible=True,
+            )
             if not result.opened:
                 return  # a no-tab condition is a live-view concern, never a job failure
             self._liveview_native[job_id] = native_id
@@ -830,6 +838,13 @@ class SessionRuntime:
         viewed parent). The source path is resolved from the native runtime, never
         taken from the request; an arbitrary on-demand source that is not readable
         fails fast rather than opening an empty viewer.
+
+        A viewer opened for a known Orchestra job is enrolled in the core's
+        authoritative completion observation so it shows the same terminal-status
+        footer as an automatic viewer, but it is never autoclosed: a manual viewer
+        is not autoclose-eligible regardless of the autoclose settings. An
+        arbitrary (non-job) session has no authoritative job outcome, so it gets
+        no invented terminal status.
         """
         session_id = arguments.get("sessionId")
         if not isinstance(session_id, str) or not session_id.strip():
@@ -866,7 +881,34 @@ class SessionRuntime:
             # rather than opening a second one under a predicted id.
             key = self._liveview_native.get(job_id) if job_id is not None else None
             target = key or target
-            result = view.open_for(target, role=role)
+            # A user-requested viewer is never autoclose-eligible (default flag);
+            # it still records its job's authoritative terminal status as a footer.
+            result = view.open_for(target, role=role, autoclose_eligible=False)
+            if (
+                result.opened
+                and result.reason == "opened"
+                and job_id is not None
+                and key is None
+            ):
+                # Enroll a freshly opened known-job viewer in the SAME completion
+                # observation the automatic path uses, so a later authoritative
+                # terminal transition publishes this viewer's footer identically.
+                # Ownership stays manual, so that transition never closes it.
+                self._liveview_native[job_id] = target
+                try:
+                    settled = self._queue.get_job(job_id)
+                except QueueError:  # pragma: no cover - just resolved above
+                    settled = None
+                if settled is not None and settled.is_terminal:
+                    # The job already reached a terminal outcome: publish the
+                    # footer now, since an idle session may never wake again to
+                    # observe it. A manual viewer never closes, so this only
+                    # records the authoritative status for display.
+                    with suppress(Exception):  # a footer never fails the request
+                        view.on_terminal(
+                            target, self._liveview_outcome(job_id, str(settled.status))
+                        )
+                    self._liveview_native.pop(job_id, None)
         if not result.opened:
             raise ValueError(f"live view could not open: {result.reason}")
         state = "opened" if result.reason == "opened" else result.reason
