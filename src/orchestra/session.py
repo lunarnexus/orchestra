@@ -131,6 +131,22 @@ def _default_liveview_factory(config: OrchestraConfig) -> Any:
     )
 
 
+def _task_display_name(task_label: Any, goal: str) -> str:
+    """The human tab-title name for a dispatch: the taskLabel whole, else a short goal.
+
+    A caller-supplied ``taskLabel`` is preserved verbatim (it is the human's own
+    chosen short label); only the goal fallback is shortened to a bounded first
+    line. An empty/whitespace label is treated as not supplied, so the goal
+    fallback drives the title. Returns "" only when there is neither a usable
+    label nor goal text -- then the title degrades to the role alone.
+    """
+    from orchestra.liveview import shorten_display
+
+    if isinstance(task_label, str) and task_label.strip():
+        return task_label.strip()
+    return shorten_display(goal)
+
+
 class ConnectionClosed(RuntimeError):
     """Raised when an operation is attempted on a runtime whose stream ended."""
 
@@ -357,6 +373,13 @@ class SessionRuntime:
         self._liveview_lock = threading.Lock()
         self._liveview_warned = False
         self._liveview_native: dict[str, str] = {}
+        # Transient per-run task display names, captured at dispatch from the
+        # caller-supplied taskLabel (preserved whole) or a shortened assignment
+        # goal. Keyed by run id so a run's builder and automatic verifier share
+        # one human task name while their tab roles differ. In-memory only: no
+        # durable queue/schema field, and it is reused (not recomputed) by every
+        # automatic open and on-demand view of the same run in this attachment.
+        self._run_titles: dict[str, str] = {}
 
     # -- identity ----------------------------------------------------------
 
@@ -740,6 +763,7 @@ class SessionRuntime:
                 native_id,
                 confirmed_source=Path(native_file),
                 role=job.role,
+                task_name=self._run_titles.get(run_id, ""),
                 autoclose_eligible=True,
             )
             if not result.opened:
@@ -931,6 +955,39 @@ class SessionRuntime:
             )
         return worker_id, job.job_id
 
+    def _task_name_for_job(self, job: Any) -> str:
+        """Resolve a known job's tab-title task name for an on-demand view.
+
+        Prefers this attachment's transient run title (the caller-supplied
+        taskLabel preserved whole, or the shortened assignment goal captured at
+        dispatch). For a job whose run was not dispatched in this attachment,
+        falls back to the assignment goal read from the job's own structured
+        ``Task`` artifact record -- never a guess over free text. Submit writes
+        that prompt as blank-line-separated sections in a stable order (role
+        header, then the assignment goal), so the goal is read as the second
+        section of the machine ``prompt`` field and shortened for display. A
+        record with fewer than two sections (never produced by Submit) falls back
+        to the field's own first line. A missing or unreadable artifact yields ""
+        so the title degrades to the role alone rather than inventing a task or
+        appending an id.
+        """
+        from orchestra.artifacts import Task, recall
+        from orchestra.liveview import shorten_display
+
+        captured = self._run_titles.get(job.run_id)
+        if captured:
+            return captured
+        try:
+            records = recall(self._state_dir, job.run_id, job.job_id)
+        except ArtifactsError:
+            return ""
+        for record in reversed(records):
+            if isinstance(record, Task):
+                sections = record.prompt.split("\n\n")
+                goal = sections[1] if len(sections) > 1 else (sections[0] if sections else "")
+                return shorten_display(goal)
+        return ""
+
     def _op_liveview(self, arguments: Mapping[str, Any]) -> dict[str, Any]:
         """On-demand read-only view of one session (user-request-only).
 
@@ -959,11 +1016,15 @@ class SessionRuntime:
         # reads authoritative queue/config state, never native control.
         target, job_id = self._resolve_liveview_target(session_id.strip())
         role = ""
+        task_name = ""
         if job_id is not None:
             try:
-                role = self._queue.get_job(job_id).role
+                job = self._queue.get_job(job_id)
             except QueueError:  # pragma: no cover - just resolved above
-                role = ""
+                job = None
+            if job is not None:
+                role = job.role
+                task_name = self._task_name_for_job(job)
         with self._liveview_lock:
             # Re-check the closed state under the view lock: this operation now
             # runs outside the evaluation lock, so ``close`` may have landed
@@ -988,7 +1049,9 @@ class SessionRuntime:
             target = key or target
             # A user-requested viewer is never autoclose-eligible (default flag);
             # it still records its job's authoritative terminal status as a footer.
-            result = view.open_for(target, role=role, autoclose_eligible=False)
+            result = view.open_for(
+                target, role=role, task_name=task_name, autoclose_eligible=False
+            )
             if (
                 result.opened
                 and result.reason == "opened"
@@ -1151,6 +1214,10 @@ class SessionRuntime:
         # completes during launch cannot flip readiness true — and so cannot
         # have its report delivered — before the acceptance reply below is
         # emitted, because the open admission keeps the session non-ready.
+        # Record this run's transient tab title first, so the worker's trusted
+        # identity frame can auto-open a viewer titled with the human task rather
+        # than any id; one entry covers the run's builder and automatic verifier.
+        self._run_titles[submission.run_id] = _task_display_name(task_label, goal)
         launch_error: Exception | None = None
         try:
             self._launch_worker(submission)

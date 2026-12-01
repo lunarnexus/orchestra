@@ -111,6 +111,7 @@ class FakePresentation:
     def __init__(self) -> None:
         self._counter = 0
         self.open_calls: list[tuple[str, tuple[str, ...], bool]] = []
+        self.titles: list[str] = []
         self.surface_for_command: dict[tuple[str, ...], str] = {}
         self.closed: list[ViewerHandle] = []
 
@@ -127,6 +128,7 @@ class FakePresentation:
         self._counter += 1
         surface = f"surface-{self._counter}-uuid"
         self.open_calls.append((pane, command, follow_focus))
+        self.titles.append(title)
         self.surface_for_command[command] = surface
         return (ViewerHandle(session_id="", surface_id=surface, pane=pane), "")
 
@@ -371,17 +373,20 @@ class Workflow:
         with suppress(Exception):
             self.queue.close()
 
-    def dispatch(self) -> dict[str, Any]:
+    def dispatch(self, *, task_label: str | None = None) -> dict[str, Any]:
         """Dispatch a builder; submit queues the dependent auto verifier.
 
         Returns the consolidated dispatch ack (native acceptance).
         """
+        arguments: dict[str, Any] = {"goal": "implement the feature"}
+        if task_label is not None:
+            arguments["taskLabel"] = task_label
         reply = self.runtime.handle(
             {
                 "kind": "request",
                 "id": "d1",
                 "operation": "dispatch",
-                "arguments": {"goal": "implement the feature"},
+                "arguments": arguments,
             }
         )
         assert reply is None, "dispatch reply is out-of-band"
@@ -671,5 +676,51 @@ def test_connected_env_is_cleaned_before_dispatch(
         assert "ORCHESTRA_DISPATCH_BUDGET" not in os.environ
         ack = w.dispatch()
         assert ack["run_id"]
+    finally:
+        w.close()
+
+
+# --- tab titles through the real submit + worker + controlled cmux ----------
+
+
+def test_auto_verifier_titles_share_task_label_roles_differ_without_ids(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # The builder and its automatic verifier of one run each title with the SAME
+    # human task label and only their differing role; no session/job id appears.
+    w = Workflow(tmp_path, monkeypatch, autoclose=False, autoclose_error=False)
+    try:
+        ack = w.dispatch(task_label="Ship the widget")
+        run_id = ack["run_id"]
+        job_ids = [job["job_id"] for job in ack["jobs"]]
+        w.await_two_viewers()
+
+        assert sorted(w.presentation.titles) == sorted(
+            ["builder \u00b7 Ship the widget", "verifier \u00b7 Ship the widget"]
+        )
+        for title in w.presentation.titles:
+            assert run_id not in title
+            for job_id in job_ids:
+                assert job_id not in title
+            assert "orchestra-worker" not in title
+    finally:
+        w.close()
+
+
+def test_auto_verifier_titles_goal_fallback_without_ids(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # With no taskLabel both roles title with the shortened assignment goal.
+    w = Workflow(tmp_path, monkeypatch, autoclose=False, autoclose_error=False)
+    try:
+        ack = w.dispatch()
+        run_id = ack["run_id"]
+        w.await_two_viewers()
+
+        assert sorted(w.presentation.titles) == sorted(
+            ["builder \u00b7 implement the feature", "verifier \u00b7 implement the feature"]
+        )
+        for title in w.presentation.titles:
+            assert run_id not in title and "orchestra-worker" not in title
     finally:
         w.close()

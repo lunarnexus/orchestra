@@ -14,13 +14,14 @@ from pathlib import Path
 import pytest
 
 from orchestra.liveview import (
+    _TASK_NAME_MAX,
     AutocloseDecision,
     CallerContext,
     LiveView,
     LiveViewSettings,
     ViewerHandle,
-    _short_job_id,
     _tab_title,
+    shorten_display,
 )
 
 
@@ -267,67 +268,80 @@ def test_tracks_independent_viewers_per_session() -> None:
 
 # --- descriptive tab title --------------------------------------------------
 
-# A realistic 32-hex run id: its builder job is ``-1`` and verifier job ``-2``.
-_RUN = "a1b2c3d4e5f60718293a4b5c6d7e8f90"
+
+def test_tab_title_uses_role_and_task_name_without_any_id() -> None:
+    # A supplied task label renders ``role · task`` and carries no session/job id.
+    assert _tab_title("builder", "Ship the widget") == "builder \u00b7 Ship the widget"
+    assert _tab_title("verifier", "Ship the widget") == "verifier \u00b7 Ship the widget"
 
 
-def test_short_job_id_strips_worker_prefix_and_keeps_sequence() -> None:
-    # The native worker launch prefix carries no display value; the terminal
-    # ``-<sequence>`` is preserved so a run's jobs stay distinct.
-    assert _short_job_id(f"orchestra-worker-{_RUN}-1") == "a1b2c3\u20268f90-1"
-    assert _short_job_id(f"orchestra-worker-{_RUN}-2") == "a1b2c3\u20268f90-2"
+def test_tab_title_empty_role_falls_back_to_task_then_session_label() -> None:
+    # A task name without a role still renders the task; neither part present
+    # yields the legitimate neutral session label (never a fabricated id).
+    assert _tab_title("", "Ship the widget") == "Ship the widget"
+    assert _tab_title("   ", "  ") == "Session"
+    assert _tab_title("") == "Session"
 
 
-def test_short_job_id_is_deterministic_and_bounded() -> None:
-    first = _short_job_id(f"orchestra-worker-{_RUN}-1")
-    assert first == _short_job_id(f"orchestra-worker-{_RUN}-1")  # deterministic
-    assert len(first) < len(_RUN) + 4  # strictly shorter than the raw run id
+def test_shorten_display_takes_first_line_and_caps() -> None:
+    # A goal fallback shows its first line; a long or multi-line goal stays
+    # bounded and single-line so a tab title remains readable.
+    assert shorten_display("  Fix the parser  \n\nmore detail here") == "Fix the parser"
+    long_goal = "word " * 40  # 200 chars of prose
+    shortened = shorten_display(long_goal)
+    assert "\n" not in shortened
+    assert shortened.endswith("\u2026")
+    assert len(shortened) <= _TASK_NAME_MAX + 1
+    # A short goal passes through without an ellipsis.
+    assert shorten_display("short goal") == "short goal"
 
 
-def test_short_job_id_handles_arbitrary_native_id() -> None:
-    # An arbitrary native session id (no worker prefix) is still rendered as a
-    # legitimate bounded label, never an error. A short id passes through.
-    short = _short_job_id("2024-01-01T00-00-00_some-session")
-    assert short  # present and non-empty
-    assert _short_job_id("abc") == "abc"  # short ids pass through verbatim
+# The bounded display width the goal fallback is capped to.
 
 
-def test_tab_title_known_role_uses_role_and_short_id() -> None:
-    assert _tab_title(f"orchestra-worker-{_RUN}-1", "builder") == "builder \u00b7 a1b2c3\u20268f90-1"
-    assert _tab_title(f"orchestra-worker-{_RUN}-2", "verifier") == "verifier \u00b7 a1b2c3\u20268f90-2"
-
-
-def test_tab_title_empty_role_uses_session_label_not_error() -> None:
-    # An empty/whitespace role is a legitimate label (arbitrary session), not a
-    # silent error fallback.
-    assert _tab_title(f"orchestra-worker-{_RUN}-1", "") == "Session \u00b7 a1b2c3\u20268f90-1"
-    assert _tab_title("whatever-native", "   ").startswith("Session \u00b7 ")
-
-
-def test_open_for_passes_role_title_to_presentation() -> None:
+def test_open_for_passes_role_and_task_title_to_presentation() -> None:
     pres = FakePresentation()
     view = _view(presentation=pres)
-    view.open_for(f"orchestra-worker-{_RUN}-1", role="builder", confirmed_source=Path("/tmp/x.jsonl"))
-    assert pres.titles == ["builder \u00b7 a1b2c3\u20268f90-1"]
+    view.open_for(
+        "native-xyz",
+        role="builder",
+        task_name="Ship the widget",
+        confirmed_source=Path("/tmp/x.jsonl"),
+    )
+    assert pres.titles == ["builder \u00b7 Ship the widget"]
 
 
-def test_open_for_two_jobs_one_run_get_distinct_titles() -> None:
+def test_open_for_two_jobs_one_run_share_task_role_differs_no_id() -> None:
+    # Builder and verifier of one run share the human task name; only the role
+    # differs, and neither title embeds a session or job id.
     pres = FakePresentation()
     view = _view(presentation=pres)
-    view.open_for(f"orchestra-worker-{_RUN}-1", role="builder", confirmed_source=Path("/tmp/b.jsonl"))
-    view.open_for(f"orchestra-worker-{_RUN}-2", role="verifier", confirmed_source=Path("/tmp/v.jsonl"))
-    assert pres.titles == [
-        "builder \u00b7 a1b2c3\u20268f90-1",
-        "verifier \u00b7 a1b2c3\u20268f90-2",
-    ]
-    assert pres.titles[0] != pres.titles[1]  # builder/verifier distinct
+    view.open_for(
+        "native-builder", role="builder", task_name="Ship the widget",
+        confirmed_source=Path("/tmp/b.jsonl"),
+    )
+    view.open_for(
+        "native-verifier", role="verifier", task_name="Ship the widget",
+        confirmed_source=Path("/tmp/v.jsonl"),
+    )
+    assert pres.titles == ["builder \u00b7 Ship the widget", "verifier \u00b7 Ship the widget"]
+    assert pres.titles[0] != pres.titles[1]
+    assert "native-" not in pres.titles[0] and "native-" not in pres.titles[1]
 
 
-def test_open_for_unknown_role_title_is_session_label() -> None:
+def test_open_for_goal_fallback_title_when_no_task_name() -> None:
+    # With no task name supplied, the title is the role alone (no id appended).
     pres = FakePresentation()
     view = _view(presentation=pres)
-    view.open_for("arbitrary-native-session")  # no role (manual arbitrary view)
-    assert pres.titles[0].startswith("Session \u00b7 ")
+    view.open_for("native-xyz", role="builder", confirmed_source=Path("/tmp/x.jsonl"))
+    assert pres.titles == ["builder"]
+
+
+def test_open_for_unknown_role_no_task_is_session_label() -> None:
+    pres = FakePresentation()
+    view = _view(presentation=pres)
+    view.open_for("arbitrary-native-session")  # no role, no task (arbitrary view)
+    assert pres.titles == ["Session"]
 
 
 def test_open_for_title_failure_does_not_drop_handle() -> None:
@@ -337,9 +351,9 @@ def test_open_for_title_failure_does_not_drop_handle() -> None:
     # in the adapter, exercised in tests/test_cmux.py).
     pres = FakePresentation()
     view = _view(presentation=pres)
-    result = view.open_for(f"orchestra-worker-{_RUN}-1", role="builder")
+    result = view.open_for("native-xyz", role="builder", task_name="Ship it")
     assert result.opened is True and result.handle is not None
-    assert view.tracked_sessions() == (f"orchestra-worker-{_RUN}-1",)
+    assert view.tracked_sessions() == ("native-xyz",)
 
 
 # --- autoclose policy -------------------------------------------------------

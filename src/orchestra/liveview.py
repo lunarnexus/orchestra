@@ -33,60 +33,52 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import Protocol
 
-# Display-only title constants. The coordinator derives a human tab title from
-# facts it already holds (the job's native session id and its role), so the
-# presentation adapter never has to know about roles, job ids, or shortening.
-_WORKER_PREFIX = "orchestra-worker-"
+# Display-only title constants. The coordinator composes a human tab title from
+# the role and the task display name the core session supplies, so the
+# presentation adapter never has to know about roles, goals, or shortening.
+#
 # The role label used when the native session carries no role (e.g. an
 # arbitrary on-demand session). This is a legitimate display label, not an
 # error fallback -- an empty role is a normal condition for non-job sessions.
 _SESSION_LABEL = "Session"
-# Bounded-width id abbreviation: keep a short head and tail of a long id so a
-# run's jobs stay distinct while the tab title stays short. Fixed, deterministic
-# budget (no general abbreviation/format framework).
-_ID_HEAD = 6
-_ID_TAIL = 4
+# Bounded display width for a goal-derived task name: a tab title shows the
+# assignment's first line capped so a long or multi-line goal stays readable.
+# Fixed budget (no general abbreviation/format framework); a caller-supplied
+# task label is preserved verbatim and never passed through this cap.
+_TASK_NAME_MAX = 48
 
 
-def _abbreviate(core: str) -> str:
-    """Shorten ``core`` to a head + ellipsis + tail when it is long enough.
+def shorten_display(text: str) -> str:
+    """Return a bounded, single-line display name for a multi-line goal.
 
-    Deterministic and bounded: ids at or below the head+tail budget are returned
-    verbatim; longer ones keep the first :data:`_ID_HEAD` and last
-    :data:`_ID_TAIL` characters separated by an ellipsis.
+    Takes the first non-empty line and caps it at :data:`_TASK_NAME_MAX` with a
+    trailing ellipsis. Used only for the goal-derived fallback title; a
+    caller-supplied task label is preserved whole and never shortened here.
     """
-    if len(core) <= _ID_HEAD + _ID_TAIL:
-        return core
-    return f"{core[:_ID_HEAD]}\u2026{core[-_ID_TAIL:]}"
+    first = next((line.strip() for line in text.splitlines() if line.strip()), "")
+    if len(first) <= _TASK_NAME_MAX:
+        return first
+    return first[:_TASK_NAME_MAX].rstrip() + "\u2026"
 
 
-def _short_job_id(native_id: str) -> str:
-    """A deterministic, bounded-width label derived from a native session id.
+def _tab_title(role: str, task_name: str = "") -> str:
+    """Compose the human tab title ``role \u00b7 task``, with no session/job id.
 
-    Strips the native worker-launch prefix (it carries no display value) and
-    preserves any terminal ``-<sequence>`` segment so two jobs in one run -- e.g.
-    the ``-1`` builder and the ``-2`` verifier of the same run -- stay distinct.
-    Only the leading run id is abbreviated (short head + tail); the sequence
-    suffix is never shortened.
+    ``role`` is the job's role when known (automatic and known-job manual views)
+    and ``task_name`` is the display name the core session resolved for the run:
+    the dispatch ``taskLabel`` when supplied, otherwise a shortened assignment
+    goal. Either part may be absent -- an arbitrary native session carries
+    neither -- and the title degrades to whichever part exists or, when both are
+    empty, the legitimate :data:`_SESSION_LABEL` label rather than an error or a
+    fabricated id.
     """
-    body = native_id.removeprefix(_WORKER_PREFIX)
-    head, sep, tail = body.rpartition("-")
-    if sep and head:
-        return f"{_abbreviate(head)}{sep}{tail}"
-    return _abbreviate(body)
-
-
-def _tab_title(session_id: str, role: str) -> str:
-    """Compose the human tab title ``role \u00b7 <short-job-id>``.
-
-    ``role`` is the job's role when known (automatic and known-job manual views);
-    an empty/whitespace role -- an arbitrary native session with no associated
-    job -- renders the :data:`_SESSION_LABEL` prefix, a legitimate label rather
-    than a silent error fallback. The id segment comes from
-    :func:`_short_job_id`, so the title is deterministic and bounded.
-    """
-    label = role.strip() or _SESSION_LABEL
-    return f"{label} \u00b7 {_short_job_id(session_id)}"
+    label = role.strip()
+    name = task_name.strip()
+    if label and name:
+        return f"{label} \u00b7 {name}"
+    if label or name:
+        return label or name
+    return _SESSION_LABEL
 
 
 class AutocloseDecision(Enum):
@@ -282,9 +274,16 @@ class LiveView:
         *,
         confirmed_source: Path | None = None,
         role: str = "",
+        task_name: str = "",
         autoclose_eligible: bool = False,
     ) -> OpenResult:
         """Open one viewer for ``session_id`` through the shared open path.
+
+        ``task_name`` is the human display name the core session resolved for
+        this session's run -- the dispatch ``taskLabel`` when supplied, otherwise
+        a shortened assignment goal -- used only to compose the tab title (see
+        :func:`_tab_title`). It is optional and never a session/job id; an empty
+        value yields a title from the role alone (or the neutral session label).
 
         ``autoclose_eligible`` records the viewer's origin/ownership: it is True
         only for a viewer opened automatically as part of dispatch, and False
@@ -329,7 +328,7 @@ class LiveView:
             source, wait=confirmed_source is not None, status_file=status_file
         )
         assert self._pane is not None  # set by a successful availability()
-        title = _tab_title(session_id, role)
+        title = _tab_title(role, task_name)
         handle, open_reason = self._presentation.open(
             self._pane, command, self._settings.follow_focus, title=title
         )

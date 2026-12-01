@@ -27,6 +27,7 @@ from __future__ import annotations
 import json
 import shutil
 import threading
+import time
 from pathlib import Path
 from typing import Any, Literal
 
@@ -99,6 +100,7 @@ class FakePresentation:
         self.detail = detail
         self.probe_calls = 0
         self.open_calls: list[tuple[str, tuple[str, ...], bool]] = []
+        self.titles: list[str] = []
         self.closed: list[ViewerHandle] = []
 
     def probe(self, caller: CallerContext) -> tuple[bool, str]:
@@ -113,6 +115,7 @@ class FakePresentation:
         title: str = "",
     ) -> tuple[ViewerHandle | None, str]:
         self.open_calls.append((pane, command, follow_focus))
+        self.titles.append(title)
         surface = f"surface-{len(self.open_calls)}-uuid"
         return (ViewerHandle(session_id="", surface_id=surface, pane=pane), "")
 
@@ -257,6 +260,15 @@ class Harness:
             config=self.config,
             liveview_factory=lambda _cfg: view,
         )
+        # Neutralize the independent worker subprocess: real Submit into real
+        # SQLite still runs (so ``_run_titles`` and the task artifact are produced
+        # exactly as a genuine dispatch), but no dispatcher child is launched, so
+        # the identity frames a title test needs stay under controlled injection.
+        monkeypatch.setattr(
+            session_mod.SessionRuntime,
+            "_launch_worker",
+            staticmethod(lambda submission: None),
+        )
 
     def add_job(self, *, parent: str = PARENT, run: str = RUN, role: str = "builder",
                 prereq: str | None = None) -> str:
@@ -300,6 +312,35 @@ class Harness:
         read it exactly as the report path does -- no native tool output substitute.
         """
         record_response(self.config.runtime.state_dir, RUN, job_id, "", text)
+
+    def dispatch(
+        self, goal: str, *, task_label: str | None = None
+    ) -> tuple[str, str]:
+        """Dispatch a builder through the real submit path; return (run_id, job_id).
+
+        Submit runs for real into SQLite and the run title is captured, but the
+        worker launch is a no-op, so no identity frame arrives automatically --
+        the caller injects the exact frame whose title it wants to assert.
+        """
+        arguments: dict[str, Any] = {"goal": goal}
+        if task_label is not None:
+            arguments["taskLabel"] = task_label
+        assert self.runtime.handle(
+            {"kind": "request", "id": "d1", "operation": "dispatch",
+             "arguments": arguments}
+        ) is None  # ack is out-of-band
+        deadline = time.time() + 5.0
+        while time.time() < deadline:
+            ack = next(
+                (m for m in self.sent
+                 if m.get("kind") == "reply" and m.get("id") == "d1" and "result" in m),
+                None,
+            )
+            if ack is not None:
+                result = ack["result"]
+                return str(result["run_id"]), str(result["jobs"][0]["job_id"])
+            time.sleep(0.02)
+        raise AssertionError(f"dispatch ack never arrived: {self.sent}")
 
 
 # --- identity -> automatic open -> terminal closure -------------------------
@@ -1207,3 +1248,91 @@ def test_all_four_settings_wired_through_session_runtime(
 
     # The manual viewer is never autoclosed regardless of any setting.
     assert "manual-native-session" in h.view.tracked_sessions()
+
+
+# --- tab title flows through the real runtime + Submit/SQLite ---------------
+
+
+def test_dispatch_task_label_titles_auto_open_without_any_id(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # A dispatched run carrying a taskLabel auto-opens titled ``role · taskLabel``;
+    # no session/job id (nor the native worker id) appears anywhere in it.
+    h = Harness(tmp_path, monkeypatch)
+    run_id, job = h.dispatch("implement the widget", task_label="Ship the widget")
+    h.identity(job, run_id=run_id, native_file="/tmp/confirmed.jsonl")
+
+    assert h.presentation.titles == ["builder \u00b7 Ship the widget"]
+    title = h.presentation.titles[0]
+    for token in (run_id, job, f"native-{job}", "orchestra-worker"):
+        assert token not in title
+
+
+def test_dispatch_goal_fallback_title_when_no_task_label(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Without a taskLabel the title uses the assignment goal (first line).
+    h = Harness(tmp_path, monkeypatch)
+    run_id, job = h.dispatch("Rename the login button to Sign in")
+    h.identity(job, run_id=run_id, native_file="/tmp/confirmed.jsonl")
+
+    assert h.presentation.titles == ["builder \u00b7 Rename the login button to Sign in"]
+    assert run_id not in h.presentation.titles[0] and job not in h.presentation.titles[0]
+
+
+def test_dispatch_long_multiline_goal_is_bounded_and_readable(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from orchestra.liveview import _TASK_NAME_MAX
+
+    long_first = "word " * 40  # 200 chars on the first line
+    h = Harness(tmp_path, monkeypatch)
+    run_id, job = h.dispatch(f"{long_first}\nsecond line detail\nthird line")
+    h.identity(job, run_id=run_id, native_file="/tmp/confirmed.jsonl")
+
+    title = h.presentation.titles[0]
+    assert title.startswith("builder \u00b7 ")
+    assert "\n" not in title  # single line
+    assert title.endswith("\u2026")  # bounded with an ellipsis
+    assert len(title) <= len("builder \u00b7 ") + _TASK_NAME_MAX + 1
+    assert "second line" not in title  # only the first line is shown
+
+
+def test_on_demand_known_job_title_uses_run_task_label(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # An on-demand view of a known job in this attachment reuses the captured
+    # run task label (same human task), with the role supplied by the job.
+    h = Harness(tmp_path, monkeypatch)
+    _run_id, job = h.dispatch("implement the widget", task_label="Ship the widget")
+    h.renderer.resolved_source = Path("/tmp/child.jsonl")
+    reply = _open(h, job)
+    assert "error" not in reply
+    assert h.presentation.titles == ["builder \u00b7 Ship the widget"]
+
+
+def test_on_demand_known_job_title_falls_back_to_stored_task_goal(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Historical/manual view with no transient run title: the task name is read
+    # from the job's own structured Task artifact (its goal), never guessed.
+    h = Harness(tmp_path, monkeypatch)
+    _run_id, job = h.dispatch("Repair the parser edge case")
+    h.runtime._run_titles.clear()  # simulate a view from another attachment
+    h.renderer.resolved_source = Path("/tmp/child.jsonl")
+    reply = _open(h, job)
+    assert "error" not in reply
+    assert h.presentation.titles == ["builder \u00b7 Repair the parser edge case"]
+    assert job not in h.presentation.titles[0]
+
+
+def test_on_demand_arbitrary_session_title_is_session_label_no_id(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # An arbitrary native session with no associated job has neither role nor a
+    # task: its title is the neutral session label, never an invented task or id.
+    h = Harness(tmp_path, monkeypatch)
+    h.renderer.resolved_source = Path("/tmp/parent.jsonl")
+    reply = _open(h, PARENT)
+    assert "error" not in reply
+    assert h.presentation.titles == ["Session"]
