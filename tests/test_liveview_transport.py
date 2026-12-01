@@ -10,8 +10,7 @@ Covers the Pi ``get_state`` confirmed-path fact reaching the origin observer:
 * a query that fails, is ignored, or never arrives leaves the job unaffected
   (a live-view concern, never a job failure);
 * the native query is never issued for a caller that did not opt in;
-* an absent session root short-circuits transcript discovery (no retry budget);
-* the renderer proves its actual public Pi imports resolve, not just node+file.
+* an absent session root short-circuits transcript discovery (no retry budget).
 
 Child RPC is exercised with a real stub subprocess that speaks the protocol, so
 the response path and id correlation are proven for real, not mocked. The child
@@ -35,7 +34,6 @@ from orchestra.harness import Budgets, CommandJob, Outcome
 from orchestra.pi_harness import (
     AgentPlan,
     PiHarness,
-    PiLiveViewRenderer,
     _find_transcript,
     _PiRpcHandle,
 )
@@ -425,34 +423,3 @@ def test_find_transcript_absent_root_returns_immediately(
     started = time.monotonic()
     assert _find_transcript("orchestra-worker-run:1") is None
     assert time.monotonic() - started < 0.5
-
-
-# --- renderer proves actual public dependency imports ---
-
-
-def test_available_real_checkout_resolves_public_imports() -> None:
-    ok, reason = PiLiveViewRenderer().available()
-    assert ok is True
-    assert reason == ""
-
-
-def test_available_reports_unresolvable_public_import(tmp_path: Path) -> None:
-    viewer = tmp_path / "viewer.mjs"
-    viewer.write_text(
-        'import { X } from "@earendil-works/definitely-not-installed-xyz";\n',
-        encoding="utf-8",
-    )
-    ok, reason = PiLiveViewRenderer(viewer_path=viewer).available()
-    assert ok is False
-    assert "dependencies" in reason
-
-
-def test_available_ok_when_only_node_relative_imports(tmp_path: Path) -> None:
-    viewer = tmp_path / "viewer.mjs"
-    viewer.write_text(
-        'import { readFileSync } from "node:fs";\nimport x from "./local.js";\n',
-        encoding="utf-8",
-    )
-    ok, reason = PiLiveViewRenderer(viewer_path=viewer).available()
-    assert ok is True
-    assert reason == ""

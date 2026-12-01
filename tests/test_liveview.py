@@ -29,23 +29,14 @@ class FakeRenderer:
     def __init__(
         self,
         *,
-        ok: bool = True,
-        reason: str = "",
         source: Path | None = Path("/tmp/session.jsonl"),
         source_reason: str = "",
     ) -> None:
-        self._ok = ok
-        self._reason = reason
         self._source = source
         self._source_reason = source_reason
-        self.available_calls = 0
         self.command_for: list[Path] = []
         self.wait_for: list[bool] = []
         self.status_files: list[Path] = []
-
-    def available(self) -> tuple[bool, str]:
-        self.available_calls += 1
-        return (self._ok, self._reason)
 
     def resolve_source(self, session_id: str) -> tuple[Path | None, str]:
         return (self._source, self._source_reason)
@@ -124,14 +115,6 @@ def _view(
 # --- availability -----------------------------------------------------------
 
 
-def test_renderer_unavailable_reports_reason_and_skips_probe() -> None:
-    pres = FakePresentation()
-    view = _view(renderer=FakeRenderer(ok=False, reason="no renderer"), presentation=pres)
-    ok, reason = view.availability()
-    assert ok is False and reason == "no renderer"
-    assert pres.probe_calls == 0  # short-circuits before touching cmux
-
-
 def test_probe_failure_reports_reason() -> None:
     pres = FakePresentation(probe_ok=False, probe_detail="cmux control unreachable")
     view = _view(presentation=pres)
@@ -158,8 +141,10 @@ def test_automatic_open_enabled_reflects_enabled_only() -> None:
 
 
 def test_open_for_unavailable_does_not_open_tab() -> None:
-    pres = FakePresentation()
-    view = _view(renderer=FakeRenderer(ok=False, reason="no renderer"), presentation=pres)
+    # Unavailability is the single presentation probe failing (no cmux control);
+    # the renderer is never consulted and no viewer launches.
+    pres = FakePresentation(probe_ok=False, probe_detail="cmux control unreachable")
+    view = _view(presentation=pres)
     result = view.open_for("job:1")
     assert result.opened is False and result.handle is None
     assert pres.open_calls == []  # never launches a viewer when unavailable
@@ -233,9 +218,9 @@ def test_open_for_without_confirmed_source_still_fails_fast_on_missing() -> None
 
 
 def test_open_for_confirmed_source_unavailable_does_not_open() -> None:
-    # A confirmed path cannot bypass an unavailable LiveView (no cmux/renderer).
-    pres = FakePresentation()
-    view = _view(renderer=FakeRenderer(ok=False, reason="no renderer"), presentation=pres)
+    # A confirmed path cannot bypass an unavailable LiveView (cmux control down).
+    pres = FakePresentation(probe_ok=False, probe_detail="cmux control unreachable")
+    view = _view(presentation=pres)
     result = view.open_for("job:1", confirmed_source=Path("/tmp/x.jsonl"))
     assert result.opened is False
     assert pres.open_calls == []

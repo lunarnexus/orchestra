@@ -46,9 +46,6 @@ class FakeRenderer:
         # open order, so a test can read the core-owned completion footer.
         self.status_files: list[Path] = []
 
-    def available(self) -> tuple[bool, str]:
-        return (True, "")
-
     def resolve_source(self, session_id: str) -> tuple[Path | None, str]:
         return self.resolve_result
 

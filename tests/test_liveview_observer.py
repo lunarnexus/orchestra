@@ -76,9 +76,6 @@ class _FakeRenderer:
     def __init__(self) -> None:
         self.status_files: dict[str, Path] = {}
 
-    def available(self) -> tuple[bool, str]:
-        return (True, "")
-
     def resolve_source(self, session_id: str) -> tuple[Path | None, str]:
         return (None, f"no saved source for {session_id!r}")
 

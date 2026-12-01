@@ -57,12 +57,8 @@ class FakeRenderer:
     def __init__(
         self,
         *,
-        available: bool = True,
-        reason: str = "",
         resolved_source: Path | None = None,
     ) -> None:
-        self.available_flag = available
-        self.reason = reason
         # When set, an arbitrary on-demand source resolves to this path (so a
         # requested viewer can open); default None keeps the fail-fast contract.
         self.resolved_source = resolved_source
@@ -73,9 +69,6 @@ class FakeRenderer:
         # order. Lets a test prove WHICH session a request opened (the resolved
         # child worker id vs. the parent), independent of the returned path.
         self.resolved_for: list[str] = []
-
-    def available(self) -> tuple[bool, str]:
-        return (self.available_flag, self.reason)
 
     def resolve_source(self, session_id: str) -> tuple[Path | None, str]:
         self.resolved_for.append(session_id)
@@ -712,8 +705,10 @@ def test_unavailable_warns_once_and_never_opens(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
     h = Harness(tmp_path, monkeypatch)
-    h.renderer.available_flag = False
-    h.renderer.reason = "renderer unavailable"
+    # Unavailability is now solely the cmux presentation-control probe failing
+    # (no renderer preflight). The reason is the adapter's own probe reason.
+    h.presentation.probe_ok = False
+    h.presentation.detail = "cmux control unavailable"
     j1 = h.add_job(run=RUN)
     h.identity(j1)
     # A second owned, active job of a different run, to prove no per-job noise.
@@ -721,7 +716,7 @@ def test_unavailable_warns_once_and_never_opens(
     h.identity(j2, run_id="bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb")
     assert h.presentation.open_calls == []
     out = capsys.readouterr().err
-    assert out.count("renderer unavailable") == 1
+    assert out.count("cmux control unavailable") == 1
 
 
 def test_failed_automatic_open_is_loud_and_not_enrolled(

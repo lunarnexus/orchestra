@@ -86,9 +86,6 @@ class FakeRenderer:
         self.wait_for: list[bool] = []
         self.status_files: list[Path] = []
 
-    def available(self) -> tuple[bool, str]:
-        return (True, "")
-
     def resolve_source(self, session_id: str) -> tuple[Path | None, str]:
         # The connected auto path always supplies a confirmed path, so this
         # arbitrary-source branch is never exercised here; keep it fail-fast.

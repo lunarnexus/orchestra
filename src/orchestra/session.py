@@ -576,8 +576,28 @@ class SessionRuntime:
             if operation == "doctor":
                 return self._reply(req_id, self._op_doctor())
             if operation == "initial-mode":
-                mode = self._require_config().runtime.default_mode
-                return self._reply(req_id, {"mode": mode, "text": mode})
+                from orchestra import cli
+
+                config = self._require_config()
+                mode = config.runtime.default_mode
+                # Reuse the existing initialization reply to also carry the
+                # core-owned, capability-filtered management-tool metadata, so
+                # the host advertises the live-view action only when the shared
+                # availability check succeeds. One probe: this evaluates the
+                # coordinator's cached availability once (the same result the
+                # automatic and manual open paths later reuse), never a second
+                # or per-request probe.
+                tools = cli.project_tool_metadata(
+                    config, liveview_available=self._liveview_available()
+                )
+                return self._reply(
+                    req_id,
+                    {
+                        "mode": mode,
+                        "text": mode,
+                        "tools": {"actions": tools["actions"], "status": tools["status"]},
+                    },
+                )
             if operation == "mode":
                 return self._reply(req_id, self._op_mode(arguments))
             if operation == "orchestrator-instructions":
@@ -686,6 +706,29 @@ class SessionRuntime:
         self._liveview = view
         self._liveview_built = True
         return view
+
+    def _liveview_available(self) -> bool:
+        """Return whether live view is available for this attachment, without ever
+        failing initialization.
+
+        Builds the coordinator once and consults its single cached availability
+        (the same result the automatic and manual open paths use later, so this
+        never triggers a duplicate probe). A missing coordinator (no cmux caller
+        context) or a failed/unavailable probe means False. Availability is a
+        presentation concern and must never abort session initialization, so any
+        unexpected error is treated as unavailable rather than raised.
+        """
+        with self._liveview_lock:
+            if self._closed:
+                return False
+            view = self._ensure_liveview()
+            if view is None:
+                return False
+            try:
+                available, _detail = view.availability()
+            except Exception:  # noqa: BLE001 - capability is advisory, never fatal to init
+                return False
+            return bool(available)
 
     def _liveview_warn_once(self, reason: str) -> None:
         """Surface the first live-view-unavailable reason once (no per-job noise).

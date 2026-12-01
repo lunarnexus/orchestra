@@ -1,11 +1,10 @@
 """Focused tests for the Pi LiveView renderer/resolver.
 
 These exercise ``PiLiveViewRenderer`` (the Pi ``RendererAdapter``) against the
-real environment: the actual ``node`` runtime and the bundled viewer script for
-availability, the real Pi session-file discovery for source resolution, and
-argv construction for subprocess safety. They avoid the shared Pi JS suites by
-living in their own file, and they never dispatch a subagent or run an agent —
-the renderer is read-only by contract.
+real environment: the real Pi session-file discovery for source resolution,
+and argv construction for subprocess safety. They avoid the shared Pi JS suites
+by living in their own file, and they never dispatch a subagent or run an
+agent — the renderer is read-only by contract.
 """
 
 from __future__ import annotations
@@ -38,29 +37,6 @@ def _write_source(root: Path, session_id: str, mtime: float) -> Path:
 
     os.utime(path, (mtime, mtime))
     return path
-
-
-# --- availability: actual renderer prerequisites ---
-
-
-def test_available_with_real_node_and_bundled_viewer() -> None:
-    ok, reason = PiLiveViewRenderer().available()
-    assert ok is True
-    assert reason == ""
-
-
-def test_available_reports_missing_viewer_script(tmp_path: Path) -> None:
-    renderer = PiLiveViewRenderer(viewer_path=tmp_path / "absent.mjs")
-    ok, reason = renderer.available()
-    assert ok is False
-    assert "viewer script not found" in reason
-
-
-def test_available_reports_missing_node_runtime() -> None:
-    renderer = PiLiveViewRenderer(node="definitely-not-a-real-node-binary-xyz")
-    ok, reason = renderer.available()
-    assert ok is False
-    assert "node runtime" in reason
 
 
 # --- resolve_source: fail-fast, never waits/retries/polls ---

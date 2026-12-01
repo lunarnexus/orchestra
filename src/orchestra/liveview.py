@@ -152,11 +152,6 @@ class RendererAdapter(Protocol):
     given saved source.
     """
 
-    def available(self) -> tuple[bool, str]:
-        """Return (True, "") when this harness can render a live view, else
-        (False, reason)."""
-        ...
-
     def resolve_source(self, session_id: str) -> tuple[Path | None, str]:
         """Return (path, "") when the native session source is readable now,
         else (None, reason) including 'not readable yet'."""
@@ -250,15 +245,14 @@ class LiveView:
     def availability(self) -> tuple[bool, str]:
         """Return (available, reason_or_pane) for this attachment.
 
-        Computed once and cached: the renderer support check runs first, then
-        one bounded presentation ``probe``. A later open failure is reported by
-        :meth:`open_for`, never by mutating this cached result.
+        Computed once and cached from one bounded presentation ``probe`` (the
+        live cmux control check that resolves the caller's pane). Node/viewer
+        launch readiness is the installation's responsibility; a viewer that
+        fails to launch surfaces as an ordinary open failure, not a preflight.
+        A later open failure is reported by :meth:`open_for`, never by mutating
+        this cached result.
         """
         if self._availability is not None:
-            return self._availability
-        renderer_ok, renderer_reason = self._renderer.available()
-        if not renderer_ok:
-            self._availability = (False, renderer_reason)
             return self._availability
         probe_ok, probe_detail = self._presentation.probe(self._caller)
         if not probe_ok:

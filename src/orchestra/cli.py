@@ -905,14 +905,58 @@ ORCH_SUBCOMMANDS: tuple[str, ...] = (
     "do",
 )
 
+# Agent-facing management-tool wording, split so the live-view guidance can be
+# withheld when the capability is unavailable. The base clause covers every
+# management action; the live-view clause and the ``sessionId`` target help are
+# appended only when the shared availability check succeeds for the session.
+# (``/orch liveview`` and the core operation are unaffected by this gate.)
+_STATUS_DESCRIPTION_BASE = (
+    "Only use this tool when the user explicitly asks for an Orchestra status, "
+    "history, control, diagnostic, or help action. Do not call it to monitor, "
+    "poll, or wait on dispatched work; returns arrive to this session "
+    "automatically. Query session and global job status, list recent history, "
+    "cancel an active run, show help, run diagnostics, or list configured "
+    "roles (read-only)."
+)
+_STATUS_DESCRIPTION_LIVEVIEW = (
+    "Open a read-only live view of one session only when the user explicitly "
+    "asks to view it (action 'liveview' with its sessionId). To view a "
+    "subagent, pass the Orchestra job id printed in the dispatch acknowledgement "
+    "or report (for example 'run:1'), not the parent session id shown in the "
+    "report header. A native session id is also accepted to view an arbitrary "
+    "local session."
+)
+_STATUS_PARAM_SESSION_ID = (
+    "Live-view target: the Orchestra job id from the dispatch acknowledgement/"
+    "report to view a subagent (not the parent session id in the report header), "
+    "or a native session id to view an arbitrary local session."
+)
+
 
 def _cmd_tool_info(args: argparse.Namespace) -> None:
     """Emit core tool metadata as one JSON object for host registration.
 
-    Dispatch description integrates a factual operation explanation with the
-    configured delegation_guidance prompt entry.
+    The baseline (load-time) projection advertises every model-callable action,
+    including live view: a host refines it per session from the core-owned
+    capability it learns during session initialization (see
+    :func:`project_tool_metadata`).
     """
     config = _load(args)
+    print(json.dumps(project_tool_metadata(config, liveview_available=True), separators=(",", ":")), flush=True)
+
+
+def project_tool_metadata(config: OrchestraConfig, *, liveview_available: bool) -> dict[str, object]:
+    """Compose the host-registration tool metadata from core config, capability-gated.
+
+    One reusable projection, shared by the load-time ``tool-info`` CLI and the
+    session-initialization reply so a host never derives a second copy. When
+    ``liveview_available`` is False, the live-view action is hidden from the
+    agent-facing management tool's action enum, description, and target help so
+    the model is not offered a path that cannot succeed. This touches only the
+    agent-facing projection: the ``/orch liveview`` subcommand, the core
+    operation, and manual viewing are unaffected and remain fully available,
+    and no other management action changes.
+    """
     delegation = config.prompts["delegation_guidance"]
     role_names = sorted(
         {"default"}
@@ -928,64 +972,46 @@ def _cmd_tool_info(args: argparse.Namespace) -> None:
         "consolidated return when every dispatched job finishes.\n\n"
         + delegation
     )
-    print(
-        json.dumps(
-            {
-                "dispatch": {
-                    "label": "Dispatch",
-                    "description": dispatch_desc,
-                    "params": {
-                        "goal": "The assignment text for the subagent.",
-                        "additionalContext": "Supplementary context text for the assignment.",
-                        "role": role_description,
-                        "taskLabel": "Short display label for this dispatch (optional).",
-                    },
-                },
-                "status": {
-                    "label": "Status",
-                    "description": (
-                        "Only use this tool when the user explicitly asks for an "
-                        "Orchestra status, history, control, diagnostic, or help "
-                        "action. Do not call it to monitor, poll, or wait on "
-                        "dispatched work; returns arrive to this session "
-                        "automatically. "
-                        "Query session and global job status, list recent history, "
-                        "cancel an active run, show help, run diagnostics, or "
-                        "list configured roles (read-only). Open a read-only live "
-                        "view of one session only when the user explicitly asks "
-                        "to view it (action 'liveview' with its sessionId). To "
-                        "view a subagent, pass the Orchestra job id printed in "
-                        "the dispatch acknowledgement or report (for example "
-                        "'run:1'), not the parent session id shown in the report "
-                        "header. A native session id is also accepted to view an "
-                        "arbitrary local session."
-                    ),
-                    "params": {
-                        "action": "Operation to perform.",
-                        "limit": "Maximum number of history entries to return.",
-                        "runId": "Run identifier for stop actions.",
-                        "sessionId": (
-                            "Live-view target: the Orchestra job id from the "
-                            "dispatch acknowledgement/report to view a subagent "
-                            "(not the parent session id in the report header), or "
-                            "a native session id to view an arbitrary local "
-                            "session."
-                        ),
-                    },
-                },
-                "command": {
-                    "description": (
-                        "Orchestra orchestration: dispatch work to subagents, "
-                        "track active runs, retrieve consolidated returns."
-                    ),
-                    "subcommands": list(ORCH_SUBCOMMANDS),
-                },
-                "actions": list(MANAGEMENT_HANDLERS) + ["liveview"],
+
+    status_params: dict[str, str] = {
+        "action": "Operation to perform.",
+        "limit": "Maximum number of history entries to return.",
+        "runId": "Run identifier for stop actions.",
+    }
+    status_description = _STATUS_DESCRIPTION_BASE
+    actions = list(MANAGEMENT_HANDLERS)
+    if liveview_available:
+        status_params["sessionId"] = _STATUS_PARAM_SESSION_ID
+        status_description = f"{status_description} {_STATUS_DESCRIPTION_LIVEVIEW}"
+        actions = actions + ["liveview"]
+
+    return {
+        "dispatch": {
+            "label": "Dispatch",
+            "description": dispatch_desc,
+            "params": {
+                "goal": "The assignment text for the subagent.",
+                "additionalContext": "Supplementary context text for the assignment.",
+                "role": role_description,
+                "taskLabel": "Short display label for this dispatch (optional).",
             },
-            separators=(",", ":"),
-        ),
-        flush=True,
-    )
+        },
+        "status": {
+            "label": "Status",
+            "description": status_description,
+            "params": status_params,
+        },
+        "command": {
+            "description": (
+                "Orchestra orchestration: dispatch work to subagents, "
+                "track active runs, retrieve consolidated returns."
+            ),
+            # The manual /orch subcommand list is the user surface; live view
+            # stays listed here regardless of agent-facing availability.
+            "subcommands": list(ORCH_SUBCOMMANDS),
+        },
+        "actions": actions,
+    }
 
 
 if __name__ == "__main__":  # pragma: no cover

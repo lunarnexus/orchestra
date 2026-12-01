@@ -23,7 +23,6 @@ import json
 import os
 import queue as queue_mod
 import re
-import shutil
 import subprocess
 import threading
 import time
@@ -54,14 +53,6 @@ _TRANSCRIPT_RETRY_SECONDS = 0.2
 # read, no polling, no retry). The reply is a native-identity fact, never a
 # readiness signal and never part of the job's returned text.
 _SESSION_IDENTITY_REQ_ID = "state-1"
-
-# Public import specifiers the bundled viewer resolves at load (its real Pi
-# component/rendering dependencies). ``available()`` verifies these resolve
-# through ``node`` rather than trusting that ``node`` and the file alone imply
-# the renderer can load. Bare specifiers are extracted from the viewer source;
-# this set is only the documented intent of that extraction.
-_VIEWER_PROBE_TIMEOUT_SECONDS = 15.0
-_SAFE_IMPORT_SPEC = re.compile(r"^[A-Za-z0-9@._/-]+$")
 
 # Pi prints this informational notice to stderr the first time a worker
 # session id is used. It is expected startup behavior, never a job failure,
@@ -475,88 +466,21 @@ def _default_viewer_path() -> Path:
     return Path(__file__).resolve().parents[2] / "extensions" / "pi" / "liveview" / "viewer.mjs"
 
 
-def _renderer_public_imports(viewer_path: Path) -> list[str]:
-    """Bare public import specifiers the viewer resolves at load.
-
-    Extracts the ``from "<spec>"`` package names the renderer imports to render
-    (its real Pi component dependencies), dropping relative (``.``/``/``) and
-    Node-builtin (``node:``) specifiers. Used so ``available()`` proves the
-    renderer's actual public imports resolve, not merely that ``node`` and the
-    file are present. Returns a de-duplicated, order-stable list.
-    """
-    try:
-        source = viewer_path.read_text(encoding="utf-8")
-    except OSError:
-        return []
-    specs: list[str] = []
-    for match in re.finditer(r"""from\s+["']([^"']+)["']""", source):
-        spec = match.group(1)
-        if spec.startswith((".", "/", "node:")):
-            continue
-        if spec not in specs:
-            specs.append(spec)
-    return specs
-
-
 class PiLiveViewRenderer:
     """Pi implementation of the live-view ``RendererAdapter`` contract.
 
-    ``available`` verifies the actual renderer prerequisites: a ``node`` runtime,
-    the bundled viewer script, and that the viewer's real public Pi imports
-    resolve through ``node`` (a one-shot, bounded, output-free module-resolution
-    probe run from the viewer's own directory). ``resolve_source`` reports an
-    existing readable saved session immediately and never waits, retries, or
-    polls for a source to be created. ``viewer_command`` returns the foreground
-    read-only viewer argv as data (never a shell string), so it is passed to the
-    presentation adapter safely.
+    ``resolve_source`` reports an existing readable saved session immediately
+    and never waits, retries, or polls for a source to be created.
+    ``viewer_command`` returns the foreground read-only viewer argv as data
+    (never a shell string), so it is passed to the presentation adapter safely.
+    Launch readiness (a working ``node`` runtime and the bundled viewer's
+    installed dependencies) is the installation's responsibility, verified by
+    the supported install flow rather than a per-session preflight.
     """
 
     def __init__(self, *, viewer_path: Path | None = None, node: str = "node") -> None:
         self._viewer = viewer_path or _default_viewer_path()
         self._node = node
-
-    def available(self) -> tuple[bool, str]:
-        if shutil.which(self._node) is None:
-            return (False, "node runtime is not available for the live-view renderer")
-        if not self._viewer.is_file():
-            return (False, f"live-view viewer script not found: {self._viewer}")
-        return self._public_imports_resolve()
-
-    def _public_imports_resolve(self) -> tuple[bool, str]:
-        """Probe that the viewer's public Pi imports resolve via ``node``.
-
-        One bounded, non-blocking, output-discarding resolution check issued
-        from the viewer's directory (so Node's module resolution matches how the
-        viewer itself loads). A probe failure (missing dependency, timeout, or
-        unspawnable runtime) reports unavailable with a reason; the captured
-        child output is never surfaced, so it cannot leak into a job response.
-        """
-        specs = _renderer_public_imports(self._viewer)
-        safe = [spec for spec in specs if _SAFE_IMPORT_SPEC.match(spec)]
-        if len(safe) != len(specs):
-            return (False, "live-view viewer imports cannot be safely resolved")
-        if not safe:
-            # The viewer imports no bare public packages to resolve; the earlier
-            # runtime-and-file checks are the whole precondition.
-            return (True, "")
-        probe = ";".join(f"import.meta.resolve({spec!r})" for spec in safe)
-        try:
-            completed = subprocess.run(
-                [self._node, "--input-type=module", "-e", probe],
-                cwd=self._viewer.parent,
-                capture_output=True,
-                text=True,
-                timeout=_VIEWER_PROBE_TIMEOUT_SECONDS,
-                check=False,  # the return code is the verdict; never raise
-            )
-        except (OSError, subprocess.TimeoutExpired):
-            return (False, "live-view renderer dependency probe could not complete")
-        if completed.returncode != 0:
-            return (
-                False,
-                "live-view renderer dependencies are not installed for the viewer",
-            )
-        return (True, "")
 
     def resolve_source(self, session_id: str) -> tuple[Path | None, str]:
         matches = _session_source_matches(session_id)

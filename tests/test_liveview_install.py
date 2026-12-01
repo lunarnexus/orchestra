@@ -16,9 +16,11 @@ a TEMPORARY Pi agent directory using the SAME ``orchestra.install`` entry point
 ``./orchestra init pi`` calls — no global reinstall of unrelated tools.
 
 Connected acceptance: the recorded interpreter, driven with the recorded
-``PYTHONPATH``, finds the viewer file AND resolves the viewer's public Pi
-imports through ``node`` — the exact preconditions
-``PiLiveViewRenderer.available()`` enforces before a tab is ever opened.
+``PYTHONPATH``, finds the viewer file at its root-relative path, and ``node``
+actually reaches the viewer's own code (its public Pi imports resolve) when the
+viewer is launched — the installed-asset and render-entrypoint integrity the
+live-view path depends on, asserted independently of any availability preflight
+(a broken launch now surfaces as an ordinary open failure, not a pre-check).
 """
 
 from __future__ import annotations
@@ -138,38 +140,52 @@ def test_record_points_at_checkout_root_and_dedicated_interpreter(
 def test_installed_extension_record_resolves_liveview_renderer(
     installed_pi_extension: tuple[dict[str, str], Path],
 ) -> None:
-    """Through the recorded interpreter + PYTHONPATH, the viewer is available.
+    """Through the recorded interpreter + PYTHONPATH + node, the viewer renders.
 
     Mirrors what the installed extension does at runtime: run ``record["python"]``
-    with ``PYTHONPATH = record["root"]/src`` and prove the live-view preconditions
-    ``PiLiveViewRenderer.available()`` checks before opening a tab — the viewer
-    file exists at its resolved path and the viewer's public Pi imports resolve
-    via ``node``.
+    with ``PYTHONPATH = record["root"]/src`` to resolve the live-view viewer path
+    (the installed asset lives back at the checkout root, not under the agent
+    dir), then launch that viewer with ``node`` against an absent source. The
+    viewer's own entrypoint prints its ``liveview:`` usage/error line — proving
+    its public Pi imports resolved and the render code is reachable — rather than
+    node dying on an unresolved module. There is no availability preflight: a
+    broken install would surface here as a node module-resolution error, exactly
+    as it would at an ordinary open.
     """
     record, _target = installed_pi_extension
     root = Path(record["root"])
     python = record["python"]
 
-    probe = (
-        "from orchestra.pi_harness import PiLiveViewRenderer, _default_viewer_path;"
-        "p=_default_viewer_path();"
-        "assert p.is_file(), 'viewer file not found at ' + str(p);"
-        "ok, why = PiLiveViewRenderer().available();"
-        "assert ok, 'renderer unavailable: ' + why;"
-        "print('AVAILABLE', p)"
+    resolve = (
+        "from orchestra.pi_harness import _default_viewer_path; "
+        "p=_default_viewer_path(); "
+        "assert p.is_file(), 'viewer file not found at ' + str(p); "
+        "print('VIEWER', p)"
     )
     # PYTHONPATH mirrors the installed extension (root/src) and drops any leaked
-    # PYTHONPATH; node must be reachable for the public-import resolution.
-    result = _run(
-        [str(python), "-c", probe],
+    # PYTHONPATH so the module resolves to THIS checkout's bundled viewer.
+    resolved = _run(
+        [str(python), "-c", resolve],
         cwd=root,
         env=_clean_env(PYTHONPATH=str(root / "src")),
     )
-    assert result.returncode == 0, f"stdout={result.stdout!r} stderr={result.stderr!r}"
-    assert "AVAILABLE" in result.stdout
+    assert resolved.returncode == 0, f"stdout={resolved.stdout!r} stderr={resolved.stderr!r}"
+    assert "VIEWER" in resolved.stdout
     # The resolved viewer is the checkout's bundled viewer (root-relative).
-    resolved = result.stdout.split("AVAILABLE", 1)[1].strip()
-    assert Path(resolved) == root / "extensions" / "pi" / "liveview" / "viewer.mjs"
+    viewer = Path(resolved.stdout.split("VIEWER", 1)[1].strip())
+    assert viewer == root / "extensions" / "pi" / "liveview" / "viewer.mjs"
+
+    # Launch the real viewer via node against a source that does not exist (no
+    # --wait): module resolution happens first, so if the public Pi imports were
+    # unresolvable node would exit with a module-not-found error before any of
+    # the viewer's code ran. Reaching the viewer's own ``liveview:`` line proves
+    # the render entrypoint and its dependencies are intact.
+    absent = root / "no-such-session.jsonl"
+    launched = _run(["node", str(viewer), str(absent)], cwd=viewer.parent)
+    combined = launched.stdout + launched.stderr
+    assert "ERR_MODULE_NOT_FOUND" not in combined and "Cannot find package" not in combined, combined
+    assert "liveview:" in combined, combined
+    assert str(absent) in combined, combined
 
 
 def test_recorded_pythonpath_makes_orchestra_importable(
