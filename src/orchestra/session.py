@@ -559,8 +559,6 @@ class SessionRuntime:
                 return self._reply(req_id, self._op_mode(arguments))
             if operation == "orchestrator-instructions":
                 return self._reply(req_id, self._op_orchestrator_instructions())
-            if operation == "liveview":
-                return self._reply(req_id, self._op_liveview(arguments))
         except Exception as exc:  # noqa: BLE001 - relay the real core error, never fake success
             return self._error(req_id, str(exc))
         return self._error(  # pragma: no cover - CONTROL_OPERATIONS is exhaustive
@@ -678,6 +676,25 @@ class SessionRuntime:
         self._liveview_warned = True
         print(f"orchestra live view unavailable: {reason}", file=sys.stderr, flush=True)
 
+    def _liveview_open_failed(self, job_id: str, native_id: str, reason: str) -> None:
+        """Surface a failed automatic viewer open with its actual reason.
+
+        A viewer failure must never change a job outcome, so this is a visible
+        diagnostic on the session's stderr rather than a fallback. Unlike the
+        once-per-attachment availability note, every real failed open is reported
+        so an operational cmux failure is never hidden behind an earlier
+        unavailable diagnostic. The reason is the coordinator's own
+        :class:`~orchestra.liveview.OpenResult` reason, reported verbatim (no
+        message parsing), so the host operator sees the true failure. The failed
+        frame is simply not enrolled, so no fabricated viewer handle is tracked.
+        """
+        print(
+            f"orchestra live view failed to open for job {job_id} "
+            f"(native session {native_id}): {reason}",
+            file=sys.stderr,
+            flush=True,
+        )
+
     def _handle_session_identity(
         self,
         job_id: Any,
@@ -726,7 +743,12 @@ class SessionRuntime:
                 autoclose_eligible=True,
             )
             if not result.opened:
-                return  # a no-tab condition is a live-view concern, never a job failure
+                # A failed open is an operational live-view concern, never a job
+                # failure: report the actual result reason (verbatim, no message
+                # parsing) naming this job/session so it is never silently dropped,
+                # and leave the job unenrolled (no fabricated viewer handle).
+                self._liveview_open_failed(job_id, native_id, result.reason)
+                return
             self._liveview_native[job_id] = native_id
             try:
                 current = self._queue.get_job(job_id)

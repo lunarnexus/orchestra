@@ -237,10 +237,19 @@ class CmuxPresentationAdapter:
 
         surface_id = _created_surface_id(data)
         if surface_id is None:
-            return None, (
-                "cmux new-surface response carried no stable surface id; "
-                f"keys={sorted(data)!r}"
-            )
+            # new-surface exited 0 (it created a surface) but carried no stable
+            # UUID to own/close. This is loud and truthful: a tab may remain open
+            # untracked. No speculative recovery is attempted — no ref-based
+            # cleanup, no extra control call, no ambient close — because closing a
+            # surface we cannot identify by UUID would be unsafe. Report the
+            # returned short ref (if any) so an operator can locate the tab.
+            ref = _surface_ref(data)
+            detail = "cmux created a surface but returned no stable identity; tab may remain open"
+            if ref:
+                detail += f" (returned surface_ref={ref!r})"
+            else:
+                detail += f" (no surface_ref in keys={sorted(data)!r})"
+            return None, detail
         return ViewerHandle(session_id="", surface_id=surface_id, pane=pane), ""
 
     def close(self, handle: ViewerHandle) -> tuple[bool, str]:
@@ -264,6 +273,27 @@ class CmuxPresentationAdapter:
         except (ControlUnavailable, ValueError) as exc:
             return False, str(exc)
         return True, ""
+
+
+def _surface_ref(data: Mapping[str, Any]) -> str | None:
+    """Extract a created surface's short ref (e.g. ``surface:56``) for reporting.
+
+    Diagnostic-only: a short ref renumbers and is never used to own or close a
+    surface. Returns the first ref-bearing value, preferring the documented
+    ``surface_ref`` field, else a ``surface:``-shaped value in the identity keys.
+    """
+    preferred = data.get("surface_ref")
+    if isinstance(preferred, str) and preferred.strip():
+        return preferred.strip()
+    for key in ("surface", "id", "ref"):
+        value = data.get(key)
+        if (
+            isinstance(value, str)
+            and value.strip().lower().startswith("surface:")
+            and not _UUID_RE.search(value)
+        ):
+            return value.strip()
+    return None
 
 
 def _created_surface_id(data: Mapping[str, Any]) -> str | None:

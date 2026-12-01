@@ -24,16 +24,28 @@ import {
   renderItems,
   renderSession,
   screenUpdate,
+  sourceRenderFingerprint,
+  toolRenderers,
+  UnsupportedToolRendererError,
 } from "../extensions/pi/liveview/viewer.mjs";
 
-const ANSI = /\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b\]133;[A-C]\x07/g;
+const ANSI = /\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b\]133;[A-C]\x07|\x1b\]8;;[^\x07\x1b]*(\x07|\x1b\\)/g;
+// 24-bit colour set sequences: foreground (text colour) vs background (panel).
+// A native tool body line carries a foreground run (the toolOutput colour); the
+// generic fallback body line carries only the panel background, no foreground.
+const FG = /\x1b\[38;2;\d+;\d+;\d+m/;
+const BG = /\x1b\[48;2;\d+;\d+;\d+m/;
 const CLEAR_FRAME = "\x1b[2J\x1b[H";
 const plain = (lines) => lines.join("\n").replace(ANSI, "");
 const plainStr = (text) => text.replace(ANSI, "");
-// A clear repaints the whole screen, so the CURRENT visible screen is whatever
-// was written after the LAST clear. Inspect that (not the raw cumulative stdout)
-// to assert one coherent snapshot rather than counting markers across re-emits.
-const visibleScreen = (raw) => {
+// Bytes written since the LAST paint clear (CSI 2J + home). This is the
+// paint frame the viewer emitted to redraw the screen: it holds the most
+// recent header+transcript+footer repaint contents, not what a height-bounded
+// terminal viewport actually shows. For tall transcripts the terminal scrolls
+// and earlier post-clear bytes go into history. Tests using this helper inspect
+// the paint frame to assert the viewer's redraw contents (one copy of each
+// marker after the last clear) without depending on a VT viewport model.
+const lastPaintFrame = (raw) => {
   const i = raw.lastIndexOf(CLEAR_FRAME);
   return plainStr(i >= 0 ? raw.slice(i + CLEAR_FRAME.length) : raw);
 };
@@ -101,8 +113,8 @@ function sessionPath(withContent = true) {
       [
         JSON.stringify({ type: "session", version: 3, id: "orchestra-worker-run-1", timestamp: "t", cwd: "/tmp" }),
         JSON.stringify({ type: "message", id: "u1", parentId: null, timestamp: "t", message: { role: "user", content: [{ type: "text", text: "USER_MARKER read the config file" }] } }),
-        JSON.stringify({ type: "message", id: "a1", parentId: "u1", timestamp: "t", message: { role: "assistant", provider: "p", model: "m", stopReason: "stop", content: [{ type: "text", text: "ASSISTANT_MARKER I will read it." }, { type: "toolCall", id: "tc1", name: "read", arguments: { path: "/x" } }] } }),
-        JSON.stringify({ type: "message", id: "r1", parentId: "a1", timestamp: "t", message: { role: "toolResult", toolCallId: "tc1", toolName: "read", isError: false, content: [{ type: "text", text: "TOOLRESULT_MARKER config body line" }] } }),
+        JSON.stringify({ type: "message", id: "a1", parentId: "u1", timestamp: "t", message: { role: "assistant", provider: "p", model: "m", stopReason: "stop", content: [{ type: "text", text: "ASSISTANT_MARKER I will run it." }, { type: "toolCall", id: "tc1", name: "bash", arguments: { command: "cat /x" } }] } }),
+        JSON.stringify({ type: "message", id: "r1", parentId: "a1", timestamp: "t", message: { role: "toolResult", toolCallId: "tc1", toolName: "bash", isError: false, content: [{ type: "text", text: "TOOLRESULT_MARKER config body line" }] } }),
       ].join("\n") + "\n",
     );
   }
@@ -122,8 +134,11 @@ test("renders saved user, assistant, tool-call and tool-result with native compo
   assert.equal(cwd, "/tmp", "cwd read from the session header");
   assert.ok(text.includes("USER_MARKER"), "user message rendered");
   assert.ok(text.includes("ASSISTANT_MARKER"), "assistant message rendered");
-  assert.ok(text.includes("read"), "tool-call name rendered by the native tool component");
-  assert.ok(text.includes("TOOLRESULT_MARKER"), "tool result attached and rendered");
+  // The native bash renderer draws its own call provenance ($ <command>) and the
+  // attached result inside the tool panel — proving a real tool definition (not
+  // the viewer passing `undefined`) drives the component.
+  assert.ok(/\$\s*cat \/x/.test(text), "native tool call provenance rendered from the definition");
+  assert.ok(text.includes("TOOLRESULT_MARKER"), "tool result attached and rendered inside the native tool block");
   rmSync(root, { recursive: true, force: true });
 });
 
@@ -143,7 +158,7 @@ test("uses Pi's configured theme for native message and tool styling", (t) => {
     writeFileSync(join(root, "settings.json"), JSON.stringify({ theme }));
     initTheme(theme);
     const expected = renderItems(contextMessages(parseSessionFile(path)), {
-      width: 80, outputPad: 1, markdownTheme: getMarkdownTheme(),
+      width: 80, outputPad: 1, markdownTheme: getMarkdownTheme(), cwd: root,
     });
     const actual = renderSession(path, { width: 80 }).lines;
     assert.deepEqual(actual, expected, `matches native ${theme} theme, including ANSI styling`);
@@ -274,7 +289,7 @@ test(`foreground frames the session and renders ${status} without modifying the 
     assert.ok(await waitFor(() => plainStr(getOut()).includes(label)));
     assert.equal(alive(child), true, "completion retains the viewer");
     assert.deepEqual(readFileSync(path), bytes, "no lifecycle data is written into the source session");
-    assert.equal(count(visibleScreen(getOut()), "TOOLRESULT_MARKER"), 1, "footer does not duplicate the transcript on the visible screen");
+    assert.equal(count(lastPaintFrame(getOut()), "TOOLRESULT_MARKER"), 1, "footer does not duplicate the transcript in the last paint frame");
   } finally {
     await terminate(child);
     rmSync(root, { recursive: true, force: true });
@@ -283,14 +298,16 @@ test(`foreground frames the session and renders ${status} without modifying the 
 
 }
 
-// --- connected regression: a late tool result repaints ONE coherent screen -----
+// --- connected regression: a late tool result repaints ONE coherent paint -----
 //
 // Drives the real viewer subprocess through the production sequence: first
 // tool-call observed, then the matching tool result is appended (an earlier
-// line changes), then a later message, then a terminal status. The VISIBLE
-// screen (content after the last clear) must hold exactly one copy of each
-// message plus the footer, with the role and job-suffixed id preserved.
-test("late tool result repaints a single visible transcript (no duplicate) with footer retained", async () => {
+// line changes), then a later message, then a terminal status. The last paint
+// frame (post-clear contents) must hold exactly one copy of each message plus
+// the footer, with the role and job-suffixed id preserved. Tall transcripts
+// can scroll the real viewport; these assertions hold for the fixture's short
+// content, where the paint frame fits any pane.
+test("late tool result repaints a single paint frame (no duplicate) with footer retained", async () => {
   const run = "7645f7f6797f432ea337d3e6a126bf68";
   const session = `orchestra-worker-${run}-1`;
   const root = dir();
@@ -303,7 +320,7 @@ test("late tool result repaints a single visible transcript (no duplicate) with 
     [
       hdr(session),
       user("u1", "REG_USER hello"),
-      asst("a1", "u1", "REG_ASSIST working", [{ type: "toolCall", id: "tc1", name: "read", arguments: { path: "/x" } }]),
+      asst("a1", "u1", "REG_ASSIST working", [{ type: "toolCall", id: "tc1", name: "bash", arguments: { command: "ls" } }]),
     ].join("\n") + "\n",
   );
   const { child, getOut } = spawnViewer([path, `--status-file=${statusFile}`]);
@@ -311,7 +328,7 @@ test("late tool result repaints a single visible transcript (no duplicate) with 
     // 1. first tool-call observed on screen.
     assert.ok(await waitFor(() => plainStr(getOut()).includes("REG_ASSIST")), "first assistant tool-call rendered");
     // 2. append the matching tool result: an earlier line now changes.
-    appendFileSync(path, toolres("r1", "a1", "tc1", "read", "REG_RESULT body") + "\n");
+    appendFileSync(path, toolres("r1", "a1", "tc1", "bash", "REG_RESULT body") + "\n");
     assert.ok(await waitFor(() => plainStr(getOut()).includes("REG_RESULT")), "tool result rendered after append");
     // 3. a later message appends (append-only tail).
     appendFileSync(path, asst("a2", "r1", "REG_NEXT follow-on") + "\n");
@@ -320,14 +337,14 @@ test("late tool result repaints a single visible transcript (no duplicate) with 
     writeFileSync(statusFile, JSON.stringify({ session_id: session, role: "builder", status: "succeeded" }));
     assert.ok(await waitFor(() => plainStr(getOut()).includes("Completed successfully")), "footer shown");
 
-    // VISIBLE screen holds exactly one coherent copy of everything.
-    const screen = visibleScreen(getOut());
-    assert.equal(count(screen, "REG_USER"), 1, "user appears once on the visible screen");
+    // The last paint frame holds exactly one coherent copy of everything.
+    const screen = lastPaintFrame(getOut());
+    assert.equal(count(screen, "REG_USER"), 1, "user appears once in the last paint frame");
     assert.equal(count(screen, "REG_ASSIST"), 1, "assistant appears once (no duplicate from the repaint)");
     assert.equal(count(screen, "REG_RESULT"), 1, "tool result appears once");
     assert.equal(count(screen, "REG_NEXT"), 1, "later message appears once");
     assert.equal(count(screen, "Completed successfully"), 1, "footer shown once");
-    assert.match(screen, /builder/, "role preserved on the visible screen");
+    assert.match(screen, /builder/, "role preserved in the last paint frame");
     assert.match(screen, /-1\b/, "job id suffix preserved in the abbreviated header");
     assert.equal(alive(child), true, "viewer retained foreground after completion");
   } finally {
@@ -347,7 +364,7 @@ test("a repaint after a terminal footer redraws the footer (latch does not hide 
     [
       hdr("orchestra-worker-ret-1"),
       user("u1", "RET_USER hello"),
-      asst("a1", "u1", "RET_ASSIST working", [{ type: "toolCall", id: "tc1", name: "read", arguments: { path: "/x" } }]),
+      asst("a1", "u1", "RET_ASSIST working", [{ type: "toolCall", id: "tc1", name: "bash", arguments: { command: "ls" } }]),
     ].join("\n") + "\n",
   );
   const { child, getOut } = spawnViewer([path, `--status-file=${statusFile}`]);
@@ -355,11 +372,11 @@ test("a repaint after a terminal footer redraws the footer (latch does not hide 
     assert.ok(await waitFor(() => plainStr(getOut()).includes("Completed successfully")), "footer drawn on first paint");
     // A tool result arrives after the footer: this changes an earlier line and
     // forces a repaint, which must redraw the footer too (not leave it hidden).
-    appendFileSync(path, toolres("r1", "a1", "tc1", "read", "RET_RESULT body") + "\n");
+    appendFileSync(path, toolres("r1", "a1", "tc1", "bash", "RET_RESULT body") + "\n");
     assert.ok(await waitFor(() => plainStr(getOut()).includes("RET_RESULT")), "tool result rendered after footer");
-    const screen = visibleScreen(getOut());
+    const screen = lastPaintFrame(getOut());
     assert.equal(count(screen, "RET_ASSIST"), 1, "transcript still one copy after the repaint");
-    assert.ok(screen.includes("RET_RESULT"), "tool result visible after repaint");
+    assert.ok(screen.includes("RET_RESULT"), "tool result visible in the last paint frame");
     assert.ok(screen.includes("Completed successfully"), "footer redrawn by the repaint, not hidden by the latch");
   } finally {
     await terminate(child);
@@ -379,6 +396,44 @@ test("default mode fails fast on a missing source (no wait)", async () => {
   rmSync(root, { recursive: true, force: true });
 });
 
+test("--wait with no source and no sidecar seeds a factual header (never prints undefined), then shows the real session header", async () => {
+  const root = dir();
+  const path = join(root, "2026-01-01T00-00-00-000Z_orchestra-worker-hdr-1.jsonl");
+  const statusFile = join(root, "viewer-status.json");
+  // No source file and no status sidecar exist yet.
+  const { child, getOut } = spawnViewer([path, "--wait", `--status-file=${statusFile}`]);
+  try {
+    assert.ok(
+      await waitFor(() => plainStr(getOut()).includes("Waiting for session output")),
+      "announces waiting while the confirmed source is absent",
+    );
+    const frame = lastPaintFrame(getOut());
+    assert.match(frame, /Orchestra Live View/, "a header frame is painted even with no source and no status");
+    assert.ok(!plainStr(getOut()).includes("undefined"), "never renders an undefined header");
+    assert.match(frame, /Session:.*-1\b/, "header derives a job-suffixed id from the source basename");
+
+    // Later the real session and a status sidecar appear: the header must
+    // update to the actual session id + role on the next paint.
+    writeFileSync(
+      path,
+      [hdr("native-hdr-session"), user("u1", "HDR_USER hi"), asst("a1", "u1", "HDR_ASSIST work")].join("\n") + "\n",
+    );
+    writeFileSync(statusFile, JSON.stringify({ session_id: "native-hdr-session", role: "builder", status: "following" }));
+    assert.ok(await waitFor(() => plainStr(getOut()).includes("HDR_USER")), "renders once the source exists");
+    assert.ok(
+      await waitFor(() => {
+        const f = lastPaintFrame(getOut());
+        return f.includes("builder") && f.includes("native-hdr-session");
+      }),
+      "the real session id + role header becomes visible once available",
+    );
+    assert.ok(!plainStr(getOut()).includes("undefined"), "still never renders an undefined header");
+  } finally {
+    await terminate(child);
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
 test("--wait: waits for the confirmed source, then renders append + tool result, retained, exits on SIGTERM", async () => {
   const root = dir();
   const path = join(root, "2026-01-01T00-00-00-000Z_orchestra-worker-wait-1.jsonl");
@@ -391,8 +446,8 @@ test("--wait: waits for the confirmed source, then renders append + tool result,
     const bytes = [
       hdr("orchestra-worker-wait-1"),
       user("u1", "WAIT_USER start"),
-      asst("a1", "u1", "WAIT_ASSISTANT working", [{ type: "toolCall", id: "tc1", name: "read", arguments: { path: "/x" } }]),
-      toolres("r1", "a1", "tc1", "read", "WAIT_TOOLRESULT result body"),
+      asst("a1", "u1", "WAIT_ASSISTANT working", [{ type: "toolCall", id: "tc1", name: "bash", arguments: { command: "ls" } }]),
+      toolres("r1", "a1", "tc1", "bash", "WAIT_TOOLRESULT result body"),
     ].join("\n") + "\n";
     writeFileSync(path, bytes);
     assert.ok(
@@ -415,8 +470,331 @@ test("--wait: waits for the confirmed source, then renders append + tool result,
     // Retained foreground: still alive after all output rendered.
     assert.equal(alive(child), true, "viewer stays foreground (retained output) after the subagent finishes");
   } finally {
-    const code = await terminate(child);
+        const code = await terminate(child);
     assert.equal(code, 0, "exits 0 on SIGTERM (surface closed)");
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+// --- render cache: skip expensive native parse+render when nothing changed ----
+//
+// The follower used to call renderSession(path) on every 1s tick, even when
+// neither the source bytes nor the terminal width changed, and even after the
+// job reached a terminal status. On a real production log (~2.4 MB / 119
+// entries) one render is ~290ms of CPU; a retained terminal session therefore
+// burned ~29% of a core per tab indefinitely. The viewer now caches rendered
+// lines keyed by sourceRenderFingerprint(stat, width); a tick re-renders only
+// on a real change (creation, append, rewrite, resize) or on the first paint.
+
+test("sourceRenderFingerprint is stable for unchanged bytes/width and changes when any input changes", () => {
+  const a = sourceRenderFingerprint({ size: 1000, mtimeMs: 1700000000000 }, 80);
+  const same = sourceRenderFingerprint({ size: 1000, mtimeMs: 1700000000000 }, 80);
+  const sizeChanged = sourceRenderFingerprint({ size: 1001, mtimeMs: 1700000000000 }, 80);
+  const mtimeChanged = sourceRenderFingerprint({ size: 1000, mtimeMs: 1700000000001 }, 80);
+  const widthChanged = sourceRenderFingerprint({ size: 1000, mtimeMs: 1700000000000 }, 60);
+  assert.equal(a, same, "same inputs produce the same fingerprint");
+  assert.notEqual(a, sizeChanged, "size change invalidates the cache");
+  assert.notEqual(a, mtimeChanged, "mtime change invalidates the cache");
+  assert.notEqual(a, widthChanged, "width change invalidates the cache");
+});
+
+test("follower re-paints nothing while the source and width are unchanged (cache hit observable via stdout)", async () => {
+  const { root, path } = sessionPath();
+  const statusFile = join(root, "viewer-status.json");
+  writeFileSync(statusFile, JSON.stringify({ session_id: "cache-probe", role: "intern", status: "following" }));
+  const { child, getOut } = spawnViewer([path, `--status-file=${statusFile}`]);
+  try {
+    assert.ok(await waitFor(() => plainStr(getOut()).includes("TOOLRESULT_MARKER")), "initial paint emitted");
+    // Snapshot the bytes after the initial render settles (one tick + slack).
+    await new Promise((r) => setTimeout(r, 200));
+    const baseline = getOut().length;
+    // Several poll intervals with NO file or status change: the cache must
+    // suppress every re-render and every repaint, so no further bytes flow.
+    await new Promise((r) => setTimeout(r, 2500));
+    assert.equal(getOut().length, baseline, "no stdout produced while source fingerprint and width are unchanged");
+    // A real append must invalidate the cache and emit the new tail.
+    appendFileSync(path, asst("a9", "r1", "CACHE_APPEND follow-on") + "\n");
+    assert.ok(await waitFor(() => plainStr(getOut()).includes("CACHE_APPEND")), "append invalidates the cache and renders");
+    assert.ok(getOut().length > baseline, "appended content reaches stdout");
+  } finally {
+    await terminate(child);
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("status-only transition still publishes the footer when the source fingerprint is unchanged", async () => {
+  const { root, path } = sessionPath();
+  const statusFile = join(root, "viewer-status.json");
+  writeFileSync(statusFile, JSON.stringify({ session_id: "cache-status", role: "intern", status: "following" }));
+  const { child, getOut } = spawnViewer([path, `--status-file=${statusFile}`]);
+  try {
+    assert.ok(await waitFor(() => plainStr(getOut()).includes("TOOLRESULT_MARKER")), "source rendered");
+    // No file change at all; only the status sidecar transitions to terminal.
+    writeFileSync(statusFile, JSON.stringify({ session_id: "cache-status", role: "intern", status: "succeeded" }));
+    assert.ok(await waitFor(() => plainStr(getOut()).includes("Completed successfully")), "footer published on status-only change with cached transcript");
+    assert.equal(count(lastPaintFrame(getOut()), "TOOLRESULT_MARKER"), 1, "transcript not duplicated on status-only footer publish");
+  } finally {
+    await terminate(child);
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+// --- waiting mode: truthful terminal outcome when the source is never created ---
+//
+// The existing repaint branch painted header + "Waiting for session output"
+// for an absent source and *then* set footerDrawn = footer, which latched the
+// footer as drawn even though nothing drew it. A confirmed-but-never-written
+// source whose core status reached Failed/Cancelled/Completed therefore sat on
+// "Waiting" forever, masking the real outcome. The viewer now paints the
+// truthful terminal footer instead of the waiting notice, both when already
+// terminal at open and when transitioning terminal after waiting began.
+
+for (const [status, label] of [["succeeded", "Completed successfully"], ["failed", "Failed"], ["cancelled", "Cancelled"]]) {
+test(`--wait: source never created, sidecar already ${status} → truthful footer (no perpetual Waiting)`, async () => {
+  const root = dir();
+  const path = join(root, "2026-01-01T00-00-00-000Z_orchestra-worker-never-1.jsonl");
+  const statusFile = join(root, "viewer-status.json");
+  writeFileSync(statusFile, JSON.stringify({ session_id: "orchestra-worker-never-1", role: "builder", status }));
+  const { child, getOut } = spawnViewer([path, "--wait", `--status-file=${statusFile}`]);
+  try {
+    assert.ok(
+      await waitFor(() => plainStr(getOut()).includes(label)),
+      `terminal ${status} label appears even though the source was never written`,
+    );
+    assert.ok(!plainStr(getOut()).includes("Waiting for session output"), "no perpetual Waiting line when already terminal");
+    assert.match(lastPaintFrame(getOut()), /Orchestra Live View/, "header frame preserved");
+    assert.equal(alive(child), true, "viewer retained foreground after truthful terminal outcome");
+  } finally {
+    await terminate(child);
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+}
+
+test("--wait: Waiting announced, then sidecar transitions terminal → Waiting dropped, footer painted", async () => {
+  const root = dir();
+  const path = join(root, "2026-01-01T00-00-00-000Z_orchestra-worker-w2t-1.jsonl");
+  const statusFile = join(root, "viewer-status.json");
+  writeFileSync(statusFile, JSON.stringify({ session_id: "orchestra-worker-w2t-1", role: "builder", status: "following" }));
+  const { child, getOut } = spawnViewer([path, "--wait", `--status-file=${statusFile}`]);
+  try {
+    // 1. Waiting announced while absent and not yet terminal.
+    assert.ok(await waitFor(() => plainStr(getOut()).includes("Waiting for session output")), "Waiting announced while job is still running");
+    // 2. Core reports a terminal outcome without ever creating the source.
+    writeFileSync(statusFile, JSON.stringify({ session_id: "orchestra-worker-w2t-1", role: "builder", status: "failed" }));
+    assert.ok(await waitFor(() => plainStr(getOut()).includes("Failed")), "footer published after waiting → failed transition");
+    // The last paint frame holds the truthful outcome and no longer carries
+    // the Waiting notice (waiting line is dropped by the repaint).
+    const frame = lastPaintFrame(getOut());
+    assert.ok(frame.includes("Failed"), "Failed visible in last paint frame");
+    assert.ok(!frame.includes("Waiting for session output"), "Waiting line removed by the terminal repaint");
+    assert.equal(alive(child), true, "viewer retained after terminal outcome");
+  } finally {
+    await terminate(child);
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("non-ENOENT stat failure surfaces loudly (no silent perpetual waiting)", async () => {
+  const root = dir();
+  // A regular file under a directory path that stat can reach but read will
+  // not see as a regular file: replace the source path with a directory whose
+  // name looks like a session file. statSync returns a directory (not ENOENT),
+  // so the stat guard treats it as "not a regular file" and fails loudly.
+  const path = join(root, "2026-01-01T00-00-00-000Z_orchestra-worker-notfile-1.jsonl");
+  // Create a directory at that exact path → stat succeeds, isFile() is false.
+  const { mkdirSync } = await import("node:fs");
+  mkdirSync(path);
+  const { child, getErr } = spawnViewer([path, "--wait"]);
+  try {
+    const code = await waitForExit(child, 4000);
+    assert.equal(code, 1, "viewer exits non-zero on a permanent non-ENOENT source problem");
+    assert.match(getErr(), /not a regular file|unreadable/, "stderr names the concrete source problem");
+  } finally {
+    if (alive(child)) await terminate(child);
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+// --- native tool-renderer registry + render state (confirmed-bug coverage) -----
+//
+// These cover the confirmed omission: the viewer previously passed `undefined`
+// for every tool's definition and a hard-coded "." cwd, so ToolExecutionComponent
+// fell into its generic raw dump (full args JSON + every body line, no collapse,
+// no toolOutput colour). The viewer now builds one shared render-only registry
+// from Pi's PUBLIC create*ToolDefinition factories, threads the session header
+// cwd through renderItems/appendItem, and passes the actual definition/cwd to
+// every tool component. Built-ins render natively; an unregistered tool raises an
+// actionable error instead of the generic dump; a per-tool render failure is
+// isolated into its own inline error block while the rest of the transcript and
+// the viewer keep running. A permanent registry-setup failure (a built-in
+// renderer that cannot be constructed at all) still fails the viewer loudly.
+
+test("toolRenderers builds the native registry from Pi's public tool-definition factories", () => {
+  const registry = toolRenderers(process.cwd());
+  for (const name of ["read", "bash", "edit", "write", "grep", "find", "ls", "powershell"]) {
+    const def = registry.get(name);
+    assert.ok(def, `registry carries a definition for built-in tool "${name}"`);
+    assert.equal(typeof def.renderCall, "function", `${name} definition exposes a call renderer`);
+    assert.equal(typeof def.renderResult, "function", `${name} definition exposes a result renderer`);
+  }
+});
+
+test("renderSession surfaces an unsupported tool as a loud inline renderer error, not a throw or a generic dump", () => {
+  const root = dir();
+  const path = join(root, "x_orchestra-worker-x-1.jsonl");
+  writeFileSync(
+    path,
+    [
+      hdr("orchestra-worker-x-1"),
+      user("u1", "call a custom tool"),
+      asst("a1", "u1", "working", [{ type: "toolCall", id: "tc1", name: "orch_status", arguments: { action: "liveview", SECRET_ARGS: "NOPE_SHOULD_NOT_APPEAR" } }]),
+      toolres("r1", "a1", "tc1", "orch_status", "ORCHSTATUS_RESULT_SHOULD_NOT_APPEAR"),
+    ].join("\n") + "\n",
+  );
+  // The read API must NOT abort the whole render on one unregistered tool: it
+  // renders a loud inline error block naming the tool, and neither the raw
+  // arguments nor the associated tool result leak as ordinary chat.
+  let lines;
+  assert.doesNotThrow(() => {
+    ({ lines } = renderSession(path));
+  }, "one unsupported tool no longer aborts the whole render");
+  const text = plain(lines);
+  assert.match(text, /renderer error/i, "renders an explicit renderer-error block");
+  assert.match(text, /orch_status/, "names the tool that has no renderer");
+  assert.ok(!text.includes("NOPE_SHOULD_NOT_APPEAR"), "raw tool arguments are never dumped");
+  assert.ok(!text.includes("ORCHSTATUS_RESULT_SHOULD_NOT_APPEAR"), "the unsupported tool's result is not leaked as chat");
+  rmSync(root, { recursive: true, force: true });
+});
+
+test("UnsupportedToolRendererError is the typed signal raised by the unregistered-tool lookup", () => {
+  // The typed error still backs the inline error block: the lookup path raises
+  // it, and appendItem renders it as an explicit per-tool failure, not a guess.
+  assert.ok(new UnsupportedToolRendererError("my_tool") instanceof Error);
+  assert.match(new UnsupportedToolRendererError("my_tool").message, /my_tool/);
+});
+
+test("native default collapse keeps a long read tool block compact and shows provenance", () => {
+  const root = dir();
+  const path = join(root, "r_orchestra-worker-r-1.jsonl");
+  const body = Array.from({ length: 20 }, (_, i) => `RBODY_LINE_${i + 1}`).join("\n");
+  writeFileSync(
+    path,
+    [
+      hdr("orchestra-worker-r-1"),
+      user("u1", "read the file"),
+      asst("a1", "u1", "reading", [{ type: "toolCall", id: "tc1", name: "read", arguments: { path: "/data/file" } }]),
+      toolres("r1", "a1", "tc1", "read", body),
+    ].join("\n") + "\n",
+  );
+  const { lines } = renderSession(path, { width: 80 });
+  const text = plain(lines);
+  const bodyShown = lines.filter((l) => plainStr(l).includes("RBODY_LINE_")).length;
+  assert.equal(bodyShown, 0, "collapsed native read projects no body lines inline (not the raw dump the undefined definition produced)");
+  assert.ok(text.includes("read"), "the tool name provenance is shown");
+  assert.ok(text.includes("/data/file"), "the read path provenance is shown");
+  rmSync(root, { recursive: true, force: true });
+});
+
+test("expanded native rendering colours the tool body inside the tool panel and never as chat", () => {
+  const root = dir();
+  const path = join(root, "e_orchestra-worker-e-1.jsonl");
+  // renderItems is the lower-level render pass (renderSession initialises the
+  // theme before calling it); seed the theme like the foreground path does.
+  initTheme("dark");
+  const body = Array.from({ length: 12 }, (_, i) => `EBODY_LINE_${i + 1}`).join("\n");
+  writeFileSync(
+    path,
+    [
+      hdr("orchestra-worker-e-1"),
+      user("u1", "read it"),
+      asst("a1", "u1", "reading", [{ type: "toolCall", id: "tc1", name: "read", arguments: { path: "/f" } }]),
+      toolres("r1", "a1", "tc1", "read", body),
+    ].join("\n") + "\n",
+  );
+  const items = contextMessages(parseSessionFile(path));
+  const lines = renderItems(items, { width: 80, outputPad: 1, markdownTheme: getMarkdownTheme(), cwd: root, expanded: true });
+  // Use the highest-numbered body line: it is not a prefix of any other, so the
+  // occurrence count is unambiguous (EBODY_LINE_1 is a prefix of ..._10/_11/_12).
+  const bodyLine = lines.find((l) => l.includes("EBODY_LINE_12"));
+  assert.ok(bodyLine, "expanded native read renders the body inline");
+  assert.match(bodyLine, FG, "the body line carries a foreground colour (native toolOutput)");
+  assert.match(bodyLine, BG, "the body line sits inside the coloured tool panel");
+  assert.equal(plain(lines).split("EBODY_LINE_12").length - 1, 1, "tool body appears once, not duplicated as a chat message");
+  rmSync(root, { recursive: true, force: true });
+});
+
+test("foreground renders an actionable inline renderer error and keeps running (no exit, no raw dump, footer intact)", async () => {
+  const root = dir();
+  const path = join(root, "u_orchestra-worker-u-1.jsonl");
+  const statusFile = join(root, "viewer-status.json");
+  writeFileSync(statusFile, JSON.stringify({ session_id: "orchestra-worker-u-1", role: "builder", status: "succeeded" }));
+  const bytes = [
+    hdr("orchestra-worker-u-1"),
+    user("u1", "hi"),
+    asst("a1", "u1", "run", [{ type: "toolCall", id: "tcX", name: "orch_dispatch", arguments: { job: "SENTINEL_ARGS_SHOULD_NOT_APPEAR" } }]),
+    toolres("rX", "a1", "tcX", "orch_dispatch", "SENTINEL_RESULT_SHOULD_NOT_APPEAR"),
+    asst("a2", "rX", "AFTER_OK continues", [{ type: "toolCall", id: "tc1", name: "bash", arguments: { command: "echo hi" } }]),
+    toolres("r1", "a2", "tc1", "bash", "AFTER_TOOLRESULT visible"),
+  ].join("\n") + "\n";
+  writeFileSync(path, bytes);
+  const { child, getOut } = spawnViewer([path, `--status-file=${statusFile}`]);
+  try {
+    // A missing renderer for one tool must NOT abort the follower: it stays
+    // foreground with the diagnostic visible, and the rest of the session
+    // (later supported tools + the terminal footer) still renders.
+    await new Promise((r) => setTimeout(r, 1500));
+    assert.equal(alive(child), true, "an unknown tool no longer aborts the viewer (stays alive) ");
+    assert.equal(child.exitCode, null, "the viewer process did not exit on the unknown tool");
+    const screen = lastPaintFrame(getOut());
+    assert.match(screen, /renderer error/i, "loud renderer-error block rendered inline");
+    assert.match(screen, /orch_dispatch/, "the renderer error names the tool with no renderer");
+    assert.ok(!screen.includes("SENTINEL_ARGS_SHOULD_NOT_APPEAR"), "does not dump the raw tool arguments");
+    assert.ok(!screen.includes("SENTINEL_RESULT_SHOULD_NOT_APPEAR"), "the unsupported tool's result does not leak as chat");
+    assert.match(screen, /AFTER_OK/, "content after the failed tool still renders");
+    assert.match(screen, /AFTER_TOOLRESULT/, "a later supported tool result still renders");
+    assert.match(screen, /Completed successfully/, "the terminal footer still shows");
+    assert.deepEqual(readFileSync(path), Buffer.from(bytes), "the failing renderer never mutates the source session");
+  } finally {
+    if (alive(child)) await terminate(child);
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("foreground keeps long read/bash output inside the native tool region (collapsed) with footer, source intact", async () => {
+  const root = dir();
+  const path = join(root, "c_orchestra-worker-c-1.jsonl");
+  const statusFile = join(root, "viewer-status.json");
+  writeFileSync(statusFile, JSON.stringify({ session_id: "orchestra-worker-c-1", role: "builder", status: "succeeded" }));
+  const readBody = Array.from({ length: 40 }, (_, i) => `CBODY_LINE_${i + 1}`).join("\n");
+  const bashBody = Array.from({ length: 40 }, (_, i) => `CLINE_${i + 1}`).join("\n");
+  const bytes = [
+    hdr("orchestra-worker-c-1"),
+    user("u1", "run"),
+    asst("a1", "u1", "a read call", [{ type: "toolCall", id: "tc1", name: "read", arguments: { path: "/bigfile" } }]),
+    toolres("r1", "a1", "tc1", "read", readBody),
+    asst("a2", "r1", "a bash call", [{ type: "toolCall", id: "tc2", name: "bash", arguments: { command: "ls -R" } }]),
+    toolres("r2", "a2", "tc2", "bash", bashBody),
+  ].join("\n") + "\n";
+  writeFileSync(path, bytes);
+  const { child, getOut } = spawnViewer([path, `--status-file=${statusFile}`]);
+  try {
+    assert.ok(await waitFor(() => plainStr(getOut()).includes("Completed successfully")), "completed footer drawn despite tool renderer updates");
+    const screen = lastPaintFrame(getOut());
+    // read collapsed: the whole long body stays inside the tool block, not inline.
+    assert.ok(!/CBODY_LINE_/.test(screen), "long read body stays collapsed (never projected inline)");
+    assert.ok(screen.includes("/bigfile"), "read provenance (the file path) still shown");
+    // bash collapsed: a bounded tail of the output, inside the tool region.
+    assert.ok(screen.includes("CLINE_40"), "bash shows a bounded tail of its long output");
+    assert.ok(!/\bCLINE_1\b/.test(screen), "bash output is collapsed to a tail (head not in last paint frame)");
+    assert.match(screen, /earlier|expand/i, "native collapse hint present");
+    // no duplicate chat projection of any tool body line, footer drawn once.
+    assert.equal(count(screen, "CLINE_40"), 1, "bash body line appears once (not duplicated as chat)");
+    assert.equal(count(screen, "Completed successfully"), 1, "footer shown once");
+    assert.deepEqual(readFileSync(path), Buffer.from(bytes), "source session unchanged by the viewer");
+    assert.equal(alive(child), true, "viewer retained foreground after completion");
+  } finally {
+    await terminate(child);
     rmSync(root, { recursive: true, force: true });
   }
 });

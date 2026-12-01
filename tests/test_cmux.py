@@ -275,16 +275,45 @@ def test_open_captures_stable_uuid_not_renumberable_ref() -> None:
     assert handle.pane == PANE_UUID
 
 
-def test_open_replies_with_only_a_ref_are_rejected() -> None:
-    # A response lacking a stable UUID must not yield a closeable handle.
-    runner = FakeRunner([(0, identify_payload(), ""), (0, {"surface_ref": "surface:7"}, "")])
+def test_open_ref_only_reply_flags_untracked_tab_without_recovery() -> None:
+    # A new-surface reply with only a renumberable ref (no stable UUID) must not
+    # yield a closeable handle. The adapter reports truthfully that cmux created a
+    # surface it cannot track (the tab may remain open) and includes the returned
+    # ref, while attempting NO speculative recovery: no retry, no ambient close.
+    runner = FakeRunner(
+        [(0, identify_payload(), ""), (0, {"surface_ref": "surface:7"}, "")]
+    )
     adapter = CmuxPresentationAdapter(runner=runner)
     adapter.probe(CALLER)
 
     handle, reason = adapter.open(PANE_UUID, ("pi", "view"), follow_focus=False)
 
     assert handle is None
-    assert "no stable surface id" in reason
+    assert "created a surface but returned no stable identity" in reason
+    assert "tab may remain open" in reason
+    assert "surface:7" in reason  # returned ref reported for manual cleanup
+    # exactly identify + one new-surface: zero retries.
+    assert len(runner.calls) == 2
+    # no speculative cleanup of an ambient/focused surface.
+    assert not any("close-surface" in argv for argv in runner.calls)
+
+
+def test_open_reply_with_no_ref_still_flags_untracked_tab() -> None:
+    # A success reply with neither a UUID nor a ref is still reported as a
+    # possibly-created, untracked tab (never masked as a normal no-tab result).
+    runner = FakeRunner(
+        [(0, identify_payload(), ""), (0, {"ok": True}, "")]
+    )
+    adapter = CmuxPresentationAdapter(runner=runner)
+    adapter.probe(CALLER)
+
+    handle, reason = adapter.open(PANE_UUID, ("pi", "view"), follow_focus=False)
+
+    assert handle is None
+    assert "created a surface but returned no stable identity" in reason
+    assert "tab may remain open" in reason
+    assert len(runner.calls) == 2
+    assert not any("close-surface" in argv for argv in runner.calls)
 
 
 def test_open_quotes_argv_so_metacharacters_stay_data() -> None:

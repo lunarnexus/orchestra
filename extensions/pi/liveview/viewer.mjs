@@ -35,6 +35,14 @@ import {
   UserMessageComponent,
   SettingsManager,
   buildContextEntries,
+  createBashToolDefinition,
+  createEditToolDefinition,
+  createFindToolDefinition,
+  createGrepToolDefinition,
+  createLsToolDefinition,
+  createPowerShellToolDefinition,
+  createReadToolDefinition,
+  createWriteToolDefinition,
   initTheme,
   getMarkdownTheme,
   parseSessionEntries,
@@ -46,11 +54,80 @@ const DEFAULT_WIDTH = 100;
 const DEFAULT_OUTPUT_PAD = 1;
 const POLL_MS = 1000;
 
-// A headless stand-in for the live TUI: the read-only fallback renderers used
-// when no live tool definition is supplied never touch it, and the call sites
-// that would (updateArgs/setArgsComplete) only ask to re-paint, which is a
-// no-op while printing a settled saved session to stdout.
+// The native saved-session default expansion. The interactive mode renders a
+// loaded session through the same ToolExecutionComponent public API and seeds
+// every tool with setExpanded(toolOutputExpanded), whose initial value is false
+// (collapsed). The viewer adopts that same default — it neither forces a tool
+// body inline nor adds any interactive expand/collapse feature.
+const NATIVE_SAVED_EXPANDED = false;
+
+// A headless stand-in for the live TUI. The public ToolExecutionComponent only
+// reaches for `ui` to ask for a repaint (invalidate) during an interactive
+// update — for example an image transcoder finishing — which a settled saved
+// session rendered to stdout never triggers, so the repaint request is a no-op.
 const HEADLESS_UI = { requestRender() {} };
+
+// Public, render-only factories for Pi's built-in tools, keyed by the exact
+// tool names the native components receive on a saved tool-call. These exported
+// factories return a ToolDefinition that carries the renderCall/renderResult
+// renderers ToolExecutionComponent needs. The viewer reads only those render
+// fields; it never invokes a definition's executor.
+const TOOL_FACTORIES = {
+  bash: createBashToolDefinition,
+  edit: createEditToolDefinition,
+  find: createFindToolDefinition,
+  grep: createGrepToolDefinition,
+  ls: createLsToolDefinition,
+  powershell: createPowerShellToolDefinition,
+  read: createReadToolDefinition,
+  write: createWriteToolDefinition,
+};
+
+// Raised when a saved tool-call names a tool the live view has no native
+// renderer for (a custom/extension tool). Rather than silently dumping a
+// generic raw block — which presents an un-rendered tool as if it were normal
+// output — the viewer fails loudly with the tool name and a concrete cause.
+export class UnsupportedToolRendererError extends Error {
+  constructor(toolName) {
+    super(
+      `no live renderer for tool "${toolName}"; the read-only live view renders only Pi's built-in tools ` +
+        `(${Object.keys(TOOL_FACTORIES).join(", ")}). This session called a custom/extension tool with no ` +
+        `registered renderer, so its call is not shown as a generic substitute.`,
+    );
+    this.name = "UnsupportedToolRendererError";
+    this.toolName = toolName;
+  }
+}
+
+// Build the shared render-only definition registry once, from Pi's public
+// tool-definition factories, with the session's cwd so path/provenance rendering
+// matches the interactive mode (which builds each tool from sessionManager
+// .getCwd()). A factory throwing means the renderer for that built-in tool is
+// genuinely unavailable; surface the tool and cause instead of falling back to a
+// generic render.
+export function toolRenderers(cwd) {
+  const registry = new Map();
+  for (const [name, factory] of Object.entries(TOOL_FACTORIES)) {
+    let definition;
+    try {
+      definition = factory(cwd);
+    } catch (cause) {
+      throw new Error(`renderer setup unavailable for built-in tool "${name}": ${cause?.message ?? cause}`);
+    }
+    registry.set(definition?.name ?? name, definition);
+  }
+  return registry;
+}
+
+// Resolve the actual definition for a saved tool-call. A known built-in returns
+// its definition; anything unregistered raises the typed UnsupportedToolRenderer
+// error. appendItem catches it per tool and renders an inline error block, so a
+// single unregistered tool never aborts the whole render.
+function lookupToolDefinition(registry, toolName) {
+  const definition = registry.get(toolName);
+  if (definition === undefined) throw new UnsupportedToolRendererError(toolName);
+  return definition;
+}
 
 /** Read a saved session file and parse it with Pi's native parser. */
 export function parseSessionFile(path) {
@@ -96,17 +173,25 @@ export function renderSession(path, options = {}) {
   const markdownTheme = getMarkdownTheme();
   return {
     cwd,
-    lines: renderItems(contextMessages(entries), { width, outputPad, markdownTheme }),
+    lines: renderItems(contextMessages(entries), { width, outputPad, markdownTheme, cwd }),
   };
 }
 
 /** Build native components for projected items and return the rendered lines. */
 export function renderItems(items, options) {
-  const { width, outputPad, markdownTheme } = options;
+  const { width, outputPad, markdownTheme, cwd } = options;
+  // Render-only expand override for verifying native expanded toolOutput styling.
+  // It defaults to the native saved-session state, so the foreground follower
+  // (which never passes it) keeps rendering exactly as a loaded Pi session does —
+  // no interactive expand/collapse feature is added to the viewer.
+  const expanded = options.expanded ?? NATIVE_SAVED_EXPANDED;
+  // One shared, render-only registry per render, built from the session cwd so
+  // every tool component renders the same way the interactive mode would.
+  const registry = toolRenderers(cwd);
   const chat = new Container();
   const pendingTools = new Map();
   for (const { message, meta } of items) {
-    appendItem(chat, pendingTools, message, meta, { width, outputPad, markdownTheme });
+    appendItem(chat, pendingTools, message, meta, { width, outputPad, markdownTheme, cwd, registry, expanded });
   }
   return chat.render(width);
 }
@@ -115,7 +200,7 @@ export function renderItems(items, options) {
 // interactive mode's saved-entry rendering. Tool results attach to the tool
 // component created for their matching assistant tool-call.
 function appendItem(chat, pendingTools, message, meta, options) {
-  const { outputPad, markdownTheme } = options;
+  const { outputPad, markdownTheme, cwd, registry, expanded } = options;
   switch (message.role) {
     case "user": {
       const text = userText(message);
@@ -137,17 +222,31 @@ function appendItem(chat, pendingTools, message, meta, options) {
       );
       for (const content of message.content || []) {
         if (content.type !== "toolCall") continue;
-        const component = new ToolExecutionComponent(
-          content.name,
-          content.id,
-          content.arguments,
-          { outputPad },
-          undefined,
-          HEADLESS_UI,
-          ".",
-        );
-        chat.addChild(component);
-        pendingTools.set(content.id, component);
+        // Pass the ACTUAL registered definition and the session cwd, exactly as
+        // the interactive saved-session path does (getRegisteredToolDefinition +
+        // sessionManager.getCwd()). Rendering one tool is isolated so a tool the
+        // live view has no renderer for (or whose render-only definition fails
+        // to build) shows a loud inline error block instead of aborting the
+        // whole transcript. The error is explicit, never a generic raw dump or
+        // a guessed substitute renderer; the failed tool is not registered in
+        // pendingTools, so its associated result is dropped, not leaked as chat.
+        try {
+          const definition = lookupToolDefinition(registry, content.name);
+          const component = new ToolExecutionComponent(
+            content.name,
+            content.id,
+            content.arguments,
+            { outputPad },
+            definition,
+            HEADLESS_UI,
+            cwd,
+          );
+          component.setExpanded(expanded);
+          chat.addChild(component);
+          pendingTools.set(content.id, component);
+        } catch (error) {
+          chat.addChild(rendererErrorBlock(markdownTheme, content.name, error));
+        }
       }
       break;
     }
@@ -172,6 +271,28 @@ function userText(message) {
     return message.content.filter((c) => c.type === "text").map((c) => c.text).join("");
   }
   return "";
+}
+
+// A loud, actionable inline block rendered in place of a single tool the live
+// view cannot render. It uses the native markdown theme's own emphasis so it is
+// visually distinct, names the tool and the concrete cause, and states plainly
+// that no raw arguments or result are substituted — the transcript and the
+// viewer both keep running. The public API exposes no error-coloured text
+// helper, so the block is made loud with the theme's heading/bold/code/quote
+// styling rather than an invented colour.
+function rendererErrorBlock(markdownTheme, toolName, error) {
+  const unsupported = error instanceof UnsupportedToolRendererError;
+  const headline = markdownTheme.heading("LIVE VIEW RENDERER ERROR");
+  const detail = markdownTheme.bold(
+    unsupported
+      ? `no live renderer for tool "${toolName}"`
+      : `live renderer failed for tool "${toolName}"`,
+  );
+  const cause = error?.message ? markdownTheme.code(String(error.message)) : "";
+  const guidance = markdownTheme.quote(
+    "This tool call could not be rendered and is shown only as this error; no raw arguments or result are substituted. The rest of the session continues below.",
+  );
+  return new Text([headline, detail, cause, guidance].filter(Boolean).join("\n"), 1, 1);
 }
 
 // --- foreground follower (runtime entry) ---
@@ -220,11 +341,43 @@ export function abbreviateSessionId(raw, max = 24) {
   return `${core.slice(0, budget)}\u2026${suffix}`;
 }
 
-function isReadable(path) {
+// The one header the viewer paints, derived only from facts already known: the
+// status sidecar's session id/role when present, otherwise the source basename,
+// with the job-suffixed id preserved. It is always a string — never undefined —
+// so the very first waiting paint (no source, no sidecar) shows a neutral,
+// factual header, and the same path later reflects the real session id/role once
+// the sidecar arrives. The role is only included when it is actually known; no
+// placeholder role is ever invented.
+function liveViewHeader(state, path) {
+  const role = state?.role ? ` · ${state.role}` : "";
+  const id = abbreviateSessionId(state?.session_id ?? basename(path, ".jsonl"));
+  return `Orchestra Live View${role}\nSession: ${id}`;
+}
+
+// Pure key for the rendered-source cache. Two ticks share a key only when the
+// source bytes and the render width are identical, so the cached lines are
+// still what renderSession(path) would produce. A change in either dimension
+// (creation, append, rewrite, resize) invalidates the cache and forces a fresh
+// parse+render. Theme is intentionally excluded: it is derived from the
+// session's stable cwd via the cheap SettingsManager read inside renderSession,
+// and Pi's configured theme does not change for a saved session.
+export function sourceRenderFingerprint(stat, width) {
+  return `${stat.size}:${Math.round(stat.mtimeMs)}:${width}`;
+}
+
+// Stat the source once per tick. ENOENT is the only expected miss (the
+// --wait path for a confirmed-but-not-yet-created file); any other failure is
+// a permanent problem (permission, broken symlink, transport) and is surfaced
+// loudly rather than masked as "still waiting." Returns a stat object when
+// readable, null when ENOENT (waiting), otherwise calls fail() and exits.
+function statSource(path) {
   try {
-    return statSync(path).isFile();
-  } catch {
-    return false;
+    const stat = statSync(path);
+    if (!stat.isFile()) fail(`session source is not a regular file: ${path}`);
+    return stat;
+  } catch (error) {
+    if (error.code === "ENOENT") return null;
+    fail(`session source is unreadable: ${path}: ${error.code || error.message}`);
   }
 }
 
@@ -281,43 +434,79 @@ function runFollower(path, options, { wait = false, statusFile } = {}) {
   let painted = false;
   let announcedWaiting = false;
   let header;
+  let paintedHeader;
   let footerDrawn;
   let state;
+  // Render cache: skip the expensive parse+native-render path when neither the
+  // source file's bytes (size + mtimeMs) nor the terminal width changed. The
+  // status sidecar is still read every tick so a status-only transition still
+  // publishes the footer. A retained terminal session therefore stops paying
+  // ~290ms of native render work per tick indefinitely.
+  let srcFingerprint;
+  let cachedLines = [];
   process.stdout.write(CLEAR); // wipe the shell command line that opened the surface
   initTheme(SettingsManager.create(process.cwd()).getTheme());
   const tick = () => {
     state = readStatus(statusFile) ?? state;
     const width = options.width ?? process.stdout.columns ?? DEFAULT_WIDTH;
-    const readable = isReadable(path);
+    const stat = statSource(path);
+    const readable = stat !== null;
     if (!readable && !wait) fail(`session source is not readable: ${path}`);
     try {
-      // Render first so the header uses the session's configured Pi theme too.
-      const lines = readable ? renderSession(path, options).lines : [];
-      if (header === undefined) {
-        const role = state?.role ? ` · ${state.role}` : "";
-        const id = abbreviateSessionId(state?.session_id ?? basename(path, ".jsonl"));
-        header = `Orchestra Live View${role}\nSession: ${id}`;
+      // Re-render only on a real change; reuse the cached render otherwise.
+      let lines;
+      if (readable) {
+        const fingerprint = sourceRenderFingerprint(stat, width);
+        if (fingerprint === srcFingerprint) lines = cachedLines;
+        else {
+          lines = renderSession(path, options).lines;
+          cachedLines = lines;
+          srcFingerprint = fingerprint;
+        }
+      } else {
+        lines = [];
+        srcFingerprint = undefined;
       }
+      // One header path, recomputed from current facts each tick (never
+      // undefined): a neutral basename-derived header while waiting, upgraded to
+      // the real session id/role once the sidecar is read.
+      header = liveViewHeader(state, path);
       const footer = TERMINAL_LABELS[state?.status];
       let update = screenUpdate(prev, prevWidth, lines, width, painted);
-      // The waiting notice is on screen but is not part of `lines`, so switching
-      // to real content repaints to drop it; likewise, growing the transcript
-      // once a footer is already drawn repaints so the footer stays last.
+      // Three transitions need a coherent repaint instead of an append:
+      //   * the source switched from absent to present (drop "Waiting")
+      //   * the transcript grew after a footer was already drawn (footer stays last)
+      //   * a waiting source just became terminal (drop "Waiting", draw footer)
+      //   * the header text changed (role/session id became known from the
+      //     sidecar) so a "later real session header" is repainted even when the
+      //     cached transcript itself did not change
       const ready = readable && announcedWaiting;
-      if ((update.action === "append" && footerDrawn) || ready) update = { action: "repaint" };
+      const waitingToTerminal = !readable && wait && announcedWaiting && footer && footer !== footerDrawn;
+      const headerChanged = painted && header !== paintedHeader;
+      if ((update.action === "append" && footerDrawn) || ready || waitingToTerminal || headerChanged) {
+        update = { action: "repaint" };
+      }
       if (update.action === "repaint") {
         if (!readable && wait) {
           process.stdout.write(CLEAR);
           printFrame(header, width);
-          if (!announcedWaiting) {
+          if (footer) {
+            // Core reported a terminal outcome for a source that was never
+            // written: show the truthful outcome instead of a perpetual
+            // "Waiting" line. Set the latch now so a later tick does not
+            // redraw the footer.
+            printFrame(footer, width);
+            footerDrawn = footer;
+            announcedWaiting = false;
+          } else if (!announcedWaiting) {
             process.stdout.write(WAITING_MESSAGE + "\n");
             announcedWaiting = true;
           }
         } else {
           paintScreen(header, lines, width, footer);
           if (ready) announcedWaiting = false;
+          if (footer) footerDrawn = footer;
         }
-        footerDrawn = footer;
       } else if (update.action === "append") {
         process.stdout.write(update.tail.join("\n") + "\n");
         if (footer && footer !== footerDrawn) {
@@ -325,16 +514,28 @@ function runFollower(path, options, { wait = false, statusFile } = {}) {
           footerDrawn = footer;
         }
       } else if (footer && footer !== footerDrawn) {
-        // Status-only change: publish the footer once, without repeating the
-        // transcript (nothing on screen changed otherwise).
+        // Status-only change with the transcript unchanged: publish the footer
+        // once, without repeating the rendered source.
         printFrame(footer, width);
         footerDrawn = footer;
       }
       prev = lines;
       prevWidth = width;
       painted = true;
-    } catch {
-      // A partial append may be readable on the next follower tick.
+      // After any tick the header on screen equals the current header: every
+      // header change forces a repaint above, so append/none imply unchanged.
+      paintedHeader = header;
+    } catch (error) {
+      // Surface a PERMANENT source/setup/render failure loudly and stop, instead
+      // of silently redrawing a blank screen forever. A single tool the live view
+      // cannot render never reaches here: appendItem isolates it into an inline
+      // renderer-error block. Only whole-render failures arrive — a not-yet-read
+      // source in default mode, a built-in renderer whose definition cannot be
+      // constructed (registry setup), or a native renderer that throws during
+      // render. Report the concrete cause and fail rather than substitute a blank
+      // or a generic dump. The viewer is read-only: failing it leaves the source
+      // and the job untouched.
+      fail(`renderer error: ${error?.message ?? error}`);
     }
   };
   tick(); // initial render, waiting announcement, or fail-fast

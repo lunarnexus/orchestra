@@ -116,6 +116,29 @@ class FakePresentation:
         return (True, "")
 
 
+class FailingOpenPresentation(FakePresentation):
+    """Presentation that probes OK but whose cmux ``open`` fails first.
+
+    Models an operational cmux failure during automatic opening: ``probe``
+    succeeds, then the first ``fail_count`` ``open`` calls return no handle with
+    an actionable reason. After that it delegates to the working parent so a
+    later valid frame proves the runtime keeps processing.
+    """
+
+    def __init__(self, *, reason: str, fail_count: int = 1) -> None:
+        super().__init__()
+        self.reason = reason
+        self.fail_count = fail_count
+
+    def open(
+        self, pane: str, command: tuple[str, ...], follow_focus: bool
+    ) -> tuple[ViewerHandle | None, str]:
+        self.open_calls.append((pane, command, follow_focus))
+        if len(self.open_calls) <= self.fail_count:
+            return (None, self.reason)
+        return super().open(pane, command, follow_focus)
+
+
 class BlockingPresentation(FakePresentation):
     """A presentation adapter whose cmux ``open`` blocks until released.
 
@@ -399,6 +422,55 @@ def test_unavailable_warns_once_and_never_opens(
     assert h.presentation.open_calls == []
     out = capsys.readouterr().err
     assert out.count("renderer unavailable") == 1
+
+
+def test_failed_automatic_open_is_loud_and_not_enrolled(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    # A presentation that probes OK but whose cmux open fails must emit an
+    # actionable stderr diagnostic naming the job and the native session and
+    # carrying the actual adapter reason verbatim, enroll no viewer (no fabricated
+    # handle), and leave the job outcome and later processing unaffected.
+    reason = "cmux could not create the surface"
+    h = Harness(
+        tmp_path,
+        monkeypatch,
+        presentation=FailingOpenPresentation(reason=reason, fail_count=1),
+    )
+    job = h.add_job()
+    h.identity(job)
+
+    err = capsys.readouterr().err
+    assert "live view failed to open" in err
+    assert job in err
+    assert f"native-{job}" in err  # native session id from the trusted frame
+    assert reason in err  # the actual adapter reason, reported verbatim
+
+    # No fabricated handle and no autoclose enrollment for the failed open.
+    assert h.runtime._liveview_native == {}
+    assert h.view.tracked_sessions() == ()
+    assert h.presentation.closed == []
+
+    # The failed viewer never changes the job outcome: still active (not succeeded).
+    assert h.queue.get_job(job).status != "succeeded"
+
+    # A subsequent valid identity frame still auto-opens: the earlier failure did
+    # not halt processing nor get hidden behind the once-per-attachment note.
+    job2 = h.add_job(run="bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb")
+    h.identity(job2, run_id="bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb")
+    assert h.view.tracked_sessions() == (f"native-{job2}",)
+    assert h.runtime._liveview_native.get(job2) == f"native-{job2}"
+
+    # A real terminal outcome persists and is observed unaffected; reporting stays
+    # healthy after the failed open.
+    h.finish(job, "succeeded")
+    assert h.queue.get_job(job).status == "succeeded"
+    status = h.runtime.handle(
+        {"kind": "request", "id": "st", "operation": "status", "arguments": {}}
+    )
+    assert status is not None and "error" not in status
 
 
 def test_no_cmux_caller_context_is_silently_unavailable(
