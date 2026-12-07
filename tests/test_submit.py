@@ -12,8 +12,7 @@ import pytest
 from orchestra.artifacts import Response, Task, recall, render_reference, scoped_path
 from orchestra.config import OrchestraConfig, load_orchestra_config
 from orchestra.dispatcher import recorded_reasons, run
-from orchestra.guidance import BUDGET_EXHAUSTED
-from orchestra.results import assemble
+from orchestra.guidance import BUDGET_EXHAUSTED, derive_return_category
 from orchestra.harness import CommandJob, Handle, Outcome
 from orchestra.queue import JobQueue, JobSpec, QueueError
 from orchestra.shell import ShellHarness
@@ -847,13 +846,9 @@ class _OrderHarness:
     and completion ordering are the real ones.
     """
 
-    def __init__(
-        self, answers: dict[str, str], failures: tuple[str, ...] = (),
-        *, failure_category: str | None = None,
-    ) -> None:
+    def __init__(self, answers: dict[str, str], failures: tuple[str, ...] = ()) -> None:
         self.answers = dict(answers)
         self.failures = set(failures)
-        self.failure_category = failure_category
         self.order: list[str] = []
 
     def execute(
@@ -868,7 +863,6 @@ class _OrderHarness:
             error="boom" if failed else "",
             started_at=0.0,
             finished_at=0.0,
-            failure_category=self.failure_category if failed else None,
         )
 
     def new_handle(self) -> Handle:
@@ -1110,8 +1104,8 @@ def test_budget_exhaustion_reports_and_does_not_continue(
     submission = _submit(queue, config, Assignment(goal="build it"))
     builder, verifier = queue.list_jobs(submission.run_id)
     harness = _OrderHarness(
-        {builder.job_id: "partial work, see handoff"},
-        failures=(builder.job_id,), failure_category=BUDGET_EXHAUSTED,
+        {builder.job_id: "budget wrap-up (turn limit): partial work, see handoff"},
+        failures=(builder.job_id,),
     )
     run(
         queue,
@@ -1126,7 +1120,7 @@ def test_budget_exhaustion_reports_and_does_not_continue(
     assert queue.get_job(verifier.job_id).status == "skipped"
     assert [job.job_id for job in queue.list_jobs()] == [builder.job_id, verifier.job_id]
     reasons = recorded_reasons(state_dir, submission.run_id)
-    assert assemble(queue, state_dir, config.prompts, submission.run_id).category == BUDGET_EXHAUSTED
+    assert derive_return_category(queue, submission.run_id, reasons) == BUDGET_EXHAUSTED
     # The incomplete handoff text is preserved as the recorded answer.
     assert "partial work" in reasons[builder.job_id]
 

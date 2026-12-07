@@ -185,8 +185,6 @@ def test_stop_racing_full_completion_preserves_the_return(
         "    if msg.get('type') == 'prompt':\n"
         "        print(json.dumps({'type': 'response', 'id': msg.get('id'),"
         "                          'success': True}), flush=True)\n"
-        "        print(json.dumps({'type':'message_end','message':{'role':'assistant','stopReason':'stop',"
-        "'content':[{'type':'text','text':'done'+chr(10)+'Task status: succeeded'}]}}), flush=True)\n"
         "        print(json.dumps({'type': 'agent_settled', 'aborted': False}),"
         "              flush=True)\n"
         "    elif msg.get('type') == 'get_last_assistant_text':\n"
@@ -258,7 +256,7 @@ def test_session_consolidation_reports_mixed_success_and_cancellation(
     from orchestra.dispatcher import record_response
 
     record_response(state, "rok", ok.job_id, "succeeded", "ok work")
-    record_response(state, "rstop", stopped.job_id, "failed: cancelled by request", "", failure_category="cancelled_by_request")
+    record_response(state, "rstop", stopped.job_id, "failed: cancelled by request", "")
 
     session = assemble_session(queue, state, PROMPTS, SESSION, ["rok", "rstop"])
     assert session.category == "cancelled_by_request"

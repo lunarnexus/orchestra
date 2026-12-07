@@ -59,12 +59,6 @@ for line in sys.stdin:
         for _ in range(turns):
             send({"type": "message", "message": {"role": "assistant"}})
         if not wait_steer:
-            if os.environ.get("STUB_ERROR"):
-                send({"type": "message_end", "message": {"role": "assistant", "stopReason": "error",
-                      "errorMessage": os.environ["STUB_ERROR"], "content": []}})
-            if not os.environ.get("STUB_ERROR") or os.environ.get("STUB_RECOVER"):
-                send({"type": "message_end", "message": {"role": "assistant", "stopReason": "stop",
-                      "content": [{"type": "text", "text": text}]}})
             send({"type": "agent_settled"})
             settled = True
     elif kind == "steer" and not settled:
@@ -151,71 +145,6 @@ def test_agent_response_reaches_assembled_return(
         assert Path(result.jobs[0].artifact_paths[0]).is_file()
 
 
-@pytest.mark.parametrize("recover", [False, True])
-def test_settled_provider_error_is_failure_unless_pi_recovers(
-    stub_script: Path, sessions_dir: Path, recover: bool
-) -> None:
-    diagnostic = "400: unsupported reasoning_effort value: medium"
-    env = {"STUB_ERROR": diagnostic}
-    if recover:
-        env["STUB_RECOVER"] = "1"
-    harness = PiHarness({"job": plan(stub_script, **env)}, "budget!")
-    outcome = harness.execute(CommandJob("job", ("assignment",)), Budgets())
-    assert outcome.success is recover
-    if not recover:
-        assert diagnostic in (outcome.reason or "")
-        assert outcome.output == ""
-    else:
-        assert outcome.output == "stub ok"
-
-
-@pytest.mark.parametrize("answer, provider_error, expected", [
-    ("Evidence only", "", "no valid Task status"),
-    ("Task status: passed", "", "no valid Task status"),
-    ("Task status: succeeded\nTask status: failed", "", "no valid Task status"),
-    ("Cannot proceed\n- **TASK STATUS:** `blocked`", "", "reported task status: blocked"),
-    ("Task status: failed", "", "reported task status: failed"),
-    ("Task status: incomplete", "", "reported task status: incomplete"),
-    ("Task status: succeeded", "400: unsupported reasoning_effort value: medium", "unsupported reasoning_effort"),
-    ("Evidence\n## **Task status: SUCCEEDED**", "", ""),
-])
-def test_builder_outcome_controls_verification_and_return(
-    tmp_path: Path, stub_script: Path, sessions_dir: Path,
-    answer: str, provider_error: str, expected: str,
-) -> None:
-    from orchestra.cli import _run_execution
-    from orchestra.config import load_orchestra_config
-    from orchestra.results import assemble_session, render_report_text
-    from orchestra.submit import Assignment, submit
-
-    config = load_orchestra_config(Path(__file__).resolve().parents[1])
-    roles = dict(config.catalog.roles)
-    roles["builder"] = replace(roles["builder"], parent_context=False, env={
-        "STUB_TEXT": answer, "STUB_ERROR": provider_error,
-    })
-    roles["verifier"] = replace(roles["verifier"], env={"STUB_TEXT": "Task status: succeeded"})
-    config = replace(
-        config, runtime=replace(config.runtime, state_dir=tmp_path),
-        catalog=replace(config.catalog, roles=roles),
-        harnesses={"pi": replace(config.harnesses["pi"], command=("python3", str(stub_script)))},
-    )
-    with JobQueue(tmp_path / "queue.db") as queue:
-        submission = submit(tmp_path, queue, config, "test:builder", [Assignment(goal="Build", role="builder")])
-        assert "Choose exactly one value" in submission.payloads[submission.jobs[0].job_id][0]
-        _run_execution(config, queue, submission.run_id, submission.jobs, submission.payloads)
-        report = assemble_session(queue, tmp_path, config.prompts, "test:builder", [submission.run_id])
-        statuses = [job.status for job in queue.list_jobs(submission.run_id)]
-        if expected:
-            assert statuses == ["failed", "skipped"]
-            assert report.category == "hard_failure"
-            assert report.hint == config.prompts["return_hint_hard_failure"]
-            assert expected in render_report_text(report)
-            assert len(list(sessions_dir.glob("*.jsonl"))) == 1
-        else:
-            assert statuses == ["succeeded", "succeeded"]
-            assert report.category == "all_succeeded"
-
-
 def test_budget_reason_persisted_before_dependent_without_cli_notes(
     tmp_path: Path, stub_script: Path, sessions_dir: Path
 ) -> None:
@@ -230,8 +159,7 @@ def test_budget_reason_persisted_before_dependent_without_cli_notes(
     """
     from orchestra.config import load_orchestra_config
     from orchestra.dispatcher import recorded_reasons, run
-    from orchestra.guidance import BUDGET_EXHAUSTED
-    from orchestra.results import assemble
+    from orchestra.guidance import BUDGET_EXHAUSTED, derive_return_category
     from orchestra.queue import JobQueue
     from orchestra.submit import Assignment, submit
 
@@ -262,7 +190,7 @@ def test_budget_reason_persisted_before_dependent_without_cli_notes(
         # guidance categorizes budget_exhausted without the CLI note pass.
         reasons = recorded_reasons(tmp_path, submission.run_id)
         assert BUDGET_TURN_REASON in reasons[builder.job_id]
-        assert assemble(queue, tmp_path, config.prompts, submission.run_id).category == BUDGET_EXHAUSTED
+        assert derive_return_category(queue, submission.run_id, reasons) == BUDGET_EXHAUSTED
 
 
 def test_success_path_and_output(stub_script: Path, sessions_dir: Path) -> None:
@@ -684,7 +612,7 @@ def test_hard_timeout_terminates_live_hanging_child_not_teardown(
         assert elapsed < 60
         assert queue.get_job(job_id).status == "failed"
         reason = recorded_reasons(tmp_path, submission.run_id)[job_id]
-        assert reason == "failed: hard timeout"
+        assert reason == "failed: terminated (hard timeout or cancellation)"
 
 
 # --- Unexpected process exit vs Orchestra-requested termination -------------

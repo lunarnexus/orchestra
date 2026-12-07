@@ -36,7 +36,6 @@ from orchestra.artifacts import Task, append, render_reference, scoped_path
 from orchestra.config import AgentCatalog, OrchestraConfig, RoleConfig
 from orchestra.dispatch_guard import orchestra_can_dispatch
 from orchestra.queue import Job, JobQueue, JobSpec, QueueError, run_id_of
-from orchestra.task_status import TASK_STATUS_PROMPT
 
 CONTEXT_SUFFIX: Final[str] = ".parent-context"
 
@@ -105,7 +104,7 @@ def _assemble_prompt(
         sections.append("\n".join(render_reference(path) for path in references))
     if skills:
         sections.append("Skills: " + ", ".join(skills))
-    sections.extend((dispatch_hint, TASK_STATUS_PROMPT))
+    sections.append(dispatch_hint)
     return "\n\n".join(sections)
 
 

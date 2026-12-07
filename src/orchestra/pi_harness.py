@@ -120,10 +120,6 @@ class PiHarness:
         self._shell = ShellHarness()
         self._notes: dict[str, JobExecutionNote] = {}
 
-    @property
-    def agent_job_ids(self) -> frozenset[str]:
-        return frozenset(self._plans)
-
     def note_for(self, job_id: str) -> JobExecutionNote:
         return self._notes.setdefault(job_id, JobExecutionNote())
 
@@ -234,7 +230,6 @@ class PiHarness:
         child_exited = False
         prompt_error: str | None = None
         last_text: str | None = None
-        final_assistant: dict[str, object] | None = None
         soft_deadline = (
             time.monotonic() + budgets.soft_timeout
             if budgets.soft_timeout is not None
@@ -264,14 +259,9 @@ class PiHarness:
                     continue
                 if event.get("type") == "response":
                     if event.get("id") == "prompt-1":
-                        accepted = event.get("success") is True
-                        data = event.get("data")
+                        accepted = bool(event.get("success"))
                         if not accepted:
                             prompt_error = str(event.get("error", "prompt rejected"))
-                            break
-                        if isinstance(data, dict) and data.get("disposition") == "handled":
-                            prompt_error = "Pi handled the prompt without starting the assignment"
-                            break
                     elif event.get("id") == _SESSION_IDENTITY_REQ_ID:
                         # Correlated native-identity reply; report it once. A
                         # missing/malformed reply or a false ``success`` is
@@ -294,11 +284,7 @@ class PiHarness:
                         data = event.get("data")
                         if isinstance(data, dict):
                             last_text = data.get("text")
-                elif event.get("type") == "message_end":
-                    message = event.get("message")
-                    if isinstance(message, dict) and message.get("role") == "assistant":
-                        final_assistant = message
-                elif event.get("type") in ("message", "message_start"):
+                elif event.get("type") == "message":
                     message = event.get("message")
                     if (
                         isinstance(message, dict)
@@ -315,13 +301,9 @@ class PiHarness:
                     aborted = bool(event.get("aborted"))
                     break
         finally:
-            if final_assistant is None and not child_exited:
-                self._send(process, {"id": "text-1", "type": "get_last_assistant_text"})
+            self._send(process, {"id": "text-1", "type": "get_last_assistant_text"})
             deadline = time.monotonic() + 5.0
-            while (
-                final_assistant is None and not child_exited
-                and time.monotonic() < deadline and last_text is None
-            ):
+            while time.monotonic() < deadline and last_text is None:
                 try:
                     item = lines.get(timeout=0.2)
                 except queue_mod.Empty:
@@ -344,13 +326,6 @@ class PiHarness:
 
         finished_at = time.time()
         output = last_text if isinstance(last_text, str) else ""
-        if final_assistant is not None:
-            content = final_assistant.get("content")
-            output = "".join(
-                block["text"] for block in content
-                if isinstance(block, dict) and block.get("type") == "text"
-                and isinstance(block.get("text"), str)
-            ).strip() if isinstance(content, list) else ""
         error = _filter_stderr(stderr_chunks)
         note = rpc_handle.note
         exit_status: int | None = None
@@ -367,23 +342,7 @@ class PiHarness:
         transcript = _find_transcript(session_id)
         if transcript is not None:
             note.transcript = str(transcript)
-        stop_reason = final_assistant.get("stopReason") if final_assistant is not None else None
-        diagnostic = final_assistant.get("errorMessage") if final_assistant is not None else None
-        success = (
-            settled and accepted and not aborted and not rpc_handle.wrapped_up
-            and not rpc_handle.terminated and stop_reason == "stop"
-            and isinstance(final_assistant.get("content") if final_assistant else None, list)
-        )
-        if not success and note.reason is None:
-            if isinstance(diagnostic, str) and diagnostic.strip():
-                note.reason = f"Pi execution error: {diagnostic}"
-            elif aborted:
-                note.reason = "Pi aborted execution"
-            elif settled and not rpc_handle.terminated:
-                note.reason = (
-                    f"Pi ended without successful assistant completion (stop reason: {stop_reason})"
-                    if stop_reason is not None else "Pi settled without a terminal assistant outcome"
-                )
+        success = settled and accepted and not aborted and not rpc_handle.wrapped_up
         return Outcome(
             success=success,
             exit_status=exit_status,
@@ -394,10 +353,6 @@ class PiHarness:
             terminated=rpc_handle.terminated and not settled,
             transcript=str(transcript) if transcript is not None else None,
             reason=note.reason,
-            failure_category=(
-                "budget_exhausted" if rpc_handle.wrapped_up else
-                "cancelled_by_request" if note.reason == "cancelled by request" else None
-            ),
         )
 
     def _send_wrap_up(self, handle: _PiRpcHandle, reason: str) -> None:

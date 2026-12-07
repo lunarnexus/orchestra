@@ -17,7 +17,7 @@ roles:
       Answer the assignment directly and concisely. Return only the requested
       result, with no extra commentary or unrequested detail.
     harness_config: pi
-    model: "vllm/LOADED:high"
+    model: "vllm/LOADED"
     env:
       HINDSIGHT4PI_AUTO_RETAIN: '0'
       HINDSIGHT4PI_AUTO_RECALL: '0'
@@ -30,7 +30,7 @@ roles:
       Report security findings only. For each, give the location, the risk, and
       the supporting evidence; omit anything that is not a finding.
     harness_config: pi
-    model: "vllm/LOADED:high"
+    model: "vllm/LOADED"
     env:
       HINDSIGHT4PI_AUTO_RETAIN: '0'
       HINDSIGHT4PI_AUTO_RECALL: '0'
@@ -43,7 +43,7 @@ roles:
       Implement only the assigned scope. Return a short list of the concrete
       changes made and the checks you ran; do not re-test work already proven.
     harness_config: pi
-    model: "vllm/LOADED:high"
+    model: "vllm/LOADED"
     env:
       HINDSIGHT4PI_AUTO_RETAIN: '0'
       HINDSIGHT4PI_AUTO_RECALL: '0'
@@ -67,7 +67,7 @@ roles:
       call a broken script a product defect. Return a clear pass/fail verdict
       with concise evidence.
     harness_config: pi
-    model: "vllm/LOADED:high"
+    model: "vllm/LOADED"
     env:
       HINDSIGHT4PI_AUTO_RETAIN: '0'
       HINDSIGHT4PI_AUTO_RECALL: '0'
@@ -82,7 +82,7 @@ roles:
       improvements or proposals that expand scope. A finding or suggestion does
       not authorize additional work.
     harness_config: pi
-    model: "vllm/LOADED:high"
+    model: "vllm/LOADED"
     env:
       HINDSIGHT4PI_AUTO_RETAIN: '0'
       HINDSIGHT4PI_AUTO_RECALL: '0'
@@ -107,7 +107,7 @@ roles:
       Return concise findings, each backed by the evidence and sources that
       support it.
     harness_config: pi
-    model: "vllm/LOADED:high"
+    model: "vllm/LOADED"
     env:
       HINDSIGHT4PI_AUTO_RETAIN: '0'
       HINDSIGHT4PI_AUTO_RECALL: '0'

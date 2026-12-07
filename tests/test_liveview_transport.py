@@ -97,8 +97,6 @@ for line in sys.stdin:
         send({"id": obj.get("id"), "type": "response", "success": True})
         send({"type": "message", "message": {"role": "assistant"}})
         prompted = True
-        send({"type": "message_end", "message": {"role": "assistant", "stopReason": "stop",
-              "content": [{"type": "text", "text": text}]}})
         if settle_mode == "on_prompt":
             send({"type": "agent_settled"})
     elif kind == "get_state":

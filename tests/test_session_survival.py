@@ -56,8 +56,6 @@ def _config_dir(tmp_path: Path) -> Path:
         "    if m.get('type')=='prompt':\n"
         "        time.sleep(delay)\n"
         "        sys.stdout.write(json.dumps({'id':'prompt-1','type':'response','success':True})+chr(10))\n"
-        "        print(json.dumps({'type':'message_end','message':{'role':'assistant','stopReason':'stop',"
-        "'content':[{'type':'text','text':'survived'+chr(10)+'Task status: succeeded'}]}}))\n"
         "        sys.stdout.write(json.dumps({'type':'agent_settled','aborted':False})+chr(10))\n"
         "        sys.stdout.flush()\n"
         "    elif m.get('type')=='get_last_assistant_text':\n"

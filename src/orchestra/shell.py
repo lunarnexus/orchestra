@@ -111,10 +111,7 @@ class ShellHarness:
             finished_at=finished_at,
             terminated=terminated,
             transcript=None,
-            reason=shell_handle.stop_reason or ("hard timeout" if terminated else None),
-            failure_category=(
-                "cancelled_by_request" if shell_handle.stop_reason == "cancelled by request" else None
-            ),
+            reason=shell_handle.stop_reason,
         )
 
     def new_handle(self) -> Handle:

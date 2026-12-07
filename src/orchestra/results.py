@@ -20,7 +20,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from orchestra.artifacts import Response, Task, recall
-from orchestra.dispatcher import resolve_answer
+from orchestra.dispatcher import recorded_reasons, resolve_answer
 from orchestra.guidance import (
     SUCCESS_VERDICTS,
     VERIFIER_ROLE,
@@ -130,7 +130,7 @@ def assemble(
     }
 
     category = derive_return_category(
-        queue, run_id, _failure_categories(responses)
+        queue, run_id, recorded_reasons(state_dir, run_id)
     )
 
     blocks = tuple(
@@ -209,7 +209,7 @@ def assemble_session(
         )
 
     blocks: list[JobReturn] = []
-    categories: dict[str, str] = {}
+    reasons: dict[str, str] = {}
     combined_jobs: list[Job] = []
     for run_id in unique_ids:
         try:
@@ -229,13 +229,13 @@ def assemble_session(
             if isinstance(record, Task)
         }
         combined_jobs.extend(jobs)
-        categories.update(_failure_categories(responses))
+        reasons.update(recorded_reasons(state_dir, run_id))
         blocks.extend(
             _job_return(job, responses, tasks, len(blocks) + 1, state_dir, run_id)
             for job in jobs
         )
 
-    category = categorize(combined_jobs, categories)
+    category = categorize(combined_jobs, reasons)
 
     # Semantic override for session assembly: same as assemble.
     if category == "all_succeeded":
@@ -284,8 +284,6 @@ def render_report_text(session_return: SessionReturn) -> str:
                 lines.append(f"      [reported verdict: {verdict}]")
         for body_line in job.summary.splitlines() or [""]:
             lines.append(f"      {body_line}")
-        if job.status == "failed" and job.artifact_paths:
-            lines.append(f"      Evidence: {job.artifact_paths[0]}")
     lines.append("")
     lines.append(session_return.hint)
     lines.append("")
@@ -312,13 +310,6 @@ def reports_failure(state_dir: Path | str, run_id: str, job: Job) -> bool:
         if isinstance(record, Response) and record.job_id == job.job_id:
             return is_semantic_failure(resolve_answer(state_dir, run_id, record))
     return False
-
-
-def _failure_categories(responses: Mapping[str, Response]) -> dict[str, str]:
-    return {
-        job_id: record.failure_category for job_id, record in responses.items()
-        if record.failure_category is not None
-    }
 
 
 def _job_return(

@@ -61,8 +61,6 @@ class Outcome:
     terminated: bool = False
     transcript: str | None = None
     reason: str | None = None
-    # Machine-readable cause when it selects specialized return guidance.
-    failure_category: str | None = None
 
 
 @runtime_checkable

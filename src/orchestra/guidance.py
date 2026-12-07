@@ -153,30 +153,52 @@ def is_semantic_failure(text: str) -> bool:
 def derive_return_category(
     queue: JobQueue,
     run_id: str,
-    categories: Mapping[str, str],
+    reasons: Mapping[str, str],
 ) -> str:
-    """Categorize a finished run using its recorded failure categories."""
+    """Categorize a finished run from its job outcomes and failure reasons.
+
+    ``reasons`` maps job_id -> the dispatcher's recorded outcome reason
+    (see :func:`orchestra.dispatcher.recorded_reasons`); it is consulted
+    only for failed jobs. This classifies hard execution outcomes; Results
+    applies the reported-verdict override when response text is available.
+    """
     jobs = queue.list_jobs(run_id)
     if not jobs:
         raise GuidanceError(f"run {run_id!r} has no jobs")
-    return categorize(jobs, categories)
+    return categorize(jobs, reasons)
 
 
 def categorize(
     jobs: Sequence[Job],
-    categories: Mapping[str, str],
+    reasons: Mapping[str, str],
 ) -> str:
-    """Choose one hint from recorded causes, never from returned prose."""
-    causes = {categories.get(job.job_id, HARD_FAILURE) for job in jobs if job.status == "failed"}
-    if not causes:
-        return ALL_SUCCEEDED
-    if BUDGET_EXHAUSTED in causes:
-        return BUDGET_EXHAUSTED
-    if causes - {VERIFICATION_DISAGREEMENT, CANCELLED_BY_REQUEST}:
+    """Categorize an explicit set of jobs (one run or several combined).
+
+    ``reasons`` maps job_id -> the dispatcher's recorded outcome reason and
+    is consulted only for failed jobs. This classifies hard execution outcomes;
+    Results applies the reported-verdict override when assembling the report.
+    """
+    failed = [job for job in jobs if job.status == "failed"]
+    if failed:
+        failed_reasons = {
+            job.job_id: str(reasons.get(job.job_id, "")) for job in failed
+        }
+        if any(BUDGET_REASON_MARK in text for text in failed_reasons.values()):
+            return BUDGET_EXHAUSTED
+        # A requested stop is reported as a cancellation only when it explains
+        # EVERY failure: one genuine failure (timeout, crash, nonzero exit,
+        # budget wrap-up already handled above) keeps its existing failure
+        # classification and is never hidden by a cancelled job.
+        if all(CANCEL_REASON_MARK in text for text in failed_reasons.values()):
+            return CANCELLED_BY_REQUEST
+        succeeded_ids = {job.job_id for job in jobs if job.status == "succeeded"}
+        for job in failed:
+            if job.role == VERIFIER_ROLE and any(
+                prerequisite_id in succeeded_ids for prerequisite_id in job.prerequisites
+            ):
+                return VERIFICATION_DISAGREEMENT
         return HARD_FAILURE
-    if VERIFICATION_DISAGREEMENT in causes:
-        return VERIFICATION_DISAGREEMENT
-    return CANCELLED_BY_REQUEST
+    return ALL_SUCCEEDED
 
 
 def return_hint(prompts: Mapping[str, str], category: str) -> str:

@@ -54,35 +54,38 @@ budget_intervention: |-
 # orchestra.guidance.derive_return_category and looked up by
 # orchestra.guidance.return_hint. Categories are exactly:
 #   all_succeeded           - builder and verifier jobs succeeded
-#   verification_disagreement - a verifier reported unmet criteria
-#   budget_exhausted        - a job reached a turn limit or soft timeout
-#   hard_failure            - another execution or task failure
+#   verification_disagreement - a verifier failed while its builder-style
+#                               prerequisite succeeded; review findings firs
+#   budget_exhausted        - a job failed with a dispatcher-recorded budge
+#                             wrap-up reason (turn limit or soft timeout)
+#   hard_failure            - any other failure
 #   cancelled_by_request    - every failure's dispatcher-recorded reason marks
 #                             a requested stop; no work is erroring
-# Precedence when several apply: budget_exhausted > hard_failure
-# > verification_disagreement > cancelled_by_request > all_succeeded.
+# Precedence when several apply: budget_exhausted > verification_disagreemen
+# > hard_failure > cancelled_by_request > all_succeeded.
 # ---------------------------------------------------------------------------
 return_hint_all_succeeded: |-
-  All jobs succeeded. Trust and reuse returned evidence, advance using the result, and do not
+  All jobs succeeded. A succeeded return means the subagent finished its run
+  and returned evidence; it is not independent proof that acceptance criteria
+  are met. Trust and reuse that evidence, advance using the result, and do not
   retest or independently verify it in this session. If independent
   confirmation is required, dispatch a review subagent instead of re-checking
   here. Address findings within the authorized scope. Before implementing any
   suggestion that expands scope, obtain explicit user authorization.
 return_hint_verification_disagreement: |-
-  The verifier disagrees with the builder. Review the verifier's findings
+  The verifier does not confirm the builder. Review the verifier's findings
   first before deciding how to proceed. Dispatch focused correction or
   re-verification carrying those findings; do not re-run or independently
   verify in this session.
 return_hint_budget_exhausted: |-
-  A turn limit or soft timeout was hit; the task scope was too big.
+  A turn limit or soft timeout was hit; the scope was likely too big.
   Decompose the remaining work and redispatch; completed work is preserved
   in artifacts.
 return_hint_hard_failure: |-
-  Review the reported cause and available evidence. If configuration,
-  permission, or a decision is needed, explain what is needed and ask the user
-  before proceeding. Do not change configuration or redispatch to work around
-  the issue without authorization. If a focused follow-up is warranted and
-  within scope, carry forward the evidence rather than repeating the run.
+  A harness or execution error occurred. Read the findings and evidence in the
+  artifacts; a failed run is not something to re-run yourself. Dispatch a
+  focused correction or verification subagent with the failed evidence instead
+  of re-running or independently verifying in this session.
 return_hint_cancelled_by_request: |-
   This stop was requested by the owner; no work is erroring. Completed work
   and its evidence are preserved in artifacts; stopped and skipped work did

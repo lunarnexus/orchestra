@@ -169,11 +169,7 @@ readline.createInterface({ input: process.stdin }).on('line', (line) => {
     if (entry && entry.hold) return;
     setTimeout(() => {
       if (entry && entry.fail) send({ id: 'prompt-1', type: 'response', success: false, error: 'fake failure' });
-      else {
-        send({ id: 'prompt-1', type: 'response', success: true });
-        const text = ((entry && entry.text) || 'unscripted answer') + '\\nTask status: succeeded';
-        send({ type: 'message_end', message: { role: 'assistant', stopReason: 'stop', content: [{ type: 'text', text }] } });
-      }
+      else send({ id: 'prompt-1', type: 'response', success: true });
       send({ type: 'agent_settled', aborted: false });
     }, (entry && entry.delayMs) || 0);
   } else if (msg.type === 'get_last_assistant_text') {

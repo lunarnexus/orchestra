@@ -153,15 +153,6 @@ CREATE INDEX IF NOT EXISTS jobs_run_sequence ON jobs (run_id, sequence);
 """
 
 
-# Pi's --model suffix is a launch option, not a model concurrency identity.
-_THINKING_LEVELS = frozenset({"off", "minimal", "low", "medium", "high", "xhigh", "max"})
-
-
-def _model_pool(model: str) -> str:
-    name, _, suffix = model.rpartition(":")
-    return name if name and suffix in _THINKING_LEVELS else model
-
-
 def _now() -> str:
     return datetime.now(UTC).isoformat()
 
@@ -407,9 +398,10 @@ class JobQueue:
                 return None
             if self._running_count(parent_session=job.parent_session) >= per_session_limit:
                 continue
-            pool = _model_pool(job.model)
-            model_limit = limits.get(pool)
-            if model_limit is not None and self._running_count(model=pool) >= model_limit:
+            model_limit = limits.get(job.model)
+            if model_limit is not None and self._running_count(
+                model=job.model
+            ) >= model_limit:
                 continue
             self._conn.execute(
                 "UPDATE jobs SET status = 'running', started_at = ?,"
@@ -547,8 +539,8 @@ class JobQueue:
             query += " AND parent_session = ?"
             params.append(parent_session)
         if model is not None:
-            models = self._conn.execute(query.replace("COUNT(*)", "model", 1), params)
-            return sum(_model_pool(row[0]) == model for row in models)
+            query += " AND model = ?"
+            params.append(model)
         return int(self._conn.execute(query, params).fetchone()[0])
 
     def _ready_pending_jobs(

@@ -170,7 +170,7 @@ def test_full_success_journey(queue: JobQueue, config: OrchestraConfig, tmp_path
         assert Path(path).exists()
 
 
-def test_failed_verifier_command_is_execution_failure(queue: JobQueue, config: OrchestraConfig, tmp_path: Path) -> None:
+def test_verifier_disagreement(queue: JobQueue, config: OrchestraConfig, tmp_path: Path) -> None:
     state_dir = tmp_path / "state"
     run_id = _submit_and_run(
         queue,
@@ -182,8 +182,8 @@ def test_failed_verifier_command_is_execution_failure(queue: JobQueue, config: O
 
     result = assemble(queue, state_dir, config.prompts, run_id)
 
-    assert result.category == "hard_failure"
-    assert result.hint == config.prompts["return_hint_hard_failure"]
+    assert result.category == "verification_disagreement"
+    assert result.hint == "disagree"
     by_role = {job.role: job for job in result.jobs}
     assert by_role["builder"].summary == "succeeded"
     assert by_role["builder"].status == "succeeded"
@@ -203,9 +203,7 @@ def test_budget_exhausted_preserves_child_response(
     )
     child_text = "failed: budget wrap-up (turn limit reached)"
     job_id = queue.list_jobs(run_id)[0].job_id
-    append(state_dir, run_id, Response(
-        job_id=job_id, timestamp="t", response=child_text, failure_category="budget_exhausted",
-    ))
+    append(state_dir, run_id, Response(job_id=job_id, timestamp="t", response=child_text))
 
     result = assemble(queue, state_dir, config.prompts, run_id)
 

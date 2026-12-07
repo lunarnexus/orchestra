@@ -172,28 +172,6 @@ def test_model_limit_blocks_claims(tmp_path: Path) -> None:
     queue.close()
 
 
-@pytest.mark.parametrize("first_model, second_model", [
-    ("vllm/LOADED:high", "vllm/LOADED"),
-    ("vllm/LOADED", "vllm/LOADED:low"),
-    ("vllm/LOADED:high", "vllm/LOADED:low"),
-])
-def test_thinking_levels_share_model_limit(tmp_path: Path, first_model: str, second_model: str) -> None:
-    with make_queue(tmp_path) as queue:
-        first = add(queue, model=first_model)
-        second = add(queue, model=second_model)
-        other = add(queue, model="vllm/LOADED:custom")
-        limits = {"vllm/LOADED": 1}
-
-        def claim():
-            return queue.claim_next(global_limit=5, per_session_limit=5, model_limits=limits)
-
-        assert claim().job_id == first.job_id
-        assert claim().job_id == other.job_id
-        assert claim() is None
-        queue.complete_job(first.job_id, "succeeded")
-        assert claim().job_id == second.job_id
-
-
 def test_model_limit_stricter_than_global(tmp_path: Path) -> None:
     queue = make_queue(tmp_path)
     for i in range(3):
