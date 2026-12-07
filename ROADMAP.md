@@ -30,6 +30,19 @@ Future work only. Completed items belong in `CHANGELOG.md`.
 
 ### Wishlist
 
+- [ ] **Git hooks:** configurable pre-commit/pre-merge hooks (e.g. fast
+      checks or lint on agent output before it lands). Explore as a
+      convenience layer alongside the `pre_merge` gate, not as a security
+      boundary (agents can bypass or edit hooks; hooks live in the shared
+      `.git` dir and affect the user's own checkout).
+- [ ] **Git worktree isolation:** per-dispatch temporary branch + worktree
+      so parallel subagents edit the same repo without interference, with
+      automatic verify → merge → cleanup and one-attempt auto conflict
+      resolution. Design agreed in principle; see
+      `docs/roadmap-git-worktrees.md` for the full proposal. Open decision:
+      whether core auto-dispatches the conflict resolver or the orchestrator
+      dispatches it.
+
 - [ ] **Review operation:** `/orch review` submits a configured review job or sequence through the normal core submission process; plugins expose the native control.
 - [ ] **Role-setting controls:** `/orch roles ROLE SETTING VALUE` updates supported role settings. Core owns validation and persistence; plugins collect inputs and display results. Existing read-only role listing remains available.
 - [ ] **Configuration controls:** `/orch config [KEY] [VALUE]` shows or updates supported runtime settings. Core owns configuration access, validation, and persistence; plugins expose native controls.
