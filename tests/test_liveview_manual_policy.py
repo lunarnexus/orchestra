@@ -330,7 +330,7 @@ def test_manual_completed_known_job_gets_footer_and_never_closes(
 
     job = h.add_job()
     if outcome == "cancelled":
-        record_response(h.config.runtime.state_dir, RUN, job, CANCEL_REASON_MARK, "")
+        record_response(h.config.runtime.state_dir, RUN, job, CANCEL_REASON_MARK, "", failure_category="cancelled_by_request")
     h.finish(job, "succeeded" if outcome == "succeeded" else "failed")
 
     reply = h.request_manual_view(job)  # manual open of the COMPLETED known job

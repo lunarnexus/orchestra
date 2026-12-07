@@ -1065,7 +1065,7 @@ def test_connected_terminal_publishes_display_status(
     assert initial["role"] == "builder"
     assert initial["status"] == "following"
     if outcome == "cancelled":
-        record_response(h.config.runtime.state_dir, RUN, job, CANCEL_REASON_MARK, "")
+        record_response(h.config.runtime.state_dir, RUN, job, CANCEL_REASON_MARK, "", failure_category="cancelled_by_request")
     h.finish(job, "succeeded" if outcome == "succeeded" else "failed")
     assert json.loads(path.read_text())["status"] == outcome
     assert h.presentation.closed == []
@@ -1090,7 +1090,7 @@ def _cancel_sibling(h: Harness, job_id: str) -> None:
     """
     from orchestra.guidance import CANCEL_REASON_MARK
 
-    record_response(h.config.runtime.state_dir, RUN, job_id, CANCEL_REASON_MARK, "")
+    record_response(h.config.runtime.state_dir, RUN, job_id, CANCEL_REASON_MARK, "", failure_category="cancelled_by_request")
 
 
 @pytest.mark.parametrize("autoclose_error", [False, True])

@@ -19,7 +19,7 @@ TASK_FIELDS: Final[frozenset[str]] = frozenset(
     {"record_type", "job_id", "timestamp", "prompt", "role", "parent_context", "inputs"}
 )
 RESPONSE_FIELDS: Final[frozenset[str]] = frozenset(
-    {"record_type", "job_id", "timestamp", "response", "transcript"}
+    {"record_type", "job_id", "timestamp", "response", "transcript", "failure_category"}
 )
 REQUIRED: Final[dict[str, frozenset[str]]] = {
     "task": frozenset({"record_type", "job_id", "timestamp", "prompt", "role"}),
@@ -58,6 +58,7 @@ class Response:
     timestamp: str
     response: str
     transcript: str | None = None
+    failure_category: str | None = None
 
     record_type: ClassVar[str] = "response"
 
@@ -107,6 +108,7 @@ def _to_dataclass(data: dict[str, Any]) -> Record:
         timestamp=data["timestamp"],
         response=data["response"],
         transcript=data.get("transcript"),
+        failure_category=data.get("failure_category"),
     )
 
 
@@ -134,6 +136,8 @@ def _to_dict(record: Record) -> dict[str, Any]:
     }
     if record.transcript is not None:
         data["transcript"] = record.transcript
+    if record.failure_category is not None:
+        data["failure_category"] = record.failure_category
     return data
 
 

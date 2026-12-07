@@ -55,10 +55,9 @@ from pathlib import Path
 from typing import Any
 
 from orchestra import reconcile, results
-from orchestra.artifacts import ArtifactsError
+from orchestra.artifacts import ArtifactsError, Response, recall
 from orchestra.config import OrchestraConfig
-from orchestra.dispatcher import recorded_reasons
-from orchestra.guidance import CANCEL_REASON_MARK
+from orchestra.guidance import CANCELLED_BY_REQUEST
 from orchestra.queue import JobQueue, QueueError
 from orchestra.status import render_running_meter, render_status, running_role_counts
 from orchestra.status import status as status_query
@@ -849,11 +848,12 @@ class SessionRuntime:
         if status == "failed":
             job = self._queue.get_job(job_id)
             try:
-                reason = recorded_reasons(self._state_dir, job.run_id).get(job_id, "")
+                records = recall(self._state_dir, job.run_id, job_id)
             except ArtifactsError:
                 return status  # no cancellation evidence: preserve the authoritative failure
-            if CANCEL_REASON_MARK in reason:
-                return "cancelled"
+            for record in reversed(records):
+                if isinstance(record, Response):
+                    return "cancelled" if record.failure_category == CANCELLED_BY_REQUEST else status
         return status
 
     def _run_failed(self, snap: Any, run_id: str) -> bool:
