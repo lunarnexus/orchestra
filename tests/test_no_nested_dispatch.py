@@ -253,6 +253,8 @@ for line in sys.stdin:
     if kind == "prompt":
         send({"id": obj.get("id"), "type": "response", "success": True})
         send({"type": "message", "message": {"role": "assistant"}})
+        send({"type": "message_end", "message": {"role": "assistant", "stopReason": "stop",
+              "content": [{"type": "text", "text": observed + "\nTask status: succeeded"}]}})
         send({"type": "agent_settled"})
     elif kind == "get_last_assistant_text":
         send({"type": "response", "command": "get_last_assistant_text",
@@ -306,7 +308,7 @@ def test_launched_child_carries_marker_over_role_env(
     assert outcome.success
     # The launched child's ACTUAL environment carried the reserved marker.
     assert sentinel.read_text(encoding="utf-8") == "1"
-    assert outcome.output == "1"
+    assert outcome.output == "1\nTask status: succeeded"
     # The parent's environment is untouched by the harness.
     assert os.environ.get(ORCHESTRA_DISPATCH_BUDGET_ENV) is None
 

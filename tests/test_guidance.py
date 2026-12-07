@@ -13,9 +13,7 @@ from orchestra.dispatcher import recorded_reasons, run
 from orchestra.guidance import (
     ALL_SUCCEEDED,
     BUDGET_EXHAUSTED,
-    BUDGET_REASON_MARK,
     BUILDER_ROLE,
-    CANCEL_REASON_MARK,
     CANCELLED_BY_REQUEST,
     HARD_FAILURE,
     VERIFICATION_DISAGREEMENT,
@@ -174,7 +172,7 @@ def test_hard_failure_on_builder_failure(queue: JobQueue) -> None:
     assert derive_return_category(queue, run_id, {}) == HARD_FAILURE
 
 
-def test_verification_disagreement(queue: JobQueue) -> None:
+def test_verifier_execution_error_is_not_disagreement(queue: JobQueue) -> None:
     run_id = "r4"
     builder = _add(queue, run_id, BUILDER_ROLE)
     verifier = _add(queue, run_id, VERIFIER_ROLE, prerequisites=(builder,))
@@ -182,7 +180,8 @@ def test_verification_disagreement(queue: JobQueue) -> None:
     queue.complete_job(builder, "succeeded")
     queue.claim_next(global_limit=4, per_session_limit=4)
     queue.complete_job(verifier, "failed")
-    assert derive_return_category(queue, run_id, {}) == VERIFICATION_DISAGREEMENT
+    assert derive_return_category(queue, run_id, {}) == HARD_FAILURE
+    assert derive_return_category(queue, run_id, {verifier: VERIFICATION_DISAGREEMENT}) == VERIFICATION_DISAGREEMENT
 
 
 def test_verifier_failure_without_succeeded_prerequisite_is_hard(queue: JobQueue) -> None:
@@ -198,7 +197,7 @@ def test_budget_exhausted_by_recorded_reason(queue: JobQueue) -> None:
     job_id = _add(queue, run_id, BUILDER_ROLE)
     queue.claim_next(global_limit=4, per_session_limit=4)
     queue.complete_job(job_id, "failed")
-    reasons = {job_id: f"failed: {BUDGET_REASON_MARK} (turn limit)"}
+    reasons = {job_id: BUDGET_EXHAUSTED}
     assert derive_return_category(queue, run_id, reasons) == BUDGET_EXHAUSTED
 
 
@@ -209,7 +208,7 @@ def test_budget_exhausted_wins_over_other_failure(queue: JobQueue) -> None:
     for job_id in (other, budget):
         queue.claim_next(global_limit=4, per_session_limit=4)
         queue.complete_job(job_id, "failed")
-    reasons = {budget: f"failed: {BUDGET_REASON_MARK}", other: "failed: exit status 1"}
+    reasons = {budget: BUDGET_EXHAUSTED, other: HARD_FAILURE}
     # Documented precedence: budget_exhausted > hard_failure.
     assert derive_return_category(queue, run_id, reasons) == BUDGET_EXHAUSTED
 
@@ -220,7 +219,7 @@ def test_cancelled_by_request_when_every_failure_carries_stop_mark(queue: JobQue
     job_id = _add(queue, run_id, BUILDER_ROLE)
     queue.claim_next(global_limit=4, per_session_limit=4)
     queue.complete_job(job_id, "failed")
-    reasons = {job_id: f"failed: {CANCEL_REASON_MARK}"}
+    reasons = {job_id: CANCELLED_BY_REQUEST}
     assert derive_return_category(queue, run_id, reasons) == CANCELLED_BY_REQUEST
 
 
@@ -237,7 +236,7 @@ def test_cancelled_verifier_after_successful_builder_is_cancellation(
     queue.complete_job(builder, "succeeded")
     queue.claim_next(global_limit=4, per_session_limit=4)
     queue.complete_job(verifier, "failed")
-    reasons = {verifier: f"failed: {CANCEL_REASON_MARK}"}
+    reasons = {verifier: CANCELLED_BY_REQUEST}
     assert derive_return_category(queue, run_id, reasons) == CANCELLED_BY_REQUEST
 
 
@@ -251,8 +250,8 @@ def test_budget_exhausted_wins_over_cancellation(queue: JobQueue) -> None:
         queue.claim_next(global_limit=4, per_session_limit=4)
         queue.complete_job(job_id, "failed")
     reasons = {
-        budget: f"failed: {BUDGET_REASON_MARK}",
-        stopped: f"failed: {CANCEL_REASON_MARK}",
+        budget: BUDGET_EXHAUSTED,
+        stopped: CANCELLED_BY_REQUEST,
     }
     assert derive_return_category(queue, run_id, reasons) == BUDGET_EXHAUSTED
 
@@ -267,8 +266,8 @@ def test_genuine_failure_plus_cancellation_stays_hard_failure(queue: JobQueue) -
         queue.claim_next(global_limit=4, per_session_limit=4)
         queue.complete_job(job_id, "failed")
     reasons = {
-        crashed: "failed: exit status 1",
-        stopped: f"failed: {CANCEL_REASON_MARK}",
+        crashed: HARD_FAILURE,
+        stopped: CANCELLED_BY_REQUEST,
     }
     assert derive_return_category(queue, run_id, reasons) == HARD_FAILURE
 
@@ -377,11 +376,11 @@ def test_integration_budget_wrap_up_reason_derives_budget_exhausted_hint(
         run_id = _dispatch(config, queue, ("false",))
         job_id = queue.list_jobs(run_id)[0].job_id
         # Simulate exactly what a budget-limited plugin records: the failed
-        # job's Response reason carries the budget wrap-up mark.
+        # job's Response records the budget category separately from its text.
         category = derive_return_category(
             queue,
             run_id,
-            {job_id: f"failed: {BUDGET_REASON_MARK} (soft timeout)"},
+            {job_id: BUDGET_EXHAUSTED},
         )
         assert category == BUDGET_EXHAUSTED
         assert return_hint(PROMPTS, category) == "budget hit"

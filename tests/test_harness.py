@@ -205,7 +205,7 @@ def test_terminate_does_not_overwrite_earlier_timeout_termination(
     outcome = results[0]
     assert outcome.terminated
     harness.terminate(handle, CANCEL_REASON_MARK)
-    assert outcome.reason is None
+    assert outcome.reason == "hard timeout"
 
 
 def test_command_not_found_is_loud(harness: ShellHarness) -> None:

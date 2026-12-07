@@ -37,6 +37,11 @@ Security invariants:
 Closing the connection stops only this observation loop and its timer. It never
 touches independently-launched execution, which keeps its own process group and
 outlives this connection.
+
+An explicit ``shutdown`` request is the ONE path that does stop this session's
+execution: it cancels the session's owned work and verifies the exit of its
+owned dispatchers and execution groups before replying. It is a requested
+cancellation, never a side effect of the connection ending.
 """
 
 from __future__ import annotations
@@ -55,11 +60,11 @@ from pathlib import Path
 from typing import Any
 
 from orchestra import reconcile, results
-from orchestra.artifacts import ArtifactsError
+from orchestra.artifacts import ArtifactsError, Response, recall
 from orchestra.config import OrchestraConfig
-from orchestra.dispatcher import recorded_reasons
-from orchestra.guidance import CANCEL_REASON_MARK
+from orchestra.guidance import CANCELLED_BY_REQUEST
 from orchestra.queue import JobQueue, QueueError
+from orchestra.shutdown import OwnedWorker
 from orchestra.status import render_running_meter, render_status, running_role_counts
 from orchestra.status import status as status_query
 from orchestra.submit import SubmitError
@@ -82,8 +87,11 @@ ACTIVE_WORK_INTERVAL = 10.0
 # action catalog. Execution (dispatch) launches independent workers.
 READ_OPERATIONS = frozenset({"snapshot", "status"})
 CONTROL_OPERATIONS = frozenset(
-    {"dispatch", "history", "stop", "roles", "help", "doctor", "initial-mode", "mode", "orchestrator-instructions", "liveview"}
+    {"dispatch", "history", "stop", "roles", "help", "doctor", "initial-mode", "mode", "orchestrator-instructions", "liveview", "shutdown"}
 )
+# Operations whose work performs a bounded wait that must never run under the
+# evaluation lock (see ``handle``).
+DEFERRED_OPERATIONS = frozenset({"liveview", "shutdown"})
 
 # Native context capture: the operation name the runtime asks the host to
 # perform, and how long an admission thread waits for the blocking native
@@ -95,6 +103,10 @@ NATIVE_CONTEXT_TIMEOUT = 120.0
 # touching the queue before giving up (bounded teardown; never waits on the
 # independent execution those threads launched, which is never joined).
 ADMISSION_JOIN_TIMEOUT = 10.0
+
+# Why a native capture stopped short: stated once so the refused admission, the
+# release of a parked one, and a launch fence all name the same real cause.
+SHUTDOWN_CAUSE = "the session is shutting down"
 
 
 def _default_liveview_factory(config: OrchestraConfig) -> Any:
@@ -300,6 +312,9 @@ class SessionRuntime:
         self._prompts = prompts
         self._send_fn = send
         self._mode = mode
+        # Set by an explicit shutdown: from then on this connection refuses new
+        # dispatch admission, so nothing is accepted while its work is cancelled.
+        self._shutting_down = False
         self._monotonic = monotonic
         self._interval = interval
         self._config = config
@@ -324,7 +339,8 @@ class SessionRuntime:
         self._ctx_seq = 0
         # References to launched execution workers so they are never GC'd while
         # running; workers outlive this connection (each in its own process group).
-        self._workers: list[subprocess.Popen[bytes]] = []
+        # Each entry carries the launch-time process identity shutdown verifies.
+        self._workers: list[OwnedWorker] = []
         # The connection's OWN admission threads (Submit + launch + ack + one
         # evaluation). ``close`` joins these so none touches the queue after
         # close returns. Tracked separately from observer threads because an
@@ -434,13 +450,14 @@ class SessionRuntime:
                 raise ProtocolError("frame must be a JSON object")
             kind = message.get("kind")
             if kind == KIND_REQUEST:
-                # A live-view open performs a bounded NATIVE wait (renderer probe
-                # plus a cmux open) under the coordinator's own ``_liveview_lock``.
-                # The evaluation lock must never be held across a native wait, so
-                # a live-view request is validated here and its native work runs
-                # after the lock is released below — keeping dispatch, report
-                # delivery, and status responsive to a slow or unavailable viewer.
-                deferred = self._liveview_request(message)
+                # Two operations perform a bounded wait that must never run under
+                # the evaluation lock: a live-view open (a native renderer probe
+                # plus a cmux open) and an explicit shutdown (it joins this
+                # connection's admission threads, which wake the same evaluator).
+                # Both are validated here and their work runs after the lock is
+                # released below — keeping dispatch, report delivery, and status
+                # responsive to a slow viewer or a teardown in progress.
+                deferred = self._deferred_request(message)
                 if deferred is None:
                     return self._handle_request(message)
             elif kind == KIND_HOST_EVENT:
@@ -451,23 +468,24 @@ class SessionRuntime:
                 return None
             else:
                 raise ProtocolError(f"unknown message kind {kind!r}")
-        # Out of the evaluation lock: run only the live-view native wait. It
-        # re-checks the closed state under ``_liveview_lock`` and keeps the same
-        # reply/error framing the in-lock control path would have produced.
-        req_id, arguments = deferred
-        return self._finish_liveview(req_id, arguments)
+        # Out of the evaluation lock: run only the deferred operation's bounded
+        # native work. It keeps the same reply/error framing the in-lock control
+        # path would have produced.
+        req_id, operation, arguments = deferred
+        return self._finish_deferred(req_id, operation, arguments)
 
-    def _liveview_request(
+    def _deferred_request(
         self, message: Mapping[str, Any]
-    ) -> tuple[Any, Mapping[str, Any]] | None:
-        """Identify a validated live-view request for deferred (off-lock) handling.
+    ) -> tuple[Any, str, Mapping[str, Any]] | None:
+        """Identify a validated deferred request for off-lock handling.
 
-        Returns ``(req_id, arguments)`` for a ``liveview`` request, or ``None``
-        for any other operation so the normal in-lock path handles it unchanged.
-        A malformed live-view frame raises the SAME ``ProtocolError`` the ordinary
-        request path would, so deferring the native wait never relaxes framing.
+        Returns ``(req_id, operation, arguments)`` for a deferred operation, or
+        ``None`` for any other operation so the normal in-lock path handles it
+        unchanged. A malformed frame raises the SAME ``ProtocolError`` the
+        ordinary request path would, so deferring never relaxes framing.
         """
-        if message.get("operation") != "liveview":
+        operation = message.get("operation")
+        if not isinstance(operation, str) or operation not in DEFERRED_OPERATIONS:
             return None
         req_id = message.get("id")
         if not isinstance(req_id, (str, int)):
@@ -475,12 +493,12 @@ class SessionRuntime:
         arguments = message.get("arguments", {})
         if not isinstance(arguments, dict):
             raise ProtocolError("request arguments must be an object")
-        return req_id, arguments
+        return req_id, str(operation), arguments
 
-    def _finish_liveview(
-        self, req_id: Any, arguments: Mapping[str, Any]
+    def _finish_deferred(
+        self, req_id: Any, operation: str, arguments: Mapping[str, Any]
     ) -> dict[str, Any] | None:
-        """Run the deferred live-view native open OUTSIDE the evaluation lock.
+        """Run one deferred operation OUTSIDE the evaluation lock.
 
         The reply/error framing matches ``_handle_control``: a genuine core error
         is relayed as an error reply (never a fake success), while the runtime-
@@ -488,6 +506,8 @@ class SessionRuntime:
         ``handle`` entry point would have raised it.
         """
         try:
+            if operation == "shutdown":
+                return self._reply(req_id, self._op_shutdown())
             return self._reply(req_id, self._op_liveview(arguments))
         except ConnectionClosed:
             raise
@@ -660,12 +680,64 @@ class SessionRuntime:
         mode = arguments.get("mode")
         if mode not in ("on", "off"):
             raise ValueError("mode must be 'on' or 'off'")
+        if mode == "on":
+            self._shutting_down = False
         self._mode = mode
         # A mode change must reach the live widget through the SAME evaluator so
         # the status frame's mode_text updates immediately (no separate render
         # path and no cached mode string).
         self.request_evaluation()
         return {"mode": mode, "text": f"Orchestra: {mode}\n"}
+
+    def _op_shutdown(self) -> dict[str, Any]:
+        """Explicitly shut this attachment down: cancel, terminate, then verify.
+
+        The session is the bound identity only — no argument can name another
+        session or another run. In-flight admissions are fenced and joined first
+        so the work they launch is captured, then the shared shutdown operation
+        cancels this session's owned jobs and verifies the exit of its owned
+        dispatchers and execution groups. Owned viewers close through the
+        coordinator, manual ones included (an explicit shutdown is not autoclose).
+
+        Any cleanup error is returned to the host.
+        """
+        from orchestra.shutdown import shutdown_session
+
+        with self._eval_lock:
+            self._mode = "off"
+            self._shutting_down = True
+            # The reader cannot receive native results while joining admissions.
+            self._release_native_waiters(SHUTDOWN_CAUSE)
+        stuck = self._join_admission_threads()
+        try:
+            shutdown_session(
+                self._queue, self._state_dir, self._parent_session,
+                workers=tuple(self._workers),
+            )
+        finally:
+            self._close_viewers()
+        if stuck:
+            raise RuntimeError("An in-flight dispatch did not stop")
+        return {"mode": "off", "text": "Orchestra: off — session shut down.\n"}
+
+    def _release_native_waiters(self, cause: str = "") -> None:
+        """Release every admission thread parked on a native context capture.
+
+        A released waiter finds no captured text and fails its submission loudly
+        (never a fake capture). ``cause`` names why the capture will not arrive,
+        so a shutdown cancellation is reported as the cancellation that caused
+        it instead of a native rejection.
+        """
+        for holder in list(self._pending_context.values()):
+            if cause:
+                holder["cause"] = cause
+            holder["event"].set()
+        self._pending_context.clear()
+
+    def _close_viewers(self) -> None:
+        with self._liveview_lock:
+            if self._liveview is not None:
+                self._liveview.close_all()
 
     def _op_orchestrator_instructions(self) -> dict[str, Any]:
         """Resolve orchestrator skills into an instructions string.
@@ -849,11 +921,12 @@ class SessionRuntime:
         if status == "failed":
             job = self._queue.get_job(job_id)
             try:
-                reason = recorded_reasons(self._state_dir, job.run_id).get(job_id, "")
+                records = recall(self._state_dir, job.run_id, job_id)
             except ArtifactsError:
                 return status  # no cancellation evidence: preserve the authoritative failure
-            if CANCEL_REASON_MARK in reason:
-                return "cancelled"
+            for record in reversed(records):
+                if isinstance(record, Response):
+                    return "cancelled" if record.failure_category == CANCELLED_BY_REQUEST else status
         return status
 
     def _run_failed(self, snap: Any, run_id: str) -> bool:
@@ -1210,6 +1283,12 @@ class SessionRuntime:
             return self._error(req_id, "dispatch additionalContext must be a string")
         if self._config is None:
             return self._error(req_id, "dispatch is not configured for this session runtime")
+        # An explicit shutdown refuses admission from its first step, so no new
+        # work is accepted while this session's owned work is being cancelled.
+        if self._shutting_down:
+            return self._error(
+                req_id, "dispatch is refused: this session is shutting down"
+            )
         if isinstance(additional_context, str) and additional_context.strip():
             goal = f"{goal}\n\nAdditional context:\n{additional_context}"
         request_id = str(req_id)
@@ -1261,6 +1340,23 @@ class SessionRuntime:
         # identity frame can auto-open a viewer titled with the human task rather
         # than any id; one entry covers the run's builder and automatic verifier.
         self._run_titles[submission.run_id] = _task_display_name(task_label, goal)
+        if self._shutting_down:
+            # Shutdown began while this admission was in flight (it was admitted
+            # before the fence, or its join outlived the bound). Its queued work
+            # is already terminal and no dispatcher of this connection will ever
+            # claim it, so launching now would start work AFTER the sweep with no
+            # one left to cancel it. Refuse the launch and fail the durable rows
+            # with the cause, exactly as a launch failure does.
+            refusal = RuntimeError(f"dispatch refused: {SHUTDOWN_CAUSE}")
+            self._record_launch_failure(
+                submission,
+                f"failed: {refusal}",
+                failure_category=CANCELLED_BY_REQUEST,
+            )
+            self._emit(self._error(req_id, str(refusal)))
+            self._queue.finish_submission(self._parent_session, request_id)
+            self.request_evaluation()
+            return
         launch_error: Exception | None = None
         try:
             self._launch_worker(submission)
@@ -1268,7 +1364,9 @@ class SessionRuntime:
             launch_error = exc
             # Jobs are durable but no dispatcher will ever claim them: fail them
             # authoritatively and record a real Response with the launch cause.
-            self._record_launch_failure(submission, exc)
+            self._record_launch_failure(
+                submission, f"failed: execution launch failed: {exc}"
+            )
         # Emit the reply (ack or launch-failure error) while the admission is
         # still open, then close it and run exactly one evaluation on this same
         # path. Doing so after the reply guarantees the caller receives the ack
@@ -1280,15 +1378,23 @@ class SessionRuntime:
         self._queue.finish_submission(self._parent_session, request_id)
         self.request_evaluation()
 
-    def _record_launch_failure(self, submission: Any, exc: Exception) -> None:
+    def _record_launch_failure(
+        self,
+        submission: Any,
+        reason: str,
+        *,
+        failure_category: str | None = None,
+    ) -> None:
         """Fail unstarted jobs and record one real Response per failed row.
 
         A definite launch failure leaves durable job rows no dispatcher will
         ever claim. ``fail_unstarted`` marks them failed and skips dependents;
         writing a Response through the shared dispatcher record keeps the run
-        assembleable and reportable with the real launch cause, so Results never
+        assembleable and reportable with the real cause, so Results never
         errors on a failed job with no response and the failed accepted jobs and
-        their skipped dependencies stay inspectable.
+        their skipped dependencies stay inspectable. ``reason`` is the evidence a
+        reader sees and ``failure_category`` how the report classifies it; the
+        default leaves classification to the report's own reading of the reason.
         """
         from orchestra.dispatcher import record_response
 
@@ -1296,10 +1402,16 @@ class SessionRuntime:
             failed = self._queue.fail_unstarted(submission.run_id, self._parent_session)
         except Exception:  # noqa: BLE001 - best-effort; the error reply relays the cause
             return
-        reason = f"failed: execution launch failed: {exc}"
         for job in failed:
             if job.status == "failed":
-                record_response(self._state_dir, submission.run_id, job.job_id, reason, "")
+                record_response(
+                    self._state_dir,
+                    submission.run_id,
+                    job.job_id,
+                    reason,
+                    "",
+                    failure_category=failure_category,
+                )
 
     def _launch_worker(self, submission: Any) -> None:
         """Launch the independent dispatcher worker for an accepted run.
@@ -1356,7 +1468,13 @@ class SessionRuntime:
         assert proc.stdin is not None
         proc.stdin.write((encode_line(plan) + "\n").encode("utf-8"))
         proc.stdin.close()
-        self._workers.append(proc)
+        from orchestra.terminate import launch_start_time
+
+        # Record the dispatcher's process identity HERE, at launch. Shutdown
+        # verifies this recorded value before it signals anything; reading the
+        # creation time at shutdown instead would compare a process against
+        # itself and prove nothing about PID reuse.
+        self._workers.append(OwnedWorker(proc, launch_start_time(proc.pid), submission.run_id))
         # Core-owned observer: wake the shared evaluator on each real progress
         # event, then reap the worker's exit and wake once more for the terminal
         # outcome — the same single evaluator every other event uses.
@@ -1500,6 +1618,14 @@ class SessionRuntime:
         with self._eval_lock:
             if self._closed:
                 raise ConnectionClosed("session runtime is closed")
+            if self._shutting_down:
+                # Fenced at registration: a capture requested after shutdown
+                # began would park this admission for the whole native timeout,
+                # and a result answered late would start work the sweep already
+                # cancelled. Fail it here, where the real cause can be named.
+                raise SubmitError(
+                    f"native {NATIVE_CONTEXT_OPERATION} was not captured: {SHUTDOWN_CAUSE}"
+                )
             self._ctx_seq += 1
             req_id = f"context-{self._ctx_seq}"
             event = threading.Event()
@@ -1520,6 +1646,13 @@ class SessionRuntime:
         if not isinstance(text, str):
             # A rejection or a malformed result payload (data.text not a string)
             # leaves the captured text unset; fail loudly, never a fake capture.
+            # A released waiter says what released it, so the submission's real
+            # cause survives instead of being flattened into a rejection.
+            cause = holder.get("cause")
+            if cause:
+                raise SubmitError(
+                    f"native {NATIVE_CONTEXT_OPERATION} was not captured: {cause}"
+                )
             raise SubmitError(f"native {NATIVE_CONTEXT_OPERATION} was rejected")
         return text
 
@@ -1823,17 +1956,23 @@ class SessionRuntime:
         # timeout. A released waiter finds no text and fails its submission
         # loudly (never a fake capture), then its ``request_evaluation`` is a
         # no-op because ``_closed`` is already set.
-        for holder in list(self._pending_context.values()):
-            holder["event"].set()
-        self._pending_context.clear()
+        self._release_native_waiters()
         # Join this connection's own admission threads (bounded) so none is
         # mid-queue-touch when the owner closes the queue. Observers and worker
         # processes are intentionally NOT joined: waiting on them would wait on
         # independent execution, which this contract must never do.
+        self._join_admission_threads()
+
+    def _join_admission_threads(self) -> list[threading.Thread]:
+        """Join this connection's OWN admission threads; return any still alive.
+
+        Returns the threads that outlived the join bound, so a caller can tell
+        "nothing was in flight" apart from "an admission is still running".
+        """
         for thread in list(self._admission_threads):
             if thread is not threading.current_thread():
                 thread.join(timeout=ADMISSION_JOIN_TIMEOUT)
         # Prune finished threads so a long-lived session does not grow the list.
-        self._admission_threads = [
-            thread for thread in self._admission_threads if thread.is_alive()
-        ]
+        alive = [thread for thread in self._admission_threads if thread.is_alive()]
+        self._admission_threads = alive
+        return alive

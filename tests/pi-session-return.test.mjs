@@ -199,7 +199,8 @@ try {
   const s3Steer = steers.find((s) => s.includes('failed'));
   assert.match(s3Steer, /failed/, 'failure stays visible');
   assert.match(s3Steer, /prompt rejected: fake failure/, 'actual failure detail from the child is preserved');
-  assert.match(s3Steer, /harness or execution error/i, 'failure hint is included');
+  assert.match(s3Steer, /hard_failure/, 'the report classifies the rejected prompt as a hard failure');
+  assert.ok(s3Steer.includes(configuredHint('return_hint_hard_failure')), 'the configured hard-failure hint is included');
   assert.doesNotMatch(s3Steer, /one builder answer|alpha actual answer/, 'other sessions are excluded');
   assert.equal(steers.length, s3Baseline + 1, 'failure delivers once');
 

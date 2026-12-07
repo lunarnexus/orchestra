@@ -269,7 +269,8 @@ def test_backstop_wakes_idle_core_while_work_outstanding(tmp_path: Path, monkeyp
 
         # Kill the launched worker process group (__run dispatcher, its own
         # session) and the controlled fake-pi group via the recorded identity.
-        for proc in list(getattr(runtime, "_workers", [])):
+        for owned in list(getattr(runtime, "_workers", [])):
+            proc = owned.proc
             pg = proc.pid
             start = launch_start_time(pg)
             terminate_group(pg, start, grace=2.0, kill_grace=2.0)

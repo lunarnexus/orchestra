@@ -555,6 +555,7 @@ def _run_execution(
             stop_event=stop_event,
             on_event=on_event,
             dispatcher_token=dispatcher_token,
+            agent_job_ids=harness.agent_job_ids,
         )
     return harness
 
@@ -594,6 +595,7 @@ def _record_notes(
                 timestamp=_now(),
                 response=original.response,
                 transcript=note.transcript,
+                failure_category=original.failure_category,
             ),
         )
 
@@ -693,6 +695,17 @@ def _cmd_history(args: argparse.Namespace) -> None:
     )
 
 
+def stop_sentinel(state_dir: Path | str, run_id: str) -> Path:
+    """Path of one run's durable cooperative stop sentinel (directory created).
+
+    The single place the sentinel path is spelled: the live dispatcher watches
+    it, and every cancellation path writes it.
+    """
+    path = Path(state_dir) / STOP_DIRNAME / run_id
+    path.parent.mkdir(parents=True, exist_ok=True)
+    return path
+
+
 def control_stop(
     queue: JobQueue, state_dir: Path | str, parent_session: str, run_id: str
 ) -> dict[str, object]:
@@ -710,8 +723,7 @@ def control_stop(
         return {"run_id": run_id, "stopped": True, "already_finished": True, "unresolved": []}
     report = reconcile_abandoned(queue, state_dir, run_id=run_id)
     unresolved = _unresolved(report)
-    sentinel = Path(state_dir) / STOP_DIRNAME / run_id
-    sentinel.parent.mkdir(parents=True, exist_ok=True)
+    sentinel = stop_sentinel(state_dir, run_id)
     sentinel.write_text("stop\n", encoding="utf-8")
     deadline = time.monotonic() + STOP_POLL_SECONDS
     while time.monotonic() < deadline:
