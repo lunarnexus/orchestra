@@ -422,6 +422,16 @@ class LiveView:
             self._presentation.close(handle)
         return decision
 
+    def close_all(self) -> None:
+        """Best-effort close of the viewers this coordinator created."""
+        for session_id, handle in list(self._handles.items()):
+            try:
+                ok, _ = self._presentation.close(handle)
+            except Exception:
+                continue
+            if ok:
+                self._handles.pop(session_id, None)
+
     def tracked_sessions(self) -> tuple[str, ...]:
         """Sessions with a viewer this coordinator created and still tracks."""
         return tuple(self._handles)

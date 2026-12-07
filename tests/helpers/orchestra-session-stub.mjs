@@ -11,7 +11,9 @@
 //       to the log file, and replies per the scenario in the `replyMap` (keyed by
 //       operation), then optionally pushes a `status` frame. It also services
 //       core-initiated `native_result` frames so get_parent_context / delivery
-//       round-trips can be scripted.
+//       round-trips can be scripted. The process records `session_open` (with
+//       its pid) and `session_exit`, so a test can prove WHICH core process the
+//       adapter closed and that the process is verifiably gone.
 //
 // Scenario is provided as a JSON object (via env, file, or returned handle)
 // mapping operation name -> one of:
@@ -21,6 +23,10 @@
 //   statusText:   text pushed as {kind:'status',text} right after tool-info and
 //                 after each handled request (exercises native rendering).
 //   dispatchDelay: ms to delay the dispatch reply (models an out-of-band ack).
+//   <op>.delayMs:  ms to delay ANY scripted operation's reply (models an
+//                 in-flight control request, e.g. a slow shutdown).
+//   exitDelayMs:  ms to defer the process exit after SIGTERM/stdin-end, so a
+//                 test can observe whether the adapter WAITED for the exit.
 import { mkdtempSync, writeFileSync, rmSync, readFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -50,7 +56,29 @@ if (args.includes('tool-info')) {
 }
 
 if (args.includes('__session')) {
-  record({ frame: 'session_open', parent_session: args[args.indexOf('--parent-session') + 1] || '' });
+  record({ frame: 'session_open', pid: process.pid, parent_session: args[args.indexOf('--parent-session') + 1] || '' });
+  // Record the real process exit so a test can prove the core process is gone
+  // when the adapter claims it verified the exit. Both close paths (SIGTERM
+  // from the adapter's close, stdin end) honour an optional exitDelayMs from
+  // the scenario, making an adapter that waits for the exit deterministically
+  // observable versus one that does not.
+  let exitRecorded = false;
+  let exitScheduled = false;
+  function recordExit(code) {
+    if (exitRecorded) return;
+    exitRecorded = true;
+    record({ frame: 'session_exit', pid: process.pid, code: typeof code === 'number' ? code : null });
+  }
+  function scheduleExit() {
+    if (exitScheduled) return;
+    exitScheduled = true;
+    const scen = loadScenario();
+    const delay = typeof scen.exitDelayMs === 'number' && scen.exitDelayMs > 0 ? scen.exitDelayMs : 0;
+    if (delay > 0) setTimeout(() => process.exit(0), delay);
+    else process.exit(0);
+  }
+  process.on('exit', (code) => recordExit(code));
+  process.on('SIGTERM', scheduleExit);
   // A status push is the whole semantic frame. A statusFrame object is spread
   // verbatim (so tests can supply mode/running_roles/native_session_ids); a bare
   // statusText string is wrapped as {kind:'status',text} for legacy callers.
@@ -90,14 +118,16 @@ if (args.includes('__session')) {
           else write({ kind: 'reply', id: msg.id, result: plan.result });
           pushStatus(scen);
         };
-        if (msg.operation === 'dispatch' && scen.dispatchDelay) setTimeout(send, scen.dispatchDelay);
+        const replyDelay = plan && typeof plan.delayMs === 'number' ? plan.delayMs
+          : (msg.operation === 'dispatch' && scen.dispatchDelay ? scen.dispatchDelay : 0);
+        if (replyDelay > 0) setTimeout(send, replyDelay);
         else send();
       } else if (msg.kind === 'native_result') {
         // Recorded above; scripted responses observe the delivered context/report.
       }
     }
   });
-  process.stdin.on('end', () => process.exit(0));
+  process.stdin.on('end', scheduleExit);
   return;
 }
 process.exit(0);

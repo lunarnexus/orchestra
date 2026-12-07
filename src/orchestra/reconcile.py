@@ -65,6 +65,8 @@ def reconcile_abandoned(
     run_id: str | None = None,
     parent_session: str | None = None,
     grace: float = 5.0,
+    reason: str = REASON_TERMINATED,
+    failure_category: str | None = None,
 ) -> ReconcileReport:
     """Finalize work owned by confirmed-dead dispatchers.
 
@@ -77,6 +79,12 @@ def reconcile_abandoned(
     missing lock (no proof of death), an execution with no recorded group,
     or anything whose ownership or termination cannot be proven is retained and
     reported rather than signaled or finalized.
+
+    ``reason``/``failure_category`` name what the caller knows about the loss it
+    is finalizing under. The default is a dispatcher that died on its own; a
+    caller that cancelled the work itself (an explicit session shutdown) passes
+    its own cause, so the persisted outcome states why the execution ended
+    instead of blaming a loss it caused.
     """
     entries: list[ReconcileEntry] = []
     for job in queue.running_jobs():
@@ -104,12 +112,21 @@ def reconcile_abandoned(
                 )
             )
             continue
-        entries.append(_reconcile_one(queue, state_dir, job, grace))
+        entries.append(
+            _reconcile_one(
+                queue, state_dir, job, grace, reason, failure_category
+            )
+        )
     return ReconcileReport(tuple(entries))
 
 
 def _reconcile_one(
-    queue: JobQueue, state_dir: Path | str, job: Job, grace: float
+    queue: JobQueue,
+    state_dir: Path | str,
+    job: Job,
+    grace: float,
+    reason: str,
+    failure_category: str | None,
 ) -> ReconcileEntry:
     if job.child_pgid is None:
         # The dispatcher died with no recorded execution group. The child may or
@@ -129,7 +146,9 @@ def _reconcile_one(
         )
     result = terminate_group(job.child_pgid, job.child_start, grace=grace)
     if result.outcome is Termination.GONE:
-        finalized = _finalize(queue, state_dir, job.job_id, REASON_TERMINATED)
+        finalized = _finalize(
+            queue, state_dir, job.job_id, reason, failure_category
+        )
         return ReconcileEntry(
             job.job_id,
             "terminated-finalized" if finalized else "already-terminal",
@@ -142,8 +161,14 @@ def _reconcile_one(
     )
 
 
-def _finalize(queue: JobQueue, state_dir: Path | str, job_id: str, reason: str) -> bool:
-    """Mark one running job failed and record the loss reason.
+def _finalize(
+    queue: JobQueue,
+    state_dir: Path | str,
+    job_id: str,
+    reason: str,
+    failure_category: str | None = None,
+) -> bool:
+    """Mark one running job failed and record the cause it ended under.
 
     The queue re-checks status inside its atomic transaction, so a concurrent
     transition wins and this pass records nothing.
@@ -155,6 +180,12 @@ def _finalize(queue: JobQueue, state_dir: Path | str, job_id: str, reason: str) 
     append(
         state_dir,
         run_id_of(job_id),
-        Response(job_id=job_id, timestamp=_now(), response=reason, transcript=None),
+        Response(
+            job_id=job_id,
+            timestamp=_now(),
+            response=reason,
+            transcript=None,
+            failure_category=failure_category,
+        ),
     )
     return True

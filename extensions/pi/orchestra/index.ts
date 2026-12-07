@@ -41,6 +41,10 @@ import { Type } from "typebox";
 /** The tools a session activates or deactivates as a unit (native active set). */
 const ORCHESTRA_TOOLS = ["orch_dispatch", "orch_status"];
 
+/** Bound on verifying that a closed core session process has actually exited
+ * before /orch off claims its shutdown complete. */
+const CORE_EXIT_TIMEOUT_MS = 5_000;
+
 /** Reserved nested-dispatch marker shared with the Python core
  * (src/orchestra/dispatch_guard.py). A launched Orchestra child carries "1" so
  * it can never orchestrate. Only an unmarked parent may; a marked, positive,
@@ -532,6 +536,11 @@ class CoreSessionConnection {
   private closed = false;
   private readonly onStatus: StatusHandler;
   private readonly onNativeRequest: NativeRequestHandler;
+  private resolveExited!: (info: { code: number | null; signal: NodeJS.Signals | null }) => void;
+  /** Resolves when this connection's core process has actually exited (a failed
+   * spawn also closes), so a caller can verify the exit before claiming a
+   * completed shutdown. */
+  readonly exited: Promise<{ code: number | null; signal: NodeJS.Signals | null }>;
 
   constructor(
     parentSession: string,
@@ -552,8 +561,12 @@ class CoreSessionConnection {
     this.proc.stderr.setEncoding("utf8");
     this.proc.stderr.on("data", (chunk: string) => process.stderr.write(chunk));
     createInterface({ input: this.proc.stdout }).on("line", (line) => this.onLine(line));
+    this.exited = new Promise((resolve) => { this.resolveExited = resolve; });
     this.proc.on("error", (error: Error) => this.teardown(new Error(`orchestra session connection failed: ${error.message}`)));
-    this.proc.on("close", () => this.teardown(new Error("orchestra session connection closed")));
+    this.proc.on("close", (code, signal) => {
+      this.resolveExited({ code: code ?? null, signal: signal ?? null });
+      this.teardown(new Error("orchestra session connection closed"));
+    });
   }
 
   get isClosed(): boolean {
@@ -594,6 +607,29 @@ class CoreSessionConnection {
     this.proc.stdin.end();
     this.proc.kill("SIGTERM");
     this.teardown(new Error("orchestra session connection closed"));
+  }
+
+  /** Close this connection and resolve once the core process has verifiably
+   * exited. Rejects after `timeoutMs` if the process does not exit, so a caller
+   * never claims an exit it has not observed; the connection stays closed
+   * either way. Only this connection's core process is closed — independent
+   * execution keeps its own process group. */
+  async closeAndAwaitExit(timeoutMs: number): Promise<void> {
+    this.close();
+    let timer: NodeJS.Timeout | undefined;
+    try {
+      await Promise.race([
+        this.exited,
+        new Promise<never>((_, reject) => {
+          timer = setTimeout(
+            () => reject(new CoreCommandError(`orchestra core process did not exit within ${timeoutMs} ms`)),
+            timeoutMs,
+          );
+        }),
+      ]);
+    } finally {
+      if (timer !== undefined) clearTimeout(timer);
+    }
   }
 
   private teardown(error: Error): void {
@@ -815,6 +851,86 @@ export default async function orchestraExtension(pi: ExtensionAPI) {
     }
   }
 
+  /** True while one /orch off|on lifecycle control flow is in flight, so a
+   * repeated command can never interleave a second shutdown request or a
+   * second core spawn. */
+  let controlInFlight = false;
+
+  /** True when ANOTHER native session owns the live connection: this context
+   * can then neither drive it nor replace it, so it is refused as not
+   * connected. Ownership is decided here — before any control flow — so a
+   * foreign or stale session always reads as an ownership refusal, never as
+   * somebody else's in-progress control flow. */
+  function foreignToLiveConnection(owner: unknown): boolean {
+    return conn !== null && !conn.isClosed && !ownsConnection(owner, conn);
+  }
+
+  /** /orch off: disable BOTH tools FIRST, then ask core to shut this session
+   * down. Core cancels this session's owned work and replies {mode:"off",text}
+   * only once its cleanup is verified. The adapter then closes ONLY this
+   * attached core connection and verifies the process exit before emitting the
+   * core's completion text. An error is reported without keeping a separate
+   * failed-shutdown connection around. */
+  async function commandOff(ui: UiCtx, emit: (text: string) => void): Promise<void> {
+    const connection = conn;
+    if (!connection || connection.isClosed || !ownsConnection(ui, connection)) {
+      emitOutput(ui, "orchestra is not connected to its core session for this native session.", "error");
+      return;
+    }
+    setToolsActive(false);
+    try {
+      const reply = await connection.request("shutdown", {}).finally(async () => {
+        if (conn === connection) conn = null;
+        if (ui.hasUI) ui.ui.setWidget("orchestra", undefined, { placement: "belowEditor" });
+        await connection.closeAndAwaitExit(CORE_EXIT_TIMEOUT_MS);
+      });
+      if ((reply.result as { mode?: unknown } | undefined)?.mode !== "off") {
+        throw new CoreCommandError('shutdown returned a malformed mode (expected "off").');
+      }
+      emit(resultText(reply));
+    } catch (error) {
+      emitOutput(ui, errorText(error), "error");
+    }
+  }
+
+  /** /orch on: re-enable through core `mode` ONLY on a confirmed "on". When
+   * this native session has no live connection (after an off shutdown or a
+   * disconnect), reconnect through the SAME attachment setup session_start
+   * uses — the fresh core process loads current config at start. Any failure
+   * leaves the tools off and surfaces the real cause. */
+  async function commandOn(ctx: unknown, ui: UiCtx, emit: (text: string) => void): Promise<void> {
+    const existing = conn;
+    if (foreignToLiveConnection(ctx)) {
+      // Another native session owns the live connection: this context can
+      // neither drive it nor replace it.
+      emitOutput(ui, "orchestra is not connected to its core session for this native session.", "error");
+      return;
+    }
+    let connection = existing;
+    if (!connection || connection.isClosed) {
+      let parentSession: string;
+      try {
+        const manager = (ctx as { sessionManager?: { getSessionId?: () => unknown } }).sessionManager;
+        const raw = typeof manager?.getSessionId === "function" ? manager.getSessionId() : undefined;
+        if (typeof raw !== "string" || raw.trim() === "") throw new Error("pi session id is required");
+        parentSession = normalizePiSessionId(raw);
+      } catch {
+        emitOutput(ui, "orchestra could not determine this native session's identity.", "error");
+        return;
+      }
+      connection = attachConnection(parentSession, ui);
+    }
+    try {
+      const reply = await connection.request("mode", { mode: "on" });
+      const mode = (reply.result as { mode?: unknown } | undefined)?.mode;
+      // Core owns the mode; only a confirmed "on" re-enables the tools.
+      setToolsActive(modeEnabled(mode, "on"));
+      emit(resultText(reply));
+    } catch (error) {
+      emit(errorText(error));
+    }
+  }
+
   // -- registration (uses only core-owned metadata; no adapter literals) -----
 
   pi.registerEntryRenderer<{ text?: string }>("orchestra-command", (entry) => new Text(entry.data?.text ?? "/orch", 0, 0));
@@ -933,6 +1049,31 @@ export default async function orchestraExtension(pi: ExtensionAPI) {
         emitEntryOutput(ui, text);
       };
 
+      // /orch off and /orch on drive this session's core lifecycle (explicit
+      // shutdown with close-and-verify-exit, or reconnect plus core-owned mode).
+      // They are serialized: one control flow at a time.
+      if (subcommand === "off" || subcommand === "on") {
+        // Ownership first: a native session that does not own the live
+        // connection is refused before the overlap gate, so its rejection is
+        // the ownership verdict and not "already in progress".
+        if (foreignToLiveConnection(ui)) {
+          emitOutput(ui, "orchestra is not connected to its core session for this native session.", "error");
+          return;
+        }
+        if (controlInFlight) {
+          emitOutput(ui, `orchestra ${subcommand} is already in progress.`, "warning");
+          return;
+        }
+        controlInFlight = true;
+        try {
+          if (subcommand === "off") await commandOff(ui, emit);
+          else await commandOn(ctx, ui, emit);
+        } finally {
+          controlInFlight = false;
+        }
+        return;
+      }
+
       const connection = conn;
       if (!connection || connection.isClosed || !ownsConnection(ctx, connection)) {
         emitOutput(ui, "orchestra is not connected to its core session for this native session.", "error");
@@ -955,11 +1096,6 @@ export default async function orchestraExtension(pi: ExtensionAPI) {
 
       if (!subcommand || subcommand === "help") {
         await run("help", {});
-        return;
-      }
-      if (subcommand === "on" || subcommand === "off") {
-        // Core owns the mode; the reply's mode drives the native active-tool set.
-        await run("mode", { mode: subcommand });
         return;
       }
       if (subcommand === "doctor") {
@@ -1036,20 +1172,15 @@ export default async function orchestraExtension(pi: ExtensionAPI) {
 
   // -- lifecycle: one persistent connection per attached native session ------
 
-  pi.on("session_start", async (_event, ctx) => {
-    let parentSession: string;
-    try {
-      parentSession = normalizePiSessionId(ctx.sessionManager.getSessionId());
-    } catch {
-      return;
-    }
+  /** Attach one native session to a FRESH core connection: replace any existing
+   * connection, freeze this owner's rendering and native-request callbacks to
+   * THIS connection only (a late frame from a replaced connection can neither
+   * render into nor answer through the replacement session), announce the
+   * native session start, and return the new connection. session_start and the
+   * /orch on reconnect share this one attachment setup. */
+  function attachConnection(parentSession: string, owner: UiCtx): CoreSessionConnection {
     // Replace any existing connection before binding a new native session.
     closeConnection();
-    // This connection's native owner is frozen at its session_start context.
-    // Rendering and native requests are bound to THIS owner and THIS connection,
-    // so a late frame from a replaced connection can neither render into nor
-    // answer through the replacement session.
-    const owner = ctx as unknown as UiCtx;
     // Capture the live native model handle for THIS session's footer pricing.
     // It is a native Pi handle from the current context/event, never Orchestra
     // config, and is bound to this connection so a replaced session re-prices
@@ -1090,6 +1221,18 @@ export default async function orchestraExtension(pi: ExtensionAPI) {
     conn = connection;
     // Announce the native session start to the (just-started) core runtime.
     connection.hostEvent("session_start");
+    return connection;
+  }
+
+  pi.on("session_start", async (_event, ctx) => {
+    let parentSession: string;
+    try {
+      parentSession = normalizePiSessionId(ctx.sessionManager.getSessionId());
+    } catch {
+      return;
+    }
+    const owner = ctx as unknown as UiCtx;
+    const connection = attachConnection(parentSession, owner);
 
     // Apply the core-owned initial mode to the native active-tool set (transient;
     // the mode is not cached in the adapter). The same reply carries the core-

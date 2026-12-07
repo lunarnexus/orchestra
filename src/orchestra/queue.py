@@ -510,16 +510,56 @@ class JobQueue:
                         " fail_unstarted requires all jobs to be pending"
                     )
             now = _now()
-            for job in jobs:
-                self._conn.execute(
-                    "UPDATE jobs SET status = 'failed', finished_at = ?"
-                    " WHERE job_id = ?",
-                    (now, job.job_id),
-                )
-                self._skip_dependents(job.job_id)
-        return tuple(
-            self.get_job(job.job_id) for job in jobs
+            failed = [job.job_id for job in jobs if self._fail_if_pending(job, now)]
+        return tuple(self.get_job(job_id) for job_id in failed)
+
+    def fail_pending(
+        self, parent_session: str, run_id: str | None = None
+    ) -> tuple[Job, ...]:
+        """Fail every still-pending job owned by ``parent_session``.
+
+        The session-scoped counterpart of :meth:`fail_unstarted`, for the case
+        where a session is being shut down and its queued work will never
+        execute: those rows become failed (cascading skips to their
+        dependents) instead of staying pending with no dispatcher left to
+        claim them. Optionally narrowed to one owned run.
+
+        Only rows still in ``pending`` are touched — a running, succeeded, or
+        already-terminal job is never rewritten — and only rows owned by
+        ``parent_session`` are ever selected. The return is exactly the rows
+        this pass failed: a dependent it skips on the way is left ``skipped``
+        and not returned, because that job never ran.
+        """
+        with self._transaction():
+            pending = tuple(
+                job
+                for job in self._owned_jobs_locked(parent_session, run_id=run_id)
+                if job.status == "pending"
+            )
+            now = _now()
+            failed = [
+                job.job_id for job in pending if self._fail_if_pending(job, now)
+            ]
+        return tuple(self.get_job(job_id) for job_id in failed)
+
+    def _fail_if_pending(self, job: Job, now: str) -> bool:
+        """Fail one job only while it is still pending; report whether it changed.
+
+        Failing a job cascades skips to its dependents inside the same pass, so
+        a row selected earlier can already be ``skipped`` by the time the loop
+        reaches it. It never ran, so it must stay skipped: re-failing it would
+        record work that never happened.
+        """
+        current = self.get_job(job.job_id)
+        if current.status != "pending":
+            return False
+        self._conn.execute(
+            "UPDATE jobs SET status = 'failed', finished_at = ?"
+            " WHERE job_id = ?",
+            (now, job.job_id),
         )
+        self._skip_dependents(job.job_id)
+        return True
 
     def _skip_dependents(self, blocked_job_id: str) -> None:
         rows = self._conn.execute(
