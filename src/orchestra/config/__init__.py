@@ -82,6 +82,12 @@ class RuntimeConfig:
     liveview_autoclose_error: bool = False
 
 
+# Harness runtime names Orchestra core implements for agent jobs.
+# ``harnesses.yaml`` may declare others; roles selecting them are rejected
+# at submission (orchestra.submit) instead of degrading to the shell runner.
+SUPPORTED_AGENT_HARNESSES: frozenset[str] = frozenset({"pi"})
+
+
 @dataclass(frozen=True)
 class HarnessConfig:
     harness: str

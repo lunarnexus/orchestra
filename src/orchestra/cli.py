@@ -33,7 +33,7 @@ from dataclasses import asdict
 from datetime import UTC, datetime
 from pathlib import Path
 
-from orchestra.config import OrchestraConfig, load_orchestra_config
+from orchestra.config import SUPPORTED_AGENT_HARNESSES, OrchestraConfig, load_orchestra_config
 from orchestra.dispatcher import JobEvent
 from orchestra.dispatcher import run as run_dispatcher
 from orchestra.lifetime import DispatcherLifetimeLock
@@ -495,7 +495,7 @@ def _harness_for_jobs(config: OrchestraConfig, jobs: Sequence[Job]) -> PiHarness
         if role is None:
             continue
         harness_config = config.harnesses.get(role.harness_config)
-        if harness_config is None or harness_config.harness != "pi":
+        if harness_config is None or harness_config.harness not in SUPPORTED_AGENT_HARNESSES:
             continue
         resolved: list[str] = []
         missing: list[str] = []

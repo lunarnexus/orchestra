@@ -101,6 +101,56 @@ shell:
   command: ["sh", "-c"]
 """
 
+# A harness config for a runtime Orchestra does not implement: declared here
+# (and its executable may exist on PATH), but no agent runtime stands behind it.
+HERMES_HARNESS_ENTRY = """
+hermes:
+  harness: hermes
+  command: ["hermes", "--profile", "{profile}", "-z", "{prompt}"]
+"""
+
+HERMES_AGENT_ROLES_YAML = """
+default_role: hermes_agent
+model_limits:
+  "m1":
+    concurrency: 3
+roles:
+  hermes_agent:
+    enabled: manual
+    dispatch_hint: Return hermes result.
+    harness_config: hermes
+    model: "m1"
+    env: {}
+    skills: []
+    parent_context: true
+    auto_verify: false
+"""
+
+HERMES_VERIFIER_ROLES_YAML = """
+default_role: builder
+model_limits:
+  "m1":
+    concurrency: 3
+roles:
+  builder:
+    enabled: manual
+    dispatch_hint: Return builder changes.
+    harness_config: pi
+    model: "m1"
+    env: {}
+    skills: []
+    auto_verify: true
+    parent_context: true
+  verifier:
+    enabled: auto
+    dispatch_hint: Return verdict and evidence.
+    harness_config: hermes
+    model: "m1"
+    env: {}
+    skills: []
+    auto_verify: false
+"""
+
 PROMPTS_YAML = """
 delegation_guidance: delegate
 dispatch_ack: ack
@@ -120,17 +170,23 @@ def queue(tmp_path: Path) -> Iterator[JobQueue]:
     q.close()
 
 
-@pytest.fixture()
-def config(tmp_path: Path) -> OrchestraConfig:
+def _load_config(
+    tmp_path: Path, roles_yaml: str, harnesses_yaml: str = HARNESSES_YAML
+) -> OrchestraConfig:
     directory = tmp_path / "config"
     directory.mkdir()
-    (directory / "agent-catalog.yaml").write_text(ROLES_YAML, encoding="utf-8")
+    (directory / "agent-catalog.yaml").write_text(roles_yaml, encoding="utf-8")
     (directory / "config.yaml").write_text(
         CONFIG_YAML.format(state_dir=tmp_path / "state"), encoding="utf-8"
     )
-    (directory / "harnesses.yaml").write_text(HARNESSES_YAML, encoding="utf-8")
+    (directory / "harnesses.yaml").write_text(harnesses_yaml, encoding="utf-8")
     (directory / "prompts.yaml").write_text(PROMPTS_YAML, encoding="utf-8")
     return load_orchestra_config(directory)
+
+
+@pytest.fixture()
+def config(tmp_path: Path) -> OrchestraConfig:
+    return _load_config(tmp_path, ROLES_YAML)
 
 
 def _submit(
@@ -266,6 +322,62 @@ def test_unknown_role_error_lists_callable_roles(
     # Disabled and automation-only roles must NOT appear.
     for name in ("locked", "verifier"):
         assert name not in msg, f"non-callable role {name!r} leaked into error"
+
+
+def test_unsupported_agent_runtime_rejected_before_queueing(
+    queue: JobQueue, tmp_path: Path
+) -> None:
+    # A role whose harness config names a runtime Orchestra does not implement
+    # is rejected at submission even when that runtime's executable is on PATH:
+    # the agent prompt must never degrade into shell argv.
+    config = _load_config(
+        tmp_path, HERMES_AGENT_ROLES_YAML, HARNESSES_YAML + HERMES_HARNESS_ENTRY
+    )
+    with pytest.raises(SubmitError) as exc_info:
+        _submit(
+            queue,
+            config,
+            Assignment(goal="do the work", role="hermes_agent"),
+            context_provider=lambda: "PARENT CONTEXT",
+        )
+    msg = str(exc_info.value)
+    assert "hermes" in msg, f"error must name the unsupported runtime: {msg}"
+    assert "hermes_agent" in msg
+    # Rejected before queueing: nothing queued and no side-effect records,
+    # not even the parent-context capture the role opted into.
+    assert queue.list_jobs() == ()
+    assert not (config.runtime.state_dir / "artifacts").exists()
+
+
+def test_unsupported_runtime_verifier_rejected_before_queueing(
+    queue: JobQueue, tmp_path: Path
+) -> None:
+    # The auto_verify follow-up resolves on the same pre-queue path: an
+    # unsupported verifier runtime rejects the whole submission. This builder
+    # opts into parent context, so the rejection must also precede the capture
+    # the directly submitted job would have made: no provider call and no
+    # capture artifact left behind by a submission that queued nothing.
+    config = _load_config(
+        tmp_path, HERMES_VERIFIER_ROLES_YAML, HARNESSES_YAML + HERMES_HARNESS_ENTRY
+    )
+    captures: list[str] = []
+
+    def provide_parent_context() -> str:
+        captures.append("PARENT CONTEXT")
+        return "PARENT CONTEXT"
+
+    with pytest.raises(SubmitError) as exc_info:
+        _submit(
+            queue,
+            config,
+            Assignment(goal="build the thing", role="builder"),
+            context_provider=provide_parent_context,
+        )
+    msg = str(exc_info.value)
+    assert "hermes" in msg, f"error must name the unsupported runtime: {msg}"
+    assert captures == [], f"rejected submission captured parent context: {captures}"
+    assert not (config.runtime.state_dir / "artifacts").exists()
+    assert queue.list_jobs() == ()
 
 
 def test_auto_verify_creates_verifier_follow_up(

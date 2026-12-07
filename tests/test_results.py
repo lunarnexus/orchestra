@@ -51,7 +51,7 @@ roles:
   verifier:
     enabled: auto
     dispatch_hint: Return verdict and evidence.
-    harness_config: shell
+    harness_config: pi
     model: "m1"
     env: {}
     skills: []
@@ -80,6 +80,9 @@ default_mode: 'off'
 """
 
 HARNESSES_YAML = """
+pi:
+  harness: pi
+  command: ["pi"]
 shell:
   harness: shell
   command: ["sh", "-c"]
@@ -419,7 +422,7 @@ def test_non_terminal_run_is_loud(
 ) -> None:
     state_dir = tmp_path / "state"
     submission = submit(
-        state_dir, queue, config, SESSION, [Assignment(goal="do the thing")]
+        state_dir, queue, config, SESSION, [Assignment(goal="do the thing", payload=("true",))]
     )
 
     with pytest.raises(ResultsError, match="not terminal"):
