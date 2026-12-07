@@ -209,7 +209,7 @@ def test_hard_timeout_kills_process_group_full_stack(
     assert queue.get_job(dependent.job_id).status == "skipped"
     responses = _responses(tmp_path, "r1")
     assert responses[runaway.job_id] == (
-        "failed: terminated (hard timeout or cancellation)"
+        "failed: hard timeout"
     )
     assert list(responses) == [runaway.job_id]
     pgid = int(pgid_file.read_text())

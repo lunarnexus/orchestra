@@ -21,7 +21,7 @@ Submit, not here.
 from __future__ import annotations
 
 import threading
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence, Set
 from contextlib import suppress
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -29,9 +29,10 @@ from pathlib import Path
 from typing import Literal
 
 from orchestra.artifacts import Response, append, recall
-from orchestra.guidance import CANCEL_REASON_MARK
+from orchestra.guidance import CANCEL_REASON_MARK, HARD_FAILURE, VERIFICATION_DISAGREEMENT, VERIFIER_ROLE
 from orchestra.harness import Budgets, CommandJob, Handle, Harness, HarnessError, Outcome
 from orchestra.queue import Job, JobQueue, Status
+from orchestra.task_status import task_status
 
 # The dispatcher's success marker: the job's own returned text is the recorded
 # response, so the marker is only the body when a job returned nothing.
@@ -219,6 +220,9 @@ def record_response(
     reason: str,
     output: str,
     error: str = "",
+    *,
+    failure_category: str | None = None,
+    native_transcript: str | None = None,
 ) -> str | None:
     """Write one output file when there is output, append one Response.
 
@@ -238,7 +242,8 @@ def record_response(
         job_id=job_id,
         timestamp=_now(),
         response=_response_body(reason, output),
-        transcript=transcript,
+        transcript=(native_transcript or transcript) if failure_category else transcript,
+        failure_category=failure_category,
     )
     append(state_dir, run_id, record)
     append(state_dir, run_id, record, scope=job_id)
@@ -271,6 +276,7 @@ def run(
     stop_event: threading.Event | None = None,
     on_event: Callable[[JobEvent], None] | None = None,
     dispatcher_token: str | None = None,
+    agent_job_ids: Set[str] = frozenset(),
 ) -> None:
     """Execute every queued job of ``run_id`` to a terminal state.
 
@@ -336,6 +342,7 @@ def run(
                     payloads,
                     state,
                     on_event,
+                    claimed.job_id in agent_job_ids,
                 ),
                 daemon=True,  # jobs die with the host process by design
             )
@@ -357,9 +364,9 @@ def _execute_job(
     payloads: Mapping[str, Sequence[str]],
     state: _Run,
     on_event: Callable[[JobEvent], None] | None = None,
+    require_task_status: bool = False,
 ) -> None:
     """Run one claimed job and record its outcome; always wakes the loop."""
-    handle = harness.new_handle()
     # Register the child's execution identity durably as soon as it launches,
     # before its first prompt, so reconciliation can later attribute and
     # terminate a group that outlives a dispatcher that died. Tracking is
@@ -379,6 +386,7 @@ def _execute_job(
 
     timer: threading.Timer | None = None
     try:
+        handle = harness.new_handle()
         # Wire the launch-identity callback and publish the handle before
         # execute can launch anything, but keep this setup INSIDE the guarded
         # path: a handle that rejects the callback assignment, or any other
@@ -439,10 +447,28 @@ def _execute_job(
         outcome = harness.execute(
             CommandJob(job_id=job.job_id, argv=argv), budgets, handle
         )
-        reason = SUCCEEDED if outcome.success else _failure_reason(outcome)
-        was_pending = _pending_ids(queue, run_id) if not outcome.success else set()
-        record_response(state_dir, run_id, job.job_id, reason, outcome.output, outcome.error)
-        status: Literal["succeeded", "failed"] = "succeeded" if outcome.success else "failed"
+        reason = SUCCEEDED
+        category = None
+        if not outcome.success:
+            reason = _failure_reason(outcome)
+            category = outcome.failure_category or HARD_FAILURE
+        elif require_task_status:
+            reported = task_status(outcome.output)
+            if reported != SUCCEEDED:
+                reason = (
+                    f"failed: reported task status: {reported}" if reported else
+                    "failed: no valid Task status was returned"
+                )
+                category = (
+                    VERIFICATION_DISAGREEMENT
+                    if job.role == VERIFIER_ROLE and reported == "failed" else HARD_FAILURE
+                )
+        was_pending = _pending_ids(queue, run_id) if category else set()
+        record_response(
+            state_dir, run_id, job.job_id, reason, outcome.output, outcome.error,
+            failure_category=category, native_transcript=outcome.transcript,
+        )
+        status: Literal["succeeded", "failed"] = "failed" if category else "succeeded"
         queue.complete_job(job.job_id, status)
         _emit(on_event, JobEvent(job.job_id, run_id, job.parent_session, status))
         if status == "failed":
@@ -466,6 +492,6 @@ def _execute_job(
 
 def _terminate_quietly(harness: Harness, handle: Handle) -> None:
     try:
-        harness.terminate(handle)
+        harness.terminate(handle, "hard timeout")
     except HarnessError:
         pass  # never started or already gone

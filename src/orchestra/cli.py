@@ -555,6 +555,7 @@ def _run_execution(
             stop_event=stop_event,
             on_event=on_event,
             dispatcher_token=dispatcher_token,
+            agent_job_ids=harness.agent_job_ids,
         )
     return harness
 
@@ -594,6 +595,7 @@ def _record_notes(
                 timestamp=_now(),
                 response=original.response,
                 transcript=note.transcript,
+                failure_category=original.failure_category,
             ),
         )
 

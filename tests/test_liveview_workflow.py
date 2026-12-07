@@ -250,17 +250,13 @@ for raw in sys.stdin:
         aborted = bool(fail_suffix) and sid.endswith(fail_suffix)
         emit({"id": m.get("id"), "type": "response", "success": True,
               "data": {"sessionId": sid, "sessionFile": session_file}})
-        emit({"type": "agent_settled", "aborted": aborted})
-    elif t == "get_last_assistant_text":
-        # A verdict-failure session settles cleanly (exit/success) but returns a
-        # heading-style FAILED verdict as its final answer text.
         if verdict_suffix and sid.endswith(verdict_suffix):
-            text = "## Verification Verdict: FAILED\\n\\nfound 3 critical issues"
+            text = "## Verification Verdict: FAILED\\n\\nfound 3 critical issues\\nTask status: succeeded"
         else:
-            text = "ok " + sid
-        emit({"id": m.get("id"), "type": "response",
-              "command": "get_last_assistant_text",
-              "data": {"text": text}})
+            text = "ok " + sid + "\\nTask status: succeeded"
+        emit({"type": "message_end", "message": {"role": "assistant", "stopReason": "stop",
+              "content": [{"type": "text", "text": text}]}})
+        emit({"type": "agent_settled", "aborted": aborted})
 """
 
 
