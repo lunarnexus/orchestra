@@ -16,7 +16,7 @@ from orchestra.config import (
     load_prompts,
     resolve_config_dir,
 )
-from orchestra.dispatcher import resolve_answer, run
+from orchestra.dispatcher import record_response, resolve_answer, run
 from orchestra.guidance import reports_failure_line
 from orchestra.queue import Job, JobQueue
 from orchestra.results import (
@@ -215,6 +215,138 @@ def test_budget_exhausted_preserves_child_response(
     assert result.category == "budget_exhausted"
     assert result.hint == "budget hit"
     assert result.jobs[0].summary == child_text
+
+
+def test_budget_exhausted_report_omits_worker_task_status(
+    queue: JobQueue, config: OrchestraConfig, tmp_path: Path
+) -> None:
+    """Delivered report of a budget-exhausted run omits the standalone marker.
+
+    The builder hit its budget and its wrap-up handoff ends with a
+    ``Task status: succeeded`` line. The recorded budget failure is the
+    outcome: the delivered report presents the handoff WITHOUT that marker
+    (no second verdict), keeps the recorded failure reason, the budget
+    guidance hint, and the skipped verifier line; the raw Response record
+    keeps the marker untouched.
+    """
+    state_dir = tmp_path / "state"
+    run_id = _submit_and_run(
+        queue,
+        config,
+        state_dir,
+        Assignment(goal="do the thing", payload=("false",)),
+        verifier_payload=("true",),
+    )
+    builder_id = queue.list_jobs(run_id)[0].job_id
+    handoff = (
+        "## Handoff\n"
+        "Implemented the approved fix; focused tests pass.\n"
+        "Remaining work: finish the trace.\n"
+        "\n"
+        "Task status: succeeded"
+    )
+    record_response(
+        state_dir,
+        run_id,
+        builder_id,
+        "failed: budget wrap-up (turn limit)",
+        handoff,
+        failure_category="budget_exhausted",
+    )
+
+    result = assemble(queue, state_dir, config.prompts, run_id)
+
+    assert result.category == "budget_exhausted"
+    assert result.hint == "budget hit"  # existing budget guidance preserved
+    by_role = {job.role: job for job in result.jobs}
+    builder_block = by_role["builder"]
+    assert builder_block.status == "failed"  # recorded outcome stands
+    assert "Task status" not in builder_block.summary
+    assert "failed: budget wrap-up (turn limit)" in builder_block.summary
+    assert "Remaining work: finish the trace." in builder_block.summary
+    verifier_block = by_role["verifier"]
+    assert verifier_block.status == "skipped"
+    assert verifier_block.summary == SKIPPED_LINE
+
+    rendered = render_report_text(
+        assemble_session(queue, state_dir, config.prompts, SESSION, [run_id])
+    )
+    assert "Task status" not in rendered
+    assert "Remaining work: finish the trace." in rendered
+    assert "budget hit" in rendered
+
+    # Report-only omission: the raw recorded response keeps the marker.
+    record = next(
+        item
+        for item in reversed(recall(state_dir, run_id))
+        if isinstance(item, Response) and item.job_id == builder_id
+    )
+    assert "Task status: succeeded" in record.response
+
+
+def test_mixed_budget_and_real_error_report_strips_only_budget_marker(
+    queue: JobQueue, config: OrchestraConfig, tmp_path: Path
+) -> None:
+    """Marker omission is per-job by recorded category, not per-run.
+
+    One run holds a hard-failed job whose returned text carries a Task
+    status line (kept: it is not a budget failure) and a budget-exhausted
+    job whose handoff marker is omitted.
+    """
+    state_dir = tmp_path / "state"
+    hard_payload = ("sh", "-c", "echo 'Task status: blocked'; exit 1")
+    run_id = _submit_and_run(
+        queue,
+        config,
+        state_dir,
+        Assignment(goal="hard job", role="plain", payload=hard_payload),
+        Assignment(goal="budget job", role="plain", payload=("false",)),
+    )
+    jobs = queue.list_jobs(run_id)
+    budget_id = jobs[1].job_id
+    record_response(
+        state_dir,
+        run_id,
+        budget_id,
+        "failed: budget wrap-up (turn limit)",
+        "handoff continues later\n\nTask status: succeeded",
+        failure_category="budget_exhausted",
+    )
+
+    result = assemble(queue, state_dir, config.prompts, run_id)
+
+    assert result.category == "budget_exhausted"
+    by_status = {job.job_id: job for job in result.jobs}
+    hard_block = by_status[jobs[0].job_id]
+    assert hard_block.status == "failed"
+    # Not a budget failure: the hard job's returned text is untouched.
+    assert "Task status: blocked" in hard_block.summary
+    budget_block = by_status[budget_id]
+    assert budget_block.status == "failed"
+    assert "Task status" not in budget_block.summary
+    assert "handoff continues later" in budget_block.summary
+
+
+def test_strip_task_status_matches_only_standalone_markers() -> None:
+    """The shared marker matcher strips marker lines and nothing else."""
+    from orchestra.task_status import strip_task_status
+
+    text = (
+        "## Handoff\n"
+        "- Task status: succeeded\n"
+        "Task status: banana\n"
+        "ended with `Task status: succeeded` in the log\n"
+        "Task status: failed"
+    )
+    stripped = strip_task_status(text)
+    lines = stripped.splitlines()
+    # Valid standalone markers are removed (markdown/presentation tolerated).
+    assert "- Task status: succeeded" not in lines
+    assert "Task status: succeeded" not in lines
+    assert "Task status: failed" not in lines
+    # Non-marker lines survive: unknown value and an in-prose mention.
+    assert "Task status: banana" in lines
+    assert "ended with `Task status: succeeded` in the log" in lines
 
 
 def test_large_answer_resolved_in_results_from_output_file(

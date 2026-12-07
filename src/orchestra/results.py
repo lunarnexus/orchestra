@@ -22,6 +22,7 @@ from pathlib import Path
 from orchestra.artifacts import Response, Task, recall
 from orchestra.dispatcher import resolve_answer
 from orchestra.guidance import (
+    BUDGET_EXHAUSTED,
     SUCCESS_VERDICTS,
     VERIFIER_ROLE,
     categorize,
@@ -31,6 +32,7 @@ from orchestra.guidance import (
     return_hint,
 )
 from orchestra.queue import Job, JobQueue, QueueError, SessionSnapshot
+from orchestra.task_status import strip_task_status
 
 # Factual line for a job that never ran because a prerequisite failed.
 SKIPPED_LINE = "did not run — prerequisite failed"
@@ -341,6 +343,12 @@ def _job_return(
         # One shared core resolution: the summary is the text the job actually
         # returned, reading the output file when the record kept only a reason.
         summary = resolve_answer(state_dir, run_id, response)
+        if response.failure_category == BUDGET_EXHAUSTED:
+            # Budget wrap-up: the dispatcher-recorded failure is the outcome,
+            # so the report drops the worker's standalone Task status marker
+            # (never a second verdict). The handoff, the recorded reason, the
+            # guidance hint, and the raw records/artifacts are preserved.
+            summary = strip_task_status(summary)
     paths: list[str] = []
     if response is not None and response.transcript is not None:
         paths.append(response.transcript)

@@ -62,7 +62,7 @@ from typing import Any
 from orchestra import reconcile, results
 from orchestra.artifacts import ArtifactsError, Response, recall
 from orchestra.config import OrchestraConfig
-from orchestra.guidance import CANCELLED_BY_REQUEST
+from orchestra.guidance import BUDGET_EXHAUSTED, CANCELLED_BY_REQUEST
 from orchestra.queue import JobQueue, QueueError
 from orchestra.shutdown import OwnedWorker
 from orchestra.status import render_running_meter, render_status, running_role_counts
@@ -930,23 +930,42 @@ class SessionRuntime:
         return status
 
     def _run_failed(self, snap: Any, run_id: str) -> bool:
-        """True when a run holds ANY hard non-success OR any reported-verdict failure.
+        """True when a run holds a retention-worthy hard non-success OR a reported-verdict failure.
 
         A run's reported-failure verdict failure is read through the shared
-        advisory parser (the job's own final answer only). A run is considered
-        failed as soon as one job's queue status is not ``succeeded`` (a hard
-        non-success) or one succeeded job reports a failure verdict. This single
-        boolean drives the close policy for every eligible automatic viewer in
-        the run, so a succeeded builder whose verifier failed is retained too.
+        advisory parser (the job's own final answer only). Budget-exhausted
+        failures are not retention reasons -- they are a scheduling failure to
+        decompose, not an error to inspect -- and neither are the skips their
+        failure cascades: a tracked run's prerequisites are always jobs of
+        that same run, so a skipped job's governing non-budget failed
+        prerequisite is weighed by the failed branch above. Every other hard
+        non-success retains, as does failure evidence that cannot be read, so
+        a succeeded builder whose verifier failed is retained too.
         """
         for job in snap.jobs:
             if job.run_id != run_id:
                 continue
-            if job.status != "succeeded":
-                return True
-            with suppress(Exception):  # a verdict read never fails settlement
-                if results.reports_failure(self._state_dir, run_id, job):
+            if job.status == "succeeded":
+                with suppress(Exception):  # a verdict read never fails settlement
+                    if results.reports_failure(self._state_dir, run_id, job):
+                        return True
+            elif job.status == "failed":
+                if not self._job_budget_exhausted(job):
                     return True
+        return False
+
+    def _job_budget_exhausted(self, job: Any) -> bool:
+        """True when the job's recorded failure category is budget_exhausted.
+
+        Reads the job's own recorded Response records -- the same artifacts
+        the report path reads, never report headers or returned prose. Any
+        evidence that cannot be read keeps the conservative False, so the
+        job is treated as a retained failure.
+        """
+        with suppress(Exception):  # unreadable evidence: treat as a retained failure
+            for record in reversed(recall(self._state_dir, job.run_id, job.job_id)):
+                if isinstance(record, Response):
+                    return record.failure_category == BUDGET_EXHAUSTED
         return False
 
     def _collect_terminal_actions(self, snap: Any) -> list[tuple[str, str, str, bool, bool]]:

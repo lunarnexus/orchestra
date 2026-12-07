@@ -523,6 +523,86 @@ def test_failed_builder_with_skipped_verifier_closes_when_error_flag_on(
     assert len(h.presentation.closed) == 1
 
 
+def test_budget_exhausted_builder_and_skipped_verifier_autoclose(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Budget exhaustion is a scheduling failure, not a tab-retention reason:
+    # with autoclose on and the error flag off, the budget builder's viewer
+    # closes when its run settles (builder failed + verifier skipped by the
+    # budget failure), and the footer still shows the job's own outcome.
+    h = Harness(tmp_path, monkeypatch, autoclose=True, autoclose_error=False)
+    builder = h.add_job()
+    h.add_job(prereq=builder)  # cascaded to skipped on the failure
+    h.identity(builder)
+    footer = h.renderer.status_files[0]
+
+    record_response(
+        h.config.runtime.state_dir,
+        RUN,
+        builder,
+        "failed: budget wrap-up (turn limit)",
+        "handoff continues later\n\nTask status: succeeded",
+        failure_category="budget_exhausted",
+    )
+    h.finish(builder, "failed")  # run settles: builder failed + verifier skipped
+
+    assert _footer(footer) == "failed"  # footer statuses unchanged
+    assert len(h.presentation.closed) == 1
+    assert h.view.tracked_sessions() == ()
+
+
+def test_mixed_budget_and_real_error_run_still_retains(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # A budget failure alone stops retaining, but ANY other failure in the
+    # same run still retains the whole run per the existing policy: the
+    # budget job's viewer is kept open alongside the real-error job's.
+    h = Harness(tmp_path, monkeypatch, autoclose=True, autoclose_error=False)
+    budget_job = h.add_job()
+    error_job = h.add_job()
+    h.identity(budget_job)
+    h.identity(error_job)
+
+    record_response(
+        h.config.runtime.state_dir,
+        RUN,
+        budget_job,
+        "failed: budget wrap-up (turn limit)",
+        "handoff continues later",
+        failure_category="budget_exhausted",
+    )
+    record_response(
+        h.config.runtime.state_dir,
+        RUN,
+        error_job,
+        "failed: exit status 1",
+        "",
+        failure_category="hard_failure",
+    )
+    h.finish(budget_job, "failed")
+    assert h.presentation.closed == []  # run not complete yet; nothing closes
+    h.finish(error_job, "failed")
+
+    assert h.presentation.closed == []  # real error retains the whole run
+    assert set(h.view.tracked_sessions()) == {
+        "native-" + budget_job,
+        "native-" + error_job,
+    }
+
+
+def test_unreadable_failure_evidence_retains_run(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Conservative floor: a failed job whose failure evidence cannot be read
+    # (no Response record at all) is still treated as a retained failure.
+    h = Harness(tmp_path, monkeypatch, autoclose=True, autoclose_error=False)
+    job = h.add_job()
+    h.identity(job)
+
+    h.finish(job, "failed")  # no record_response: evidence unreadable
+    assert h.presentation.closed == []
+
+
 # --- verdict-aware run retention: a reported failure keeps the whole run -----
 
 
