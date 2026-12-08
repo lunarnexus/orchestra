@@ -10,8 +10,8 @@ never reads configuration or the job queue; budgets arrive as arguments.
 
 from __future__ import annotations
 
-from collections.abc import Callable
-from dataclasses import dataclass
+from collections.abc import Callable, Mapping
+from dataclasses import dataclass, field
 from typing import Protocol, runtime_checkable
 
 
@@ -34,6 +34,17 @@ class CommandJob:
 
     job_id: str
     argv: tuple[str, ...]
+
+
+@dataclass(frozen=True)
+class AgentPlan:
+    """Per-job execution plan resolved by the caller from configuration."""
+
+    command: tuple[str, ...]
+    model: str
+    env: Mapping[str, str] = field(default_factory=dict)
+    skill_paths: tuple[str, ...] = ()
+    missing_skills: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)

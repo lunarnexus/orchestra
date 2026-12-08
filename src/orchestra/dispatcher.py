@@ -88,6 +88,22 @@ def _emit(
         on_event(event)
 
 
+def _harness_for(
+    job_id: str, default: Harness, job_harnesses: Mapping[str, Harness] | None
+) -> Harness:
+    """The adapter that owns one job: its mapped adapter, else the default.
+
+    ``job_harnesses`` is keyed by job id, mirroring ``payloads``. The default
+    is the caller-supplied ``harness`` (e.g. for explicit shell jobs); the
+    dispatcher adds no runtime-specific routing and no fallback of its own.
+    The selected adapter owns the job's handle for its whole life: handle
+    creation, execute, and every terminate.
+    """
+    if job_harnesses is None:
+        return default
+    return job_harnesses.get(job_id, default)
+
+
 def _pending_ids(queue: JobQueue, run_id: str) -> set[str]:
     return {job.job_id for job in queue.list_jobs(run_id) if job.status == "pending"}
 
@@ -230,6 +246,13 @@ def record_response(
     two places: the run's whole-record audit file and the job's own records
     view. The view is what Submit hands to a dependent, so a follow-up always
     reads this job's assignment plus the text it actually returned.
+
+    ``native_transcript`` is the evidence link whenever the harness reported
+    one, on success and failure alike: the record points at the worker's own
+    transcript where it lives instead of the captured output file. Captured
+    output is written as always and stays the link when there is no native
+    transcript. The transcript is referenced, never copied, and this one
+    record is the whole of it: no follow-up record patches the link in.
     """
     transcript: str | None = None
     combined_output = _transcript_body(output, error)
@@ -242,7 +265,7 @@ def record_response(
         job_id=job_id,
         timestamp=_now(),
         response=_response_body(reason, output),
-        transcript=(native_transcript or transcript) if failure_category else transcript,
+        transcript=native_transcript or transcript,
         failure_category=failure_category,
     )
     append(state_dir, run_id, record)
@@ -277,6 +300,7 @@ def run(
     on_event: Callable[[JobEvent], None] | None = None,
     dispatcher_token: str | None = None,
     agent_job_ids: Set[str] = frozenset(),
+    job_harnesses: Mapping[str, Harness] | None = None,
 ) -> None:
     """Execute every queued job of ``run_id`` to a terminal state.
 
@@ -298,19 +322,28 @@ def run(
     and marked failed by their workers (dependents are skipped by the queue);
     pending jobs are left pending, and ``run`` returns without executing
     them.
+
+    ``job_harnesses`` optionally maps a job id to the adapter that runs it.
+    The selection happens before the job's handle is created, and that same
+    adapter owns the handle's execute and every terminate (cancellation and
+    hard timeout); unmapped jobs run on the default ``harness``.
     """
     state = _Run()
     while True:
         if stop_event is not None and stop_event.is_set():
             with state.cond:
-                handles = list(state.handles.values())
-            for handle in handles:
+                handles = list(state.handles.items())
+            for job_id, handle in handles:
                 try:
                     # The dispatcher knows, at terminate time, that this stop
                     # was requested: record the cause durably through the
                     # harness so the outcome is never conflated with a hard
-                    # timeout or an unexpected exit.
-                    harness.terminate(handle, CANCEL_REASON_MARK)
+                    # timeout or an unexpected exit. Each handle is terminated
+                    # by the adapter that owns it, per the same mapping the
+                    # worker used when the job started.
+                    _harness_for(job_id, harness, job_harnesses).terminate(
+                        handle, CANCEL_REASON_MARK
+                    )
                 except HarnessError:
                     pass  # handle not started or already gone
             break
@@ -343,6 +376,7 @@ def run(
                     state,
                     on_event,
                     claimed.job_id in agent_job_ids,
+                    job_harnesses,
                 ),
                 daemon=True,  # jobs die with the host process by design
             )
@@ -365,8 +399,13 @@ def _execute_job(
     state: _Run,
     on_event: Callable[[JobEvent], None] | None = None,
     require_task_status: bool = False,
+    job_harnesses: Mapping[str, Harness] | None = None,
 ) -> None:
     """Run one claimed job and record its outcome; always wakes the loop."""
+    # Select this job's adapter before anything else touches it: a job mapped
+    # in ``job_harnesses`` runs on its own adapter, and that same adapter owns
+    # the handle for the job's whole life (new_handle, execute, terminate).
+    harness = _harness_for(job.job_id, harness, job_harnesses)
     # Register the child's execution identity durably as soon as it launches,
     # before its first prompt, so reconciliation can later attribute and
     # terminate a group that outlives a dispatcher that died. Tracking is

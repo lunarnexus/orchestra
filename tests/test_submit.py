@@ -53,14 +53,6 @@ roles:
     env: {}
     skills: []
     auto_verify: false
-  runner:
-    enabled: manual
-    dispatch_hint: Return runner output.
-    harness_config: shell
-    model: "m1"
-    env: {}
-    skills: []
-    auto_verify: true
   locked:
     enabled: disabled
     dispatch_hint: Return locked result.
@@ -96,9 +88,6 @@ HARNESSES_YAML = """
 pi:
   harness: pi
   command: ["pi"]
-shell:
-  harness: shell
-  command: ["sh", "-c"]
 """
 
 # A harness config for a runtime Orchestra does not implement: declared here
@@ -317,7 +306,7 @@ def test_unknown_role_error_lists_callable_roles(
         _submit(queue, config, Assignment(goal="x", role="ghost"))
     msg = str(exc_info.value)
     # Callable (manual) roles must appear in the error.
-    for name in ("builder", "plain", "runner", "skilled"):
+    for name in ("builder", "plain", "skilled"):
         assert name in msg, f"callable role {name!r} missing from error"
     # Disabled and automation-only roles must NOT appear.
     for name in ("locked", "verifier"):
@@ -676,28 +665,22 @@ def test_chained_assignment_claims_in_order(
     assert queue.get_job(second_job.job_id).status == "succeeded"
 
 
-def test_end_to_end_dispatcher_shell_with_auto_verify(
+def test_end_to_end_dispatcher_with_auto_verify(
     queue: JobQueue, config: OrchestraConfig, tmp_path: Path
 ) -> None:
-    submission = _submit(
-        queue,
-        config,
-        Assignment(goal="run the command", role="runner", payload=("echo", "hello")),
-    )
+    submission = _submit(queue, config, Assignment(goal="build the thing"))
     run_id = submission.run_id
     jobs = queue.list_jobs(run_id)
-    assert len(jobs) == 2  # runner + auto verifier
-    payloads = dict(submission.payloads)
-    payloads[jobs[1].job_id] = ("echo", "verified")
+    assert len(jobs) == 2  # builder + auto verifier
     run(
         queue,
         config.runtime.state_dir,
-        ShellHarness(),
+        _OrderHarness({}),
         run_id,
         global_limit=config.runtime.concurrency.global_limit,
         per_session_limit=config.runtime.concurrency.per_session_limit,
         model_limits={name: ml.concurrency for name, ml in config.catalog.model_limits.items()},
-        payloads=payloads,
+        payloads=dict(submission.payloads),
     )
     statuses = [job.status for job in queue.list_jobs(run_id)]
     assert statuses == ["succeeded", "succeeded"]
@@ -730,16 +713,15 @@ def test_skills_survive_alongside_existing_submission_data(
         queue,
         config,
         Assignment(goal="build", role="skilled"),
-        Assignment(goal="run", role="runner", payload=("echo", "hello")),
+        Assignment(goal="ship it", role="builder"),
     )
     jobs = queue.list_jobs(submission.run_id)
-    assert jobs[0].role == "skilled"
-    assert jobs[1].role == "runner"
-    # Agent job payload is its assembled prompt; shell job keeps argv.
-    assert submission.payloads[jobs[1].job_id] == ("echo", "hello")
+    assert [job.role for job in jobs] == ["skilled", "builder", "verifier"]
+    # Every job's payload is its own assembled agent prompt.
     assert submission.payloads[jobs[0].job_id][0].startswith("Role: skilled")
+    assert submission.payloads[jobs[1].job_id][0].startswith("Role: builder")
     assert submission.payloads[jobs[2].job_id][0].startswith("Role: verifier")
-    # jobs: skilled builder, runner, auto verifier (empty verifier skills).
+    # jobs: skilled builder, plain builder, auto verifier (empty verifier skills).
     assert submission.skills == {
         jobs[0].job_id: ("orch-builder", "builder"),
         jobs[1].job_id: (),
@@ -910,22 +892,25 @@ def test_verifier_reference_excludes_parent_context_leak(
     assert verifier_task.inputs[0]["path"] == str(handoff)
 
 
-def test_shell_job_keeps_argv_payload_and_bare_goal_record(
+def test_raw_argv_is_not_a_submission_channel(
     queue: JobQueue, config: OrchestraConfig
 ) -> None:
-    submission = _submit(
-        queue,
-        config,
-        Assignment(goal="run it", role="runner", payload=("echo", "hello")),
-    )
-    (job, _verifier) = queue.list_jobs(submission.run_id)  # runner auto-verifies
-    assert submission.payloads[job.job_id] == ("echo", "hello")
-    (task,) = [
-        r
-        for r in recall(config.runtime.state_dir, submission.run_id, job.job_id)
-        if isinstance(r, Task)
-    ]
-    assert task.prompt == "run it"
+    """Every assignment is an agent assignment: raw argv cannot be submitted.
+
+    Standalone command jobs are retired. Execution argv is not a submission
+    input, so the only payload Submit produces is each job's own assembled
+    agent prompt — for the directly submitted job and for the follow-up it
+    queues for itself alike.
+    """
+    with pytest.raises(TypeError, match="payload"):
+        Assignment(goal="run it", role="plain", payload=("echo", "hello"))
+
+    submission = _submit(queue, config, Assignment(goal="build it"))
+    builder_job, verifier_job = queue.list_jobs(submission.run_id)
+    assert [builder_job.role, verifier_job.role] == ["builder", "verifier"]
+    for job, header in ((builder_job, "Role: builder"), (verifier_job, "Role: verifier")):
+        (prompt,) = submission.payloads[job.job_id]
+        assert prompt.startswith(header + "\n\n")
 
 
 def test_invalid_submissions_are_loud(queue: JobQueue, config: OrchestraConfig) -> None:

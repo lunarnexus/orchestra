@@ -30,9 +30,8 @@ import pytest
 
 import orchestra.cli as cli_mod
 from orchestra.dispatcher import JobEvent, run
-from orchestra.harness import Budgets, CommandJob, Outcome
+from orchestra.harness import AgentPlan, Budgets, CommandJob, Outcome
 from orchestra.pi_harness import (
-    AgentPlan,
     PiHarness,
     _find_transcript,
     _PiRpcHandle,

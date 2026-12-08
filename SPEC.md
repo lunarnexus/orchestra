@@ -2,7 +2,7 @@
 
 ## Purpose
 
-Orchestra accepts any job supported by a harness plugin, determines its configured prerequisites and follow-ups, executes the work, passes artifacts/data/context between jobs, and returns results to the calling orchestrator session. Subagent dispatch and external commands are supported job types.
+Orchestra accepts any job supported by a harness plugin, determines its configured prerequisites and follow-ups, executes the work, passes artifacts/data/context between jobs, and returns results to the calling orchestrator session. Subagent dispatch is a supported job type.
 
 The orchestrator submits the assignment. Orchestra handles its internal multi-job sequence without requiring the orchestrator to submit each step.
 
@@ -53,7 +53,7 @@ Detailed evidence belongs in the assigned artifact. Incomplete and failed return
 
 This is the contract core depends on, not a transfer of core responsibilities to plugins. `SPEC_PLUGINS.md` defines plugin obligations and visible acceptance outcomes. Core remains responsible for submission, state, scheduling, budgets, report assembly, help, configuration, and generic guidance.
 
-Provide one shared execution contract for anything the dispatcher can execute, including shell commands, Pi, and Hermes. Each integration is one plugin that handles execution and its supported host functions.
+Provide one shared execution contract for anything the dispatcher can execute, including Pi and Hermes. Each integration is one plugin that handles execution and its supported host functions.
 
 - Implements runtime-specific launch, completion observation, cancellation, and return handling. Launches commands with argv; assignment text is data, not shell syntax.
 - Translates supported native commands, tools, context, UI, and messages into consistent Orchestra requests and responses.
@@ -86,7 +86,7 @@ Submit owns configured automation. It does not ask the orchestrator to launch a 
 
 Tracks jobs and schedules them according to dependencies, prerequisites, and concurrency limits.
 
-- Accepts any job supported by a harness plugin, including agent jobs and external-command jobs.
+- Accepts any job supported by a harness plugin, including agent jobs.
 - Tracks submitted jobs and their outcomes.
 - Allows dispatch only when all prerequisites and concurrency requirements are satisfied.
 - Records sequence numbers and dependency links to show and verify each job chain.
@@ -98,7 +98,7 @@ Submit creates prerequisite/follow-up jobs. The queue determines when they can e
 
 Executes the job selected by the queue through the shared harness plugin contract.
 
-- Executes supported job types through plugins, including subagent dispatch and external commands.
+- Executes supported job types through plugins, including subagent dispatch.
 - Uses a consistent interface regardless of the selected runtime.
 - Observes job completion.
 - Enforces hard execution timeouts separately from soft-time and turn budgets. Cancellation and hard timeout terminate owned execution, including its process group where applicable.
@@ -169,7 +169,7 @@ Autoclose applies only to viewers opened automatically as part of dispatch; a us
 
 A single shared guidance parser recognizes a reported failure when any one line of a job's authoritative final answer pairs a verdict mention with a `fail*` token, case-insensitively (for example `## Verification Verdict: FAILED`), in addition to the existing colon-verdict form; both tokens must fall on the same line and a lone `fail` without a verdict never matches. The check reads only the job's own resolved final answer through the existing report path, never native tool output or surrounding context. It is a narrow, owner-approved reported-verdict heuristic used for the advisory report category (it can widen the existing `verification_disagreement` detection to heading-style forms) and for the live-view footer and run-retention decision above; it is not an authoritative classifier and never changes a queue status, an outcome, dependency release, submit behavior, auto-verify, report acceptance, execution categorization, or any execution/verification semantics. A succeeded job reporting such a failure keeps its queue status unchanged and is shown in the viewer footer under a distinct generic terminal label (`Reported failure`) that is separate from the process status label; a missing verdict keeps the existing behavior.
 
-On-demand viewing is invoked through the shared core operation and presented by plugins as `orch_status(action="liveview", sessionId=...)` and `/orch liveview <session-id>`, used only when the user explicitly asks. The session id accepts a native session id or an Orchestra job id from the acknowledgement/report; a job id resolves through the configured harness mapping to that subagent's native session, never the parent session shown in the report header. It remains available even when automatic opening is disabled and supports arbitrary supported local sessions. Automatic opening, when enabled, opens once for each actually started subagent (including automatic verifiers, not queued or shell-command jobs). Shipped defaults are `liveview_enabled: true`, `liveview_follow_focus: true`, `liveview_autoclose: false`, and `liveview_autoclose_error: false`; these four keys parse as strict top-level booleans in the runtime config and remain editable.
+On-demand viewing is invoked through the shared core operation and presented by plugins as `orch_status(action="liveview", sessionId=...)` and `/orch liveview <session-id>`, used only when the user explicitly asks. The session id accepts a native session id or an Orchestra job id from the acknowledgement/report; a job id resolves through the configured harness mapping to that subagent's native session, never the parent session shown in the report header. It remains available even when automatic opening is disabled and supports arbitrary supported local sessions. Automatic opening, when enabled, opens once for each actually started subagent (including automatic verifiers, not queued jobs). Shipped defaults are `liveview_enabled: true`, `liveview_follow_focus: true`, `liveview_autoclose: false`, and `liveview_autoclose_error: false`; these four keys parse as strict top-level booleans in the runtime config and remain editable.
 
 ## Program flow
 
@@ -241,7 +241,7 @@ Core tests protect shared functionality and contracts. Plugin-specific and insta
 - Test complete dispatch, dependency, execution, handoff, follow-up, and return journeys.
 - Verify that manual and automatic operations use the same submission process.
 - Verify that every job goes through Submit, including internally submitted jobs, and receives its own normal processing.
-- Cover external-command and subagent success, errors, and incomplete returns.
+- Cover subagent success, errors, and incomplete returns.
 - Cover budget handoffs and preservation of completed work.
 - Cover builder/verifier results and guidance.
 - Use real LLM calls whenever possible. Model variability must not break Orchestra's functions or lose their outcomes.

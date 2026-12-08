@@ -8,9 +8,10 @@ reaches the turn limit, the harness sends one ``steer`` message carrying
 the configured budget intervention prompt. The subagent's native session
 file is located and recorded as the outcome transcript.
 
-Non-agent (external command) jobs are delegated to :class:`ShellHarness`.
-Jobs whose configured skills cannot be resolved fail fast with a clear
-note instead of silently running without them.
+A job this adapter has no plan for is a routing fault, not runnable work:
+it fails loudly instead of being handed to any other runner. Jobs whose
+configured skills cannot be resolved fail fast with a clear note instead of
+silently running without them.
 
 The command template comes from ``harnesses.yaml`` and must select RPC
 mode (``--mode rpc``); a ``{prompt}`` placeholder is rejected because RPC
@@ -28,13 +29,12 @@ import threading
 import time
 from collections.abc import Callable, Mapping
 from contextlib import suppress
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from pathlib import Path
 from typing import IO
 
 from orchestra.dispatch_guard import mark_child_dispatch_env
-from orchestra.harness import Budgets, CommandJob, Handle, HarnessError, Outcome
-from orchestra.shell import ShellHarness
+from orchestra.harness import AgentPlan, Budgets, CommandJob, Handle, HarnessError, Outcome
 from orchestra.terminate import launch_start_time, terminate_group
 
 # Recorded outcome reasons carry this mark (see orchestra.guidance) so the
@@ -76,17 +76,6 @@ def _filter_stderr(chunks: list[str]) -> str:
     return "\n".join(kept).strip()
 
 
-@dataclass(frozen=True)
-class AgentPlan:
-    """Per-job execution plan resolved by the caller from configuration."""
-
-    command: tuple[str, ...]
-    model: str
-    env: Mapping[str, str] = field(default_factory=dict)
-    skill_paths: tuple[str, ...] = ()
-    missing_skills: tuple[str, ...] = ()
-
-
 @dataclass
 class JobExecutionNote:
     """Post-execution detail the caller records with the job's response."""
@@ -117,7 +106,6 @@ class PiHarness:
     def __init__(self, plans: Mapping[str, AgentPlan], budget_prompt: str) -> None:
         self._plans = dict(plans)
         self._budget_prompt = budget_prompt
-        self._shell = ShellHarness()
         self._notes: dict[str, JobExecutionNote] = {}
 
     @property
@@ -132,7 +120,7 @@ class PiHarness:
     ) -> Outcome:
         plan = self._plans.get(job.job_id)
         if plan is None:
-            return self._shell.execute(job, budgets, handle)
+            raise HarnessError(f"no agent plan for Pi job {job.job_id!r}")
         assert isinstance(handle, _PiRpcHandle) or handle is None
         rpc_handle = handle if isinstance(handle, _PiRpcHandle) else _PiRpcHandle()
         note = self.note_for(job.job_id)

@@ -19,8 +19,8 @@ from pathlib import Path
 import pytest
 
 from orchestra.guidance import CANCEL_REASON_MARK
-from orchestra.harness import Budgets, CommandJob, HarnessError, Outcome
-from orchestra.pi_harness import BUDGET_SOFT_REASON, BUDGET_TURN_REASON, AgentPlan, PiHarness
+from orchestra.harness import AgentPlan, Budgets, CommandJob, HarnessError, Outcome
+from orchestra.pi_harness import BUDGET_SOFT_REASON, BUDGET_TURN_REASON, PiHarness
 from orchestra.queue import JobQueue
 
 STUB_PI = r"""
@@ -111,7 +111,6 @@ def _wait_process(handle: object, timeout: float = 5.0) -> None:
 def test_agent_response_reaches_assembled_return(
     tmp_path: Path, stub_script: Path, sessions_dir: Path, wrap_up: bool
 ) -> None:
-    from orchestra.cli import _record_notes
     from orchestra.config import load_orchestra_config
     from orchestra.dispatcher import run
     from orchestra.queue import JobQueue
@@ -138,7 +137,6 @@ def test_agent_response_reaches_assembled_return(
             queue, tmp_path, harness, submission.run_id,
             global_limit=1, per_session_limit=1, payloads=submission.payloads,
         )
-        _record_notes(config, submission.run_id, submission.jobs, harness)
         result = assemble(queue, tmp_path, config.prompts, submission.run_id)
         if wrap_up:
             assert result.jobs[0].status == "failed"
@@ -224,9 +222,9 @@ def test_budget_reason_persisted_before_dependent_without_cli_notes(
     Regression for the budget-reason ownership route: the dispatcher must
     persist the wrap-up reason into the run record at completion, before the
     queue releases (here skips) the verifier dependent and before guidance
-    categorizes, so the late ``_record_notes`` CLI step is not what makes a
-    budget run report as ``budget_exhausted``. Uses the controlled RPC stub
-    only; no live pi, model, or global session.
+    categorizes, so the dispatcher alone is what makes a budget run report as
+    ``budget_exhausted``. Uses the controlled RPC stub only; no live pi, model,
+    or global session.
     """
     from orchestra.config import load_orchestra_config
     from orchestra.dispatcher import recorded_reasons, run
@@ -251,7 +249,7 @@ def test_budget_reason_persisted_before_dependent_without_cli_notes(
             {builder.job_id: plan(stub_script, STUB_WAIT_STEER="1", STUB_TURNS="2")},
             "budget!",
         )
-        # Deliberately NO _record_notes call: only the dispatcher runs.
+        # Only the dispatcher runs here.
         run(
             queue, tmp_path, harness, submission.run_id,
             global_limit=1, per_session_limit=1, payloads=dict(submission.payloads),
@@ -259,7 +257,7 @@ def test_budget_reason_persisted_before_dependent_without_cli_notes(
         assert queue.get_job(builder.job_id).status == "failed"
         assert queue.get_job(verifier.job_id).status == "skipped"
         # The budget reason is already in the dispatcher-recorded answer, so
-        # guidance categorizes budget_exhausted without the CLI note pass.
+        # guidance categorizes budget_exhausted from the dispatcher's own record.
         reasons = recorded_reasons(tmp_path, submission.run_id)
         assert BUDGET_TURN_REASON in reasons[builder.job_id]
         assert assemble(queue, tmp_path, config.prompts, submission.run_id).category == BUDGET_EXHAUSTED
@@ -451,12 +449,16 @@ def test_prompt_placeholder_template_is_rejected(stub_script: Path, sessions_dir
         harness.execute(CommandJob("j1", ("prompt",)), Budgets())
 
 
-def test_unknown_job_delegates_to_shell(tmp_path: Path, stub_script: Path, sessions_dir: Path) -> None:
+def test_job_without_a_plan_is_not_executed(tmp_path: Path, stub_script: Path, sessions_dir: Path) -> None:
+    """An unmapped job fails loudly; the adapter runs nothing else for it.
+
+    Routing every job is the entry point's responsibility. A job this adapter
+    has no plan for is a routing fault, so it raises instead of handing the
+    job's payload to some other runner.
+    """
     harness = PiHarness({}, "budget!")
-    outcome = harness.execute(CommandJob("j2", ("/bin/echo", "hello")), Budgets())
-    assert outcome.success
-    assert outcome.output == "hello\n"
-    assert outcome.transcript is None
+    with pytest.raises(HarnessError, match="no agent plan"):
+        harness.execute(CommandJob("j2", ("/bin/echo", "hello")), Budgets())
 
 
 # --- Item 7: a child that dies without its settle sentinel ------------------

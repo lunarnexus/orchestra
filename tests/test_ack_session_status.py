@@ -80,16 +80,10 @@ def _stub_run(monkeypatch: pytest.MonkeyPatch) -> None:
     from orchestra.lifetime import DispatcherLifetimeLock
 
     monkeypatch.setattr(cli_mod, "run_dispatcher", lambda *a, **kw: None)
-    monkeypatch.setattr(cli_mod, "_record_notes", lambda *a, **kw: None)
     monkeypatch.setattr(
         cli_mod,
         "assemble",
         lambda *a, **kw: type("A", (), {"run_id": "r", "category": "all_succeeded", "hint": "ok", "note": "", "jobs": ()})(),
-    )
-    monkeypatch.setattr(
-        cli_mod,
-        "_harness_for",
-        lambda *a, **kw: type("H", (), {"note_for": lambda s, j: type("N", (), {"transcript": None})()})(),
     )
     monkeypatch.setattr(
         cli_mod, "_stop_event", lambda *a, **kw: type("E", (), {"is_set": lambda s: False, "stop_requested": False})()

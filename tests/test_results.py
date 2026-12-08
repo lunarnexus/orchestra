@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import json
-from collections.abc import Iterator
+from collections.abc import Iterator, Sequence
 from pathlib import Path
 
 import pytest
@@ -43,7 +43,7 @@ roles:
   builder:
     enabled: manual
     dispatch_hint: Return builder changes.
-    harness_config: shell
+    harness_config: pi
     model: "m1"
     env: {}
     skills: []
@@ -59,7 +59,7 @@ roles:
   plain:
     enabled: manual
     dispatch_hint: Return plain result.
-    harness_config: shell
+    harness_config: pi
     model: "m1"
     env: {}
     skills: []
@@ -125,13 +125,17 @@ def _submit_and_run(
     config: OrchestraConfig,
     state_dir: Path,
     *assignments: Assignment,
+    commands: Sequence[tuple[str, ...]] = (),
     verifier_payload: tuple[str, ...] | None = None,
 ) -> str:
     submission = submit(state_dir, queue, config, SESSION, list(assignments))
     payloads = dict(submission.payloads)
+    # Every directly-submitted job runs its own deterministic command; an
+    # auto-verify follow-up, when Submit queues one, is always the run's last
+    # job and takes the separate verifier payload.
+    for job, command in zip(submission.jobs[: len(assignments)], commands):
+        payloads[job.job_id] = command
     if verifier_payload is not None:
-        # Shell verifiers need an explicit command payload; agent harnesses
-        # would get theirs from the plugin.
         payloads[submission.jobs[-1].job_id] = verifier_payload
     run(
         queue,
@@ -149,7 +153,8 @@ def test_full_success_journey(queue: JobQueue, config: OrchestraConfig, tmp_path
         queue,
         config,
         state_dir,
-        Assignment(goal="do the thing", payload=("true",)),
+        Assignment(goal="do the thing"),
+        commands=[("true",)],
         verifier_payload=("true",),
     )
 
@@ -179,7 +184,8 @@ def test_failed_verifier_command_is_execution_failure(queue: JobQueue, config: O
         queue,
         config,
         state_dir,
-        Assignment(goal="do the thing", payload=("true",)),
+        Assignment(goal="do the thing"),
+        commands=[("true",)],
         verifier_payload=("false",),
     )
 
@@ -202,7 +208,8 @@ def test_budget_exhausted_preserves_child_response(
         queue,
         config,
         state_dir,
-        Assignment(goal="do the thing", role="plain", payload=("false",)),
+        Assignment(goal="do the thing", role="plain"),
+        commands=[("false",)],
     )
     child_text = "failed: budget wrap-up (turn limit reached)"
     job_id = queue.list_jobs(run_id)[0].job_id
@@ -234,7 +241,8 @@ def test_budget_exhausted_report_omits_worker_task_status(
         queue,
         config,
         state_dir,
-        Assignment(goal="do the thing", payload=("false",)),
+        Assignment(goal="do the thing"),
+        commands=[("false",)],
         verifier_payload=("true",),
     )
     builder_id = queue.list_jobs(run_id)[0].job_id
@@ -299,8 +307,9 @@ def test_mixed_budget_and_real_error_report_strips_only_budget_marker(
         queue,
         config,
         state_dir,
-        Assignment(goal="hard job", role="plain", payload=hard_payload),
-        Assignment(goal="budget job", role="plain", payload=("false",)),
+        Assignment(goal="hard job", role="plain"),
+        Assignment(goal="budget job", role="plain"),
+        commands=[hard_payload, ("false",)],
     )
     jobs = queue.list_jobs(run_id)
     budget_id = jobs[1].job_id
@@ -365,7 +374,8 @@ def test_large_answer_resolved_in_results_from_output_file(
         queue,
         config,
         state_dir,
-        Assignment(goal="emit a large answer", role="plain", payload=payload),
+        Assignment(goal="emit a large answer", role="plain"),
+        commands=[payload],
     )
 
     (record,) = [
@@ -388,7 +398,8 @@ def test_failure_with_skipped_dependent(
         queue,
         config,
         state_dir,
-        Assignment(goal="do the thing", payload=("sh", "-c", "echo boom; exit 1")),
+        Assignment(goal="do the thing"),
+        commands=[("sh", "-c", "echo boom; exit 1")],
         verifier_payload=("true",),
     )
 
@@ -416,7 +427,8 @@ def test_uses_real_project_prompts(queue: JobQueue, config: OrchestraConfig, tmp
         queue,
         config,
         state_dir,
-        Assignment(goal="do the thing", payload=("true",)),
+        Assignment(goal="do the thing"),
+        commands=[("true",)],
         verifier_payload=("true",),
     )
 
@@ -437,7 +449,8 @@ def test_single_role_success_hint_is_role_neutral(
         queue,
         config,
         state_dir,
-        Assignment(goal="do the thing", role="plain", payload=("true",)),
+        Assignment(goal="do the thing", role="plain"),
+        commands=[("true",)],
     )
 
     result = assemble(queue, state_dir, real_prompts, run_id)
@@ -454,7 +467,8 @@ def test_deterministic(queue: JobQueue, config: OrchestraConfig, tmp_path: Path)
         queue,
         config,
         state_dir,
-        Assignment(goal="do the thing", payload=("true",)),
+        Assignment(goal="do the thing"),
+        commands=[("true",)],
         verifier_payload=("true",),
     )
 
@@ -480,7 +494,7 @@ def test_multistep_chain_has_ordered_job_boundaries(
         queue,
         config,
         SESSION,
-        [Assignment(goal="first step", role="plain", payload=("sh", "-c", "echo one"))],
+        [Assignment(goal="first step", role="plain")],
     )
     (first_job,) = queue.list_jobs(first.run_id)
     run(
@@ -501,7 +515,6 @@ def test_multistep_chain_has_ordered_job_boundaries(
             Assignment(
                 goal="second step",
                 role="plain",
-                payload=("sh", "-c", "echo two"),
                 prerequisites=(first_job.job_id,),
             )
         ],
@@ -554,7 +567,7 @@ def test_non_terminal_run_is_loud(
 ) -> None:
     state_dir = tmp_path / "state"
     submission = submit(
-        state_dir, queue, config, SESSION, [Assignment(goal="do the thing", payload=("true",))]
+        state_dir, queue, config, SESSION, [Assignment(goal="do the thing")]
     )
 
     with pytest.raises(ResultsError, match="not terminal"):
@@ -593,7 +606,8 @@ def test_verifier_prose_verdict_fail_is_semantic_disagreement(
         queue,
         config,
         state_dir,
-        Assignment(goal="implement feature", payload=("true",)),
+        Assignment(goal="implement feature"),
+        commands=[("true",)],
         verifier_payload=verifier_cmd,
     )
 
@@ -644,7 +658,8 @@ def test_verifier_heading_verdict_failed_is_semantic_disagreement(
         queue,
         config,
         state_dir,
-        Assignment(goal="implement feature", payload=("true",)),
+        Assignment(goal="implement feature"),
+        commands=[("true",)],
         verifier_payload=verifier_cmd,
     )
 
@@ -666,7 +681,8 @@ def test_verifier_prose_verdict_pass_does_not_trigger_disagreement(
         queue,
         config,
         state_dir,
-        Assignment(goal="implement feature", payload=("true",)),
+        Assignment(goal="implement feature"),
+        commands=[("true",)],
         verifier_payload=verifier_cmd,
     )
 
@@ -685,7 +701,8 @@ def test_verifier_prose_verdict_na_does_not_trigger_disagreement(
         queue,
         config,
         state_dir,
-        Assignment(goal="implement feature", payload=("true",)),
+        Assignment(goal="implement feature"),
+        commands=[("true",)],
         verifier_payload=verifier_cmd,
     )
 
@@ -704,7 +721,8 @@ def test_verifier_unknown_verdict_not_invented_as_pass(
         queue,
         config,
         state_dir,
-        Assignment(goal="implement feature", payload=("true",)),
+        Assignment(goal="implement feature"),
+        commands=[("true",)],
         verifier_payload=verifier_cmd,
     )
 
@@ -787,7 +805,8 @@ def test_reports_failure_ignores_native_tool_payload_when_final_answer_clean(
         queue,
         config,
         state_dir,
-        Assignment(goal="implement feature", payload=("true",)),
+        Assignment(goal="implement feature"),
+        commands=[("true",)],
         verifier_payload=verifier_cmd,
     )
 
@@ -834,7 +853,8 @@ def test_resolve_answer_reads_final_answer_not_transcript_pointer_body(
         queue,
         config,
         state_dir,
-        Assignment(goal="implement feature", payload=("true",)),
+        Assignment(goal="implement feature"),
+        commands=[("true",)],
         verifier_payload=verifier_cmd,
     )
     verifier = _verifier_job(queue, run_id)
@@ -876,7 +896,8 @@ def test_reports_failure_true_on_final_answer_broad_line_status_unchanged(
         queue,
         config,
         state_dir,
-        Assignment(goal="implement feature", payload=("true",)),
+        Assignment(goal="implement feature"),
+        commands=[("true",)],
         verifier_payload=verifier_cmd,
     )
 
@@ -912,7 +933,8 @@ def test_reports_failure_matches_final_answer_quoted_or_negated_fail_verdict(
         queue,
         config,
         state_dir,
-        Assignment(goal="implement feature", payload=("true",)),
+        Assignment(goal="implement feature"),
+        commands=[("true",)],
         verifier_payload=verifier_cmd,
     )
 

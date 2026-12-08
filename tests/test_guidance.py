@@ -3,13 +3,14 @@
 from __future__ import annotations
 
 import sqlite3
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from pathlib import Path
 
 import pytest
 
+from orchestra.artifacts import Response, recall
 from orchestra.config import OrchestraConfig, load_orchestra_config
-from orchestra.dispatcher import recorded_reasons, run
+from orchestra.dispatcher import run
 from orchestra.guidance import (
     ALL_SUCCEEDED,
     BUDGET_EXHAUSTED,
@@ -26,8 +27,8 @@ from orchestra.guidance import (
     reports_failure_line,
     return_hint,
 )
+from orchestra.harness import Budgets, CommandJob, Handle, Outcome
 from orchestra.queue import JobQueue
-from orchestra.shell import ShellHarness
 from orchestra.submit import Assignment, submit
 
 PROMPTS = {
@@ -50,7 +51,7 @@ roles:
   builder:
     enabled: manual
     dispatch_hint: Return builder changes.
-    harness_config: shell
+    harness_config: pi
     model: "m1"
     env: {}
     skills: []
@@ -58,7 +59,7 @@ roles:
   verifier:
     enabled: auto
     dispatch_hint: Return verdict and evidence.
-    harness_config: shell
+    harness_config: pi
     model: "m1"
     env: {}
     skills: []
@@ -66,7 +67,7 @@ roles:
   runner:
     enabled: manual
     dispatch_hint: Return runner output.
-    harness_config: shell
+    harness_config: pi
     model: "m1"
     env: {}
     skills: []
@@ -87,9 +88,9 @@ default_mode: 'off'
 """
 
 HARNESSES_YAML = """
-shell:
-  harness: shell
-  command: ["sh", "-c"]
+pi:
+  harness: pi
+  command: ["pi"]
 """
 
 
@@ -316,22 +317,70 @@ def test_acknowledgement_present_and_missing() -> None:
         acknowledgement({})
 
 
-def _dispatch(
-    config: OrchestraConfig,
-    queue: JobQueue,
-    argv: tuple[str, ...],
-) -> str:
+class _ScenarioHandle:
+    """Handle for :class:`_ScenarioHarness`; nothing is ever launched."""
+
+    on_launch: Callable[[int, float | None], None] | None = None
+
+
+class _ScenarioHarness:
+    """Deterministic agent harness reporting one canned outcome per job.
+
+    It stands in for a real agent runtime so the journeys still exercise the
+    supported submission path -- Submit's gate and assembled prompt, the queue,
+    and the dispatcher's recorded outcome -- with no host, no model, and no
+    external command. What varies between scenarios is exactly what a runtime
+    reports: success, a plain failure, or a budget-limited wrap-up.
+    """
+
+    def __init__(self, outcome: Outcome) -> None:
+        self._outcome = outcome
+
+    def new_handle(self) -> Handle:
+        return _ScenarioHandle()
+
+    def execute(
+        self, job: CommandJob, budgets: Budgets, handle: Handle | None = None
+    ) -> Outcome:
+        return self._outcome
+
+    def terminate(self, handle: Handle, reason: str | None = None) -> None:
+        return None
+
+
+def _outcome(
+    *,
+    success: bool,
+    output: str = "",
+    reason: str | None = None,
+    failure_category: str | None = None,
+) -> Outcome:
+    """One canned runtime outcome; a failure names its own recorded cause."""
+    return Outcome(
+        success=success,
+        exit_status=0 if success else 1,
+        output=output,
+        error="",
+        started_at=0.0,
+        finished_at=1.0,
+        reason=reason,
+        failure_category=failure_category,
+    )
+
+
+def _dispatch(config: OrchestraConfig, queue: JobQueue, outcome: Outcome) -> str:
+    """Submit one normal agent assignment and execute it deterministically."""
     submission = submit(
         config.runtime.state_dir,
         queue,
         config,
         "sess-main",
-        [Assignment(goal="run", role="runner", payload=argv)],
+        [Assignment(goal="run", role="runner")],
     )
     run(
         queue,
         config.runtime.state_dir,
-        ShellHarness(),
+        _ScenarioHarness(outcome),
         submission.run_id,
         global_limit=4,
         per_session_limit=4,
@@ -340,14 +389,28 @@ def _dispatch(
     return submission.run_id
 
 
+def _recorded_categories(state_dir: Path, run_id: str) -> dict[str, str]:
+    """The failure categories the dispatcher recorded for this run's jobs.
+
+    Guidance categorizes a run from recorded causes, so the journeys read the
+    same persisted categories Results reads instead of reconstructing them.
+    """
+    categories: dict[str, str] = {}
+    for record in recall(state_dir, run_id):
+        if isinstance(record, Response) and record.failure_category is not None:
+            categories[record.job_id] = record.failure_category
+    return categories
+
+
 def test_integration_success_derives_all_succeeded_hint(
     tmp_path: Path, config: OrchestraConfig
 ) -> None:
     queue = JobQueue(tmp_path / "ok.db")
     try:
-        run_id = _dispatch(config, queue, ("true",))
-        reasons = recorded_reasons(config.runtime.state_dir, run_id)
-        category = derive_return_category(queue, run_id, reasons)
+        run_id = _dispatch(config, queue, _outcome(success=True, output="the work is done"))
+        category = derive_return_category(
+            queue, run_id, _recorded_categories(config.runtime.state_dir, run_id)
+        )
         assert category == ALL_SUCCEEDED
         assert return_hint(PROMPTS, category) == "all good"
     finally:
@@ -359,9 +422,10 @@ def test_integration_failure_derives_hard_failure_hint(
 ) -> None:
     queue = JobQueue(tmp_path / "bad.db")
     try:
-        run_id = _dispatch(config, queue, ("false",))
-        reasons = recorded_reasons(config.runtime.state_dir, run_id)
-        category = derive_return_category(queue, run_id, reasons)
+        run_id = _dispatch(config, queue, _outcome(success=False, output="boom"))
+        category = derive_return_category(
+            queue, run_id, _recorded_categories(config.runtime.state_dir, run_id)
+        )
         assert category == HARD_FAILURE
         assert return_hint(PROMPTS, category) == "hard failed"
     finally:
@@ -373,14 +437,21 @@ def test_integration_budget_wrap_up_reason_derives_budget_exhausted_hint(
 ) -> None:
     queue = JobQueue(tmp_path / "budget.db")
     try:
-        run_id = _dispatch(config, queue, ("false",))
-        job_id = queue.list_jobs(run_id)[0].job_id
-        # Simulate exactly what a budget-limited plugin records: the failed
-        # job's Response records the budget category separately from its text.
-        category = derive_return_category(
+        run_id = _dispatch(
+            config,
             queue,
-            run_id,
-            {job_id: BUDGET_EXHAUSTED},
+            # Exactly what a budget-limited plugin reports: a failed outcome
+            # whose reason marks the wrap-up and whose recorded category is the
+            # budget one, carried separately from the text it returned.
+            _outcome(
+                success=False,
+                output="partial work",
+                reason="budget wrap-up: turn limit reached",
+                failure_category=BUDGET_EXHAUSTED,
+            ),
+        )
+        category = derive_return_category(
+            queue, run_id, _recorded_categories(config.runtime.state_dir, run_id)
         )
         assert category == BUDGET_EXHAUSTED
         assert return_hint(PROMPTS, category) == "budget hit"

@@ -344,7 +344,6 @@ def test_dispatch_ack_includes_task_label_when_supplied(
         cli_mod, "submit", lambda *a, **kw: fake_sub
     )
     monkeypatch.setattr(cli_mod, "run_dispatcher", lambda *a, **kw: None)
-    monkeypatch.setattr(cli_mod, "_record_notes", lambda *a, **kw: None)
     monkeypatch.setattr(cli_mod, "assemble", lambda *a, **kw: type("A", (), {
         "run_id": "r-lbl",
         "category": "all_succeeded",
@@ -352,9 +351,6 @@ def test_dispatch_ack_includes_task_label_when_supplied(
         "note": "",
         "jobs": (),
     })())
-    monkeypatch.setattr(
-        cli_mod, "_harness_for", lambda *a, **kw: type("H", (), {"note_for": lambda s, j: type("N", (), {"transcript": None})()})()
-    )
     monkeypatch.setattr(
         cli_mod, "_stop_event", lambda *a, **kw: type("E", (), {"is_set": lambda s: False, "stop_requested": False})()
     )
@@ -413,7 +409,6 @@ def test_dispatch_ack_omits_task_label_when_absent(
 
     monkeypatch.setattr(cli_mod, "submit", lambda *a, **kw: fake_sub)
     monkeypatch.setattr(cli_mod, "run_dispatcher", lambda *a, **kw: None)
-    monkeypatch.setattr(cli_mod, "_record_notes", lambda *a, **kw: None)
     monkeypatch.setattr(cli_mod, "assemble", lambda *a, **kw: type("A", (), {
         "run_id": "r-nolbl",
         "category": "all_succeeded",
@@ -421,9 +416,6 @@ def test_dispatch_ack_omits_task_label_when_absent(
         "note": "",
         "jobs": (),
     })())
-    monkeypatch.setattr(
-        cli_mod, "_harness_for", lambda *a, **kw: type("H", (), {"note_for": lambda s, j: type("N", (), {"transcript": None})()})()
-    )
     monkeypatch.setattr(
         cli_mod, "_stop_event", lambda *a, **kw: type("E", (), {"is_set": lambda s: False, "stop_requested": False})()
     )
@@ -477,7 +469,6 @@ def test_dispatch_ack_echoes_empty_task_label_when_supplied(
 
     monkeypatch.setattr(cli_mod, "submit", lambda *a, **kw: fake_sub)
     monkeypatch.setattr(cli_mod, "run_dispatcher", lambda *a, **kw: None)
-    monkeypatch.setattr(cli_mod, "_record_notes", lambda *a, **kw: None)
     monkeypatch.setattr(cli_mod, "assemble", lambda *a, **kw: type("A", (), {
         "run_id": "r-empty",
         "category": "all_succeeded",
@@ -485,9 +476,6 @@ def test_dispatch_ack_echoes_empty_task_label_when_supplied(
         "note": "",
         "jobs": (),
     })())
-    monkeypatch.setattr(
-        cli_mod, "_harness_for", lambda *a, **kw: type("H", (), {"note_for": lambda s, j: type("N", (), {"transcript": None})()})()
-    )
     monkeypatch.setattr(
         cli_mod, "_stop_event", lambda *a, **kw: type("E", (), {"is_set": lambda s: False, "stop_requested": False})()
     )

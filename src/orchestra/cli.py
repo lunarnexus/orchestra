@@ -30,14 +30,17 @@ import time
 import uuid
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import asdict
-from datetime import UTC, datetime
 from pathlib import Path
+from types import ModuleType
+from typing import cast
 
-from orchestra.config import SUPPORTED_AGENT_HARNESSES, OrchestraConfig, load_orchestra_config
+from orchestra.config import HarnessConfig, OrchestraConfig, load_orchestra_config
 from orchestra.dispatcher import JobEvent
 from orchestra.dispatcher import run as run_dispatcher
+from orchestra.harness import AgentPlan, Budgets, CommandJob, Handle, Harness, Outcome
 from orchestra.lifetime import DispatcherLifetimeLock
-from orchestra.pi_harness import AgentPlan, PiHarness, worker_session_id
+from orchestra.pi_harness import worker_session_id
+from orchestra.plugins import discover
 from orchestra.queue import Job, JobQueue
 from orchestra.reconcile import ReconcileReport, reconcile_abandoned
 from orchestra.results import assemble, assemble_session
@@ -218,7 +221,7 @@ def _cmd_dispatch(args: argparse.Namespace) -> None:
             )
 
     stop_event = _stop_event(config, submission.run_id)
-    harness = _run_execution(
+    _run_execution(
         config,
         queue,
         submission.run_id,
@@ -227,7 +230,6 @@ def _cmd_dispatch(args: argparse.Namespace) -> None:
         on_event=on_event,
         stop_event=stop_event,
     )
-    _record_notes(config, submission.run_id, submission.jobs, harness)
     stopped = bool(getattr(stop_event, "stop_requested", False))
     if stopped and not all(
         job.is_terminal for job in queue.list_jobs(submission.run_id)
@@ -361,7 +363,7 @@ def _cmd_run(args: argparse.Namespace) -> None:
     jobs = queue.list_jobs(args.run_id)
     stop_event = _stop_event(config, args.run_id)
     notify = _worker_notifier(getattr(args, "notify_fd", None))
-    harness = _run_execution(
+    _run_execution(
         config,
         queue,
         args.run_id,
@@ -370,7 +372,6 @@ def _cmd_run(args: argparse.Namespace) -> None:
         stop_event=stop_event,
         on_event=notify,
     )
-    _record_notes(config, args.run_id, jobs, harness)
 
 
 def _cmd_session(args: argparse.Namespace) -> None:
@@ -483,20 +484,91 @@ def _stop_event(config: OrchestraConfig, run_id: str) -> _StopEvent:
     return stop_event
 
 
-def _harness_for(config: OrchestraConfig, submission: Submission) -> PiHarness:
-    return _harness_for_jobs(config, submission.jobs)
+class _UnsupportedHandle:
+    """Handle for a job the dispatcher never launches."""
+
+    on_launch: Callable[[int, float | None], None] | None = None
 
 
-def _harness_for_jobs(config: OrchestraConfig, jobs: Sequence[Job]) -> PiHarness:
-    plans: dict[str, AgentPlan] = {}
-    skills_dir = Path(config.config_dir) / SKILLS_DIRNAME
+class _UnsupportedRuntime:
+    """Adapter for a job whose configured runtime no plugin implements.
+
+    A runtime that was implemented when the job was submitted can be gone by
+    the time the worker runs it. Nothing is launched and the job's prompt is
+    never read: every job mapped here fails naming the runtime it was
+    configured for, which is an ordinary per-job terminal failure on the
+    dispatcher's existing outcome path — recorded before the queue releases
+    dependents, with no captured output and no execution of the assignment.
+    """
+
+    def __init__(self, harness_configs: Mapping[str, HarnessConfig]) -> None:
+        self._harness_configs = dict(harness_configs)
+
+    def execute(
+        self, job: CommandJob, budgets: Budgets, handle: Handle | None = None
+    ) -> Outcome:
+        now = time.time()
+        configured = self._harness_configs[job.job_id]
+        return Outcome(
+            success=False,
+            exit_status=1,
+            output="",
+            error="",
+            started_at=now,
+            finished_at=now,
+            reason=(
+                f"unsupported agent runtime {configured.harness!r}; "
+                "no discovered plugin implements it"
+            ),
+        )
+
+    def new_handle(self) -> Handle:
+        return _UnsupportedHandle()
+
+    def terminate(self, handle: Handle, reason: str | None = None) -> None:
+        return None
+
+
+def _job_harness_configs(
+    config: OrchestraConfig, jobs: Sequence[Job]
+) -> dict[str, HarnessConfig]:
+    """The harness config each job's role selects, keyed by job id.
+
+    The single role -> harness config resolution every routing decision
+    reads, so the launch command and the runtime name come from one lookup.
+    Jobs whose role or harness config no longer resolves are absent.
+    """
+    configs: dict[str, HarnessConfig] = {}
     for job in jobs:
         role = config.catalog.roles.get(job.role)
         if role is None:
             continue
         harness_config = config.harnesses.get(role.harness_config)
-        if harness_config is None or harness_config.harness not in SUPPORTED_AGENT_HARNESSES:
+        if harness_config is None:
             continue
+        configs[job.job_id] = harness_config
+    return configs
+
+
+def _agent_plans(
+    config: OrchestraConfig, jobs: Sequence[Job], harness_configs: Mapping[str, HarnessConfig]
+) -> dict[str, AgentPlan]:
+    """Resolve the per-job agent execution plans from the configured catalog.
+
+    A job is an agent job exactly when the runtime its role selects is
+    implemented by a discovered plugin; the resolved plan set IS that fact,
+    so callers identify agent jobs from job planning without consulting any
+    harness. Jobs whose runtime is not implemented get no plan and are routed
+    to the adapter that fails them naming it.
+    """
+    registry = discover()
+    plans: dict[str, AgentPlan] = {}
+    skills_dir = Path(config.config_dir) / SKILLS_DIRNAME
+    for job in jobs:
+        harness_config = harness_configs.get(job.job_id)
+        if harness_config is None or harness_config.harness not in registry:
+            continue
+        role = config.catalog.roles[job.role]
         resolved: list[str] = []
         missing: list[str] = []
         for skill in role.skills:
@@ -512,7 +584,55 @@ def _harness_for_jobs(config: OrchestraConfig, jobs: Sequence[Job]) -> PiHarness
             skill_paths=tuple(resolved),
             missing_skills=tuple(missing),
         )
-    return PiHarness(plans, config.prompts["budget_intervention"])
+    return plans
+
+
+def _plugin_factory(entry: ModuleType) -> Callable[[Mapping[str, AgentPlan], str], Harness]:
+    """The fixed ``make_harness`` export of one discovered plugin bundle.
+
+    Every bundle's ``plugin.py`` exposes
+    ``make_harness(plans, budget_prompt) -> Harness``; a bundle missing the
+    fixed export fails loudly here rather than routing its jobs anywhere.
+    """
+    return cast(
+        Callable[[Mapping[str, AgentPlan], str], Harness],
+        entry.make_harness,
+    )
+
+
+def _job_harnesses(
+    config: OrchestraConfig,
+    plans: Mapping[str, AgentPlan],
+    harness_configs: Mapping[str, HarnessConfig],
+) -> dict[str, Harness]:
+    """Pick one adapter per agent runtime and map every agent job to it.
+
+    Core groups the resolved agent plans by the runtime each job's role
+    selects and asks that runtime's plugin factory for one harness for the
+    whole group, so a run mixing runtimes gets exactly one adapter per
+    runtime. Jobs without an agent plan are absent: their runtime is not
+    implemented, and the dispatcher runs them on its default adapter, which
+    fails them naming that runtime.
+    """
+    registry = discover()
+    budget_prompt = config.prompts["budget_intervention"]
+    grouped: dict[str, list[str]] = {}
+    for job_id in plans:
+        # A planned job always resolves: planning resolved this job's role
+        # and harness config through the same configuration.
+        runtime = harness_configs[job_id].harness
+        grouped.setdefault(runtime, []).append(job_id)
+    adapters = {
+        runtime: _plugin_factory(registry[runtime])(
+            {job_id: plans[job_id] for job_id in job_ids}, budget_prompt
+        )
+        for runtime, job_ids in grouped.items()
+    }
+    return {
+        job_id: adapters[runtime]
+        for runtime, job_ids in grouped.items()
+        for job_id in job_ids
+    }
 
 
 def _run_execution(
@@ -524,7 +644,7 @@ def _run_execution(
     *,
     on_event: Callable[[JobEvent], None] | None = None,
     stop_event: threading.Event | None = None,
-) -> PiHarness:
+) -> dict[str, Harness]:
     """Run one already-submitted run to a durable terminal outcome.
 
     Shared by the inline ``dispatch`` command and the independent ``__run``
@@ -534,16 +654,20 @@ def _run_execution(
     claiming and held for the whole run, is what reconciliation trusts to
     detect dispatcher death; the child harness drops the descriptor
     (close-on-exec), so an orphaned child never keeps abandoned work live.
-    Returns the harness so the caller can record post-execution notes.
+    Returns the per-job adapters core chose for the run's agent jobs; jobs
+    whose runtime no plugin implements run on the default adapter, which
+    fails them naming that runtime.
     """
-    harness = _harness_for_jobs(config, jobs)
+    harness_configs = _job_harness_configs(config, jobs)
+    plans = _agent_plans(config, jobs, harness_configs)
+    job_harnesses = _job_harnesses(config, plans, harness_configs)
     dispatcher_token = uuid.uuid4().hex
     runtime = config.runtime
     with DispatcherLifetimeLock.create(runtime.state_dir, dispatcher_token):
         run_dispatcher(
             queue,
             runtime.state_dir,
-            harness,
+            _UnsupportedRuntime(harness_configs),
             run_id,
             global_limit=runtime.concurrency.global_limit,
             per_session_limit=runtime.concurrency.per_session_limit,
@@ -555,53 +679,10 @@ def _run_execution(
             stop_event=stop_event,
             on_event=on_event,
             dispatcher_token=dispatcher_token,
-            agent_job_ids=harness.agent_job_ids,
+            agent_job_ids=frozenset(plans),
+            job_harnesses=job_harnesses,
         )
-    return harness
-
-
-def _record_notes(
-    config: OrchestraConfig, run_id: str, jobs: Sequence[Job], harness: PiHarness
-) -> None:
-    """Append final Response records linking the native session transcript.
-
-    The dispatcher already recorded each job's returned answer and its real
-    diagnostic reason (including a budget wrap-up) at completion, before the
-    queue released dependents. This pass adds only what the harness learns
-    after execution and the dispatcher never had: the subagent's native
-    session transcript. It never rewrites the response text, so the recorded
-    answer and reason stay exactly as the dispatcher persisted them.
-    """
-    from orchestra.artifacts import Response, append, recall
-
-    state = Path(config.runtime.state_dir)
-    for job in jobs:
-        note = harness.note_for(job.job_id)
-        records = [
-            record
-            for record in recall(state, run_id)
-            if isinstance(record, Response) and record.job_id == job.job_id
-        ]
-        if not records:
-            continue
-        original = records[-1]
-        if note.transcript is None or note.transcript == original.transcript:
-            continue
-        append(
-            state,
-            run_id,
-            Response(
-                job_id=job.job_id,
-                timestamp=_now(),
-                response=original.response,
-                transcript=note.transcript,
-                failure_category=original.failure_category,
-            ),
-        )
-
-
-def _now() -> str:
-    return datetime.now(UTC).isoformat()
+    return job_harnesses
 
 
 # ---------------------------------------------------------------------------

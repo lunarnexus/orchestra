@@ -43,8 +43,8 @@ from orchestra.dispatch_guard import (
     mark_child_dispatch_env,
     orchestra_can_dispatch,
 )
-from orchestra.harness import Budgets, CommandJob
-from orchestra.pi_harness import AgentPlan, PiHarness
+from orchestra.harness import AgentPlan, Budgets, CommandJob
+from orchestra.pi_harness import PiHarness
 from orchestra.queue import JobQueue
 from orchestra.submit import Assignment, SubmitError, submit
 
