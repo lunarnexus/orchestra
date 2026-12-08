@@ -38,8 +38,9 @@ import { createLiveCoreHost, makeContext, text } from './helpers/pi-live-core-ho
 //     GENUINE cumulative COMPLETED SUBAGENT transcript usage (nonzero, summed
 //     across both finished Pi subagents — never a fake zero, never the parent
 //     session's usage), plus the mode chip and NO idle filler;
-//   - mode off (a real core mode change) hides the widget entirely; mode on
-//     restores the chip + retained usage;
+//   - /orch off (a real core shutdown that closes the connection, so no further
+//     status frame is ever pushed) hides the widget entirely; /orch on
+//     reconnects and its fresh mode-on frame restores chip + retained usage;
 //   - a same-session REATTACH keeps the completed run as the baseline yet its
 //     finished SUBAGENT usage still renders — baseline suppresses report replay,
 //     it must never erase accounting (no extra model execution added);
@@ -284,18 +285,20 @@ try {
   assert.equal(steers.length, 1, 'exactly one native receipt (steer) — the report was accepted once');
   assert.ok(steers[0].length > 20, 'the steer carries the real report body, not a unit stub');
 
-  // ---- mode off (a real core mode change) hides the widget entirely -----------
+  // ---- /orch off hides the widget entirely ------------------------------------
+  // A real core SHUTDOWN closes the connection instead of pushing a status frame,
+  // so the frame count is snapshotted here: the mode-on wait below then has to
+  // see a genuinely NEW frame from the reconnect, never the last idle one.
+  const framesBeforeOff = statusFrames().length;
   await commands.get('orch').handler('off', liveCtx);
-  await host.poll('mode-off status pushed by the real core',
-    () => lastFrame().mode === 'off');
   await host.poll('mode-off hides the widget', () => lastFooter() === '');
   assert.equal(lastFooter(), '',
-    'a real core mode-off push hides the below-editor widget entirely');
+    'a real core shutdown hides the below-editor widget entirely');
 
-  // ---- mode on restores the chip + retained cumulative subagent usage ---------
+  // ---- mode on reconnects and restores the chip + retained subagent usage -----
   await commands.get('orch').handler('on', liveCtx);
-  await host.poll('mode-on status pushed by the real core',
-    () => lastFrame().mode === 'on');
+  await host.poll('reconnected core pushes a fresh mode-on status frame',
+    () => statusFrames().slice(framesBeforeOff).some((f) => f.mode === 'on'));
   await host.poll('mode-on restores chip + retained usage', () => lastFooter() === IDLE_USAGE_FOOTER);
   assert.ok(lastFooter().includes('(Orchestra:on)'), 'mode-on re-renders the mode chip');
 

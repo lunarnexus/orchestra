@@ -179,6 +179,14 @@ try {
   const afterForeign = host.statusPayload(HOST + 'C1').last_completed;
   assert.equal(afterForeign?.run_id, runId2, 'the untouched run is the last completed run');
   assert.equal(afterForeign?.succeeded, 1, 'the un-cancelled run still succeeds');
+  // The successful slash-dispatched run (runId2) must return its report to its
+  // OWNING session pi:C1 — the originating-session return of the successful
+  // /orch do. Await delivery HERE, before section 8's /orch off/on: re-attaching
+  // a fresh core connection baselines undelivered terminal runs away, and the
+  // spec defers automatic redelivery across re-attachment, so the return can
+  // only be observed while this connection is still the one observing delivery.
+  await host.poll('the successful slash run returns to the owning session', () =>
+    steers.some((s) => s.includes(runId2) && /\(pi:C1\)/.test(s)));
 
   // --- 5: history honours a positive limit --------------------------------
   const history = await statusTool.execute('c6', { action: 'history', limit: 1 }, undefined, undefined, ctx1);
@@ -334,11 +342,9 @@ try {
 
   // Every report that returns is addressed to the owning session (pi:C1): the
   // cancelled run produced exactly the durable failed return shown, and no
-  // return ever leaked to the foreign session (pi:C9).
-  // The successful slash-dispatched run (runId2) must return its report to its
-  // OWNING session pi:C1 — the originating-session return of the successful /orch do.
-  await host.poll('the successful slash run returns to the owning session', () =>
-    steers.some((s) => s.includes(runId2) && /\(pi:C1\)/.test(s)));
+  // return ever leaked to the foreign session (pi:C9). runId2's return to its
+  // owning session was already awaited in section 4, before the /orch off/on
+  // lifecycle control; this scan covers every steer recorded so far.
   for (const steer of steers) {
     assert.match(steer, /\(pi:C1\)/, 'every return is addressed to the owning pi:C1 session');
     assert.doesNotMatch(steer, /pi:C9/, 'no return leaks to the foreign pi:C9 session');
