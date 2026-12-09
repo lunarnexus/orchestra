@@ -158,8 +158,9 @@ def test_tool_info_liveview_target_guides_to_job_id_not_parent(
     Behavioral contract (not exact wording): both the status description and the
     ``sessionId`` parameter must instruct that viewing a subagent uses the
     Orchestra job id from the acknowledgement/report, and must distinguish that
-    from the parent session id shown in the report header. Markers keep the
-    editable wording free to reword without breaking the contract.
+    from the parent session id shown in the report header. The job's native
+    session id also identifies that same Orchestra-dispatched job. Markers keep
+    the editable wording free to reword without breaking the contract.
     """
     monkeypatch.setenv("ORCHESTRA_CONFIG", str(_config_dir(tmp_path)))
     assert cli.main(["tool-info"]) == 0
@@ -169,6 +170,9 @@ def test_tool_info_liveview_target_guides_to_job_id_not_parent(
     for text in (status_desc, session_param):
         assert "job id" in text, "live-view guidance must name the Orchestra job id"
         assert "parent" in text, "live-view guidance must exclude the parent session id"
+        assert "native session" in text, (
+            "live-view guidance must accept the job's native session id"
+        )
 
 
 def test_tool_info_dispatch_description_contains_delegation_guidance(

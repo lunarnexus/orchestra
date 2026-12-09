@@ -129,7 +129,9 @@ def _runtime(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, view: Any, live
 def _real_view(*, probe_ok: bool, enabled: bool = True) -> tuple[LiveView, CountingPresentation]:
     pres = CountingPresentation(probe_ok=probe_ok)
     settings = LiveViewSettings(enabled=enabled, follow_focus=True, autoclose=False, autoclose_error=False)
-    view = LiveView(settings, FakeRenderer(), pres, CallerContext("3", "34"))
+    # One renderer per runtime the fixture config can select; its builder role
+    # runs the pi runtime, so pi is the only registered runtime.
+    view = LiveView(settings, {"pi": FakeRenderer()}, pres, CallerContext("3", "34"))
     return view, pres
 
 

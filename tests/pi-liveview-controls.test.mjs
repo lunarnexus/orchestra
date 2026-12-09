@@ -91,10 +91,17 @@ try {
   assert.equal(host.requests('liveview').length, before + 1, 'the liveview action reaches the core live-view operation');
   const fwd = host.requests('liveview').at(-1);
   assert.equal(fwd.arguments.sessionId, 'some-native-session', 'the sessionId argument is forwarded verbatim');
-  // With no cmux caller context the core truthfully refuses; the tool surfaces a
-  // core error (never a success) naming live view.
-  assert.equal(res.isError, true, 'live view without a cmux caller context is a visible failure, not a success');
-  assert.match(text(res), /live view/i, 'the core live-view reason is surfaced to the model');
+  // The core refuses an id it never dispatched before anything opens, and the
+  // tool surfaces that refusal (never a success). What the model must be able to
+  // act on is WHICH target failed and WHY — not the phrase "live view" — so the
+  // assertion checks the rejection names the forwarded target and its
+  // resolution failure.
+  assert.equal(res.isError, true, 'a live-view request the core refuses is a visible failure, not a success');
+  const resText = text(res);
+  assert.ok(resText.includes('some-native-session'),
+    `the surfaced rejection identifies the target it could not resolve (got: ${resText})`);
+  assert.match(resText, /matches no Orchestra job or job session/i,
+    'the surfaced rejection states the resolution failure, not a generic live-view phrase');
 
   // --- 2: a liveview action with no sessionId is rejected by the core -------
   const noId = await statusTool.execute('t2', { action: 'liveview' }, undefined, undefined, ctx1);
@@ -109,7 +116,12 @@ try {
   assert.equal(host.requests('liveview').length, slashBefore + 1, '/orch liveview forwards to the core live-view operation');
   assert.ok(slashOut.length > 0, '/orch liveview produces output');
   assert.ok(!slashOut.trimStart().startsWith('{'), '/orch liveview renders readable text, not a raw JSON envelope');
-  assert.match(slashOut, /live view/i, '/orch liveview renders the core live-view outcome');
+  // The rendered outcome is the core's own: it names the target it could not
+  // resolve and the reason, rather than adapter wording or a local success.
+  assert.ok(slashOut.includes('some-native-session'),
+    `/orch liveview renders the rejection for the target it was given (got: ${slashOut})`);
+  assert.ok(slashOut.includes(resText.trim()),
+    `/orch liveview renders the core's own resolution failure (got: ${slashOut})`);
 
   // --- 4: /orch liveview with no id warns on the native path, never reaches core
   const warnNotes = [];

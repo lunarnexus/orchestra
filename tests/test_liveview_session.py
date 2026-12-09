@@ -34,6 +34,7 @@ from typing import Any, Literal
 
 import pytest
 
+from orchestra import plugins
 from orchestra import results
 from orchestra import session as session_mod
 from orchestra.config import load_orchestra_config
@@ -220,13 +221,21 @@ class Harness:
         monkeypatch: pytest.MonkeyPatch,
         *,
         presentation: FakePresentation | None = None,
+        renderers: dict[str, FakeRenderer] | None = None,
         **settings: bool,
     ) -> None:
         monkeypatch.setenv("ORCHESTRA_CONFIG", str(_config_dir(tmp_path)))
         self.config = load_orchestra_config()
         self.queue = JobQueue(Path(self.config.runtime.state_dir) / "queue.db")
         self.sent: list[dict[str, Any]] = []
-        self.renderer = FakeRenderer()
+        # One renderer per runtime this config can select. The default is the
+        # single pi renderer the fixture config's default role runs.
+        self.renderers = (
+            dict(renderers)
+            if renderers is not None
+            else {"pi": FakeRenderer()}
+        )
+        self.renderer = self.renderers["pi"]
         self.presentation = presentation if presentation is not None else FakePresentation()
         eff = {
             "enabled": True,
@@ -243,7 +252,7 @@ class Harness:
         )
         # The injected factory builds the REAL coordinator over the fakes so the
         # full policy path runs while native tab operations stay controlled.
-        view = LiveView(view_settings, self.renderer, self.presentation, CallerContext("3", "34"))
+        view = LiveView(view_settings, self.renderers, self.presentation, CallerContext("3", "34"))
         self.view = view
         self.runtime = session_mod.SessionRuntime(
             queue=self.queue,
@@ -729,7 +738,7 @@ def test_enabled_false_gates_automatic_only_not_on_demand(
     # On-demand viewing still works (subject to normal mode/tool controls).
     h.renderer.resolved_source = Path("/tmp/on-demand.jsonl")
     reply = h.runtime.handle({"kind": "request", "id": "lv", "operation": "liveview",
-                              "arguments": {"sessionId": "some-native-session"}})
+                              "arguments": {"sessionId": job}})
     assert reply is not None and "error" not in reply
     assert len(h.presentation.open_calls) == 1
     assert h.renderer.wait_for[-1] is False  # on-demand never waits
@@ -861,7 +870,7 @@ def test_no_cmux_caller_context_is_silently_unavailable(
     h.identity(job)
     assert h.presentation.open_calls == []
     with pytest.raises(ValueError):
-        h.runtime._op_liveview({"sessionId": "x"})
+        h.runtime._op_liveview({"sessionId": job})
 
 
 # --- on-demand request ------------------------------------------------------
@@ -877,8 +886,9 @@ def test_on_demand_requires_session_id(tmp_path: Path, monkeypatch: pytest.Monke
 
 def test_on_demand_missing_source_fails_fast(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     h = Harness(tmp_path, monkeypatch)
+    job = h.add_job()
     with pytest.raises(ValueError) as exc:
-        h.runtime._op_liveview({"sessionId": "no-such-native-session"})
+        h.runtime._op_liveview({"sessionId": job})
     assert "could not open" in str(exc.value)
 
 
@@ -920,6 +930,195 @@ def _open(h: Harness, target: str) -> dict[str, Any]:
     return reply
 
 
+def _placed_bundle(root: Path, name: str) -> None:
+    """Place one discovered bundle carrying the fixed live-view exports.
+
+    A drop-in runtime supplies its own renderer and its own native session id
+    through its bundle entry, so core names neither. This fixture exports only
+    those two, which is all live-view selection needs.
+    """
+    bundle = root / name
+    bundle.mkdir(parents=True)
+    (bundle / "plugin.py").write_text(
+        f'''"""{name} fixture bundle: the fixed live-view exports only."""
+
+from __future__ import annotations
+
+
+class Renderer:
+    """Marker renderer; a test asserts on WHICH one a job selected."""
+
+
+def make_harness(plans: object, budget_prompt: object) -> object:
+    """This fixture exercises live view only, so it builds no harness."""
+    return None
+
+
+def make_renderer() -> Renderer:
+    return Renderer()
+
+
+def native_session_id(job_id: str) -> str:
+    return "{name}-worker-" + job_id.replace(":", "-")
+''',
+        encoding="utf-8",
+    )
+
+
+def _harness_only_bundle(root: Path, name: str) -> None:
+    """Place one discovered bundle implementing only ``make_harness``.
+
+    The minimal drop-in shape: a runtime must supply its harness, while a
+    renderer and a native session id are optional capabilities. Core must
+    tolerate a bundle that exports neither.
+    """
+    bundle = root / name
+    bundle.mkdir(parents=True)
+    (bundle / "plugin.py").write_text(
+        f'''"""{name} fixture bundle: the required harness export only."""
+
+from __future__ import annotations
+
+
+def make_harness(plans: object, budget_prompt: object) -> object:
+    """The one required export; no renderer, no native session id."""
+    return None
+''',
+        encoding="utf-8",
+    )
+
+
+def test_renderer_is_selected_by_the_jobs_own_runtime(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Both open paths render through the renderer of the runtime the job's OWN
+    # role selects: the pi-runtime builder and the shell-runtime cmd role never
+    # share a viewer command, and no runtime is guessed from the caller, the
+    # default role, or the shape of a native id.
+    registry = tmp_path / "plugins"
+    registry.mkdir()
+    _placed_bundle(registry, "shell")
+    shutil.copytree(REPO_ROOT / "plugins" / "pi", registry / "pi")
+    monkeypatch.setattr(plugins, "plugin_root", lambda: registry)
+
+    pi_renderer = FakeRenderer(resolved_source=Path("/tmp/pi-child.jsonl"))
+    shell_renderer = FakeRenderer(resolved_source=Path("/tmp/shell-child.jsonl"))
+    h = Harness(
+        tmp_path,
+        monkeypatch,
+        renderers={"pi": pi_renderer, "shell": shell_renderer},
+    )
+    builder = h.add_job()  # role builder -> the pi runtime
+    command = h.add_job(role="cmd")  # role cmd -> the shell runtime
+
+    # User-requested: each job opens through its own runtime's renderer, and the
+    # native session id it opens comes from that runtime's own bundle.
+    _open(h, builder)
+    _open(h, command)
+    pi_id = importlib.import_module(
+        f"{plugins.discover()['pi'].__package__}.plugin"
+    ).native_session_id(builder)
+    shell_id = importlib.import_module(
+        f"{plugins.discover()['shell'].__package__}.plugin"
+    ).native_session_id(command)
+    assert pi_id != shell_id  # each runtime names its own sessions
+    assert pi_renderer.resolved_for == [pi_id]
+    assert shell_renderer.resolved_for == [shell_id]
+
+    # Automatic: each identity frame opens through its own runtime's renderer,
+    # on the confirmed path that runtime supplied.
+    pi_auto = h.add_job()
+    shell_auto = h.add_job(role="cmd")
+    h.identity(pi_auto, native_id="pi-native", native_file="/tmp/pi-native.jsonl")
+    h.identity(
+        shell_auto, native_id="shell-native", native_file="/tmp/shell-native.jsonl"
+    )
+    assert pi_renderer.command_for == [
+        Path("/tmp/pi-child.jsonl"),  # the user-requested open
+        Path("/tmp/pi-native.jsonl"),  # the automatic open
+    ]
+    assert shell_renderer.command_for == [
+        Path("/tmp/shell-child.jsonl"),  # the user-requested open
+        Path("/tmp/shell-native.jsonl"),  # the automatic open
+    ]
+
+
+def test_harness_only_bundle_keeps_liveview_and_status_alive(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # A bundle that implements only ``make_harness`` must not break live view
+    # or status for the jobs running on it: the default factory ignores a
+    # bundle with no ``make_renderer`` instead of failing the whole
+    # coordinator, and a job whose bundle exports no ``native_session_id``
+    # maps to no native id instead of raising on every status frame. The pi
+    # bundle beside it keeps rendering and contributing its own ids.
+    from orchestra import cmux as cmux_mod
+
+    registry = tmp_path / "plugins"
+    registry.mkdir()
+    _harness_only_bundle(registry, "shell")  # make_harness only
+    shutil.copytree(REPO_ROOT / "plugins" / "pi", registry / "pi")
+    monkeypatch.setattr(plugins, "plugin_root", lambda: registry)
+    # The real cmux probe is an external boundary: keep it controlled.
+    monkeypatch.setattr(
+        cmux_mod.CmuxPresentationAdapter,
+        "probe",
+        lambda self, caller: (True, "pane-uuid"),
+    )
+    monkeypatch.setenv("ORCHESTRA_CONFIG", str(_config_dir(tmp_path)))
+    monkeypatch.setenv("CMUX_WORKSPACE_ID", "3")
+    monkeypatch.setenv("CMUX_SURFACE_ID", "34")
+    config = load_orchestra_config()
+
+    # Factory: the renderer-less bundle is ignored, not fatal. The pi runtime
+    # still renders through the renderer of its own bundle.
+    view = session_mod._default_liveview_factory(config)
+    assert isinstance(view, LiveView)
+    shell_open = view.open_for("shell-native", runtime="shell")
+    assert not shell_open.opened
+    assert shell_open.reason == "no live-view renderer for runtime 'shell'"
+    pi_open = view.open_for("pi-native", runtime="pi")
+    assert not pi_open.opened  # no saved pi session exists for this id
+    assert "no saved session source found for 'pi-native'" in pi_open.reason
+
+    # Status: a job on the harness-only runtime contributes no native id
+    # instead of raising, beside the pi job's own mapped id.
+    queue = JobQueue(Path(config.runtime.state_dir) / "queue.db")
+    frames: list[dict[str, Any]] = []
+    runtime = session_mod.SessionRuntime(
+        queue=queue,
+        parent_session=PARENT,
+        state_dir=config.runtime.state_dir,
+        prompts=config.prompts,
+        send=frames.append,
+        mode="on",
+        config=config,
+    )
+    builder = queue.add_job(
+        run_id=RUN, parent_session=PARENT, role="builder", model="m1"
+    ).job_id
+    worker = queue.add_job(
+        run_id=RUN, parent_session=PARENT, role="cmd", model="m1"
+    ).job_id
+    runtime.request_evaluation()  # red before the fix: AttributeError escapes
+    status = next(f for f in frames if f["kind"] == "status")
+    pi_plugin = importlib.import_module(
+        f"{plugins.discover()['pi'].__package__}.plugin"
+    )
+    assert status["native_session_ids"] == [pi_plugin.native_session_id(builder)]
+
+    # Viewing at the runtime level: the pi job resolves through pi's bundle
+    # (its renderer reports the missing saved source for an id with no
+    # session), while the job on the harness-only runtime gets the actionable
+    # no-live-view error rather than a crash.
+    with pytest.raises(ValueError) as exc:
+        runtime._op_liveview({"sessionId": builder})
+    assert pi_plugin.native_session_id(builder) in str(exc.value)
+    with pytest.raises(ValueError) as exc:
+        runtime._op_liveview({"sessionId": worker})
+    assert "no live view" in str(exc.value)
+
+
 def test_on_demand_job_id_resolves_to_child_not_parent(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -955,31 +1154,46 @@ def test_on_demand_job_id_resolves_for_active_and_completed_jobs(
         assert h.renderer.resolved_for[len(before):] == [_child_id(job)]
 
 
-def test_on_demand_native_id_passes_through_including_parent(
+def test_on_demand_native_session_id_resolves_to_same_job(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    # An arbitrary native session id (here the PARENT, which itself contains a
-    # colon) passes through unchanged: on-demand viewing of any local session,
-    # including a deliberately-viewed parent, stays intentional.
+    # Both supported inputs resolve to the SAME Orchestra job before opening:
+    # the job's native session id enrolls the viewer as that job's manual
+    # viewer (job footer + dedupe), and the job-id request then reuses the
+    # same surface instead of opening a second tab.
     h = Harness(tmp_path, monkeypatch)
-    h.renderer.resolved_source = Path("/tmp/parent.jsonl")
-    reply = _open(h, PARENT)
-    assert "error" not in reply
-    assert h.renderer.resolved_for == [PARENT]
-    assert h.view.tracked_sessions() == (PARENT,)
+    job = h.add_job()
+    child = _child_id(job)
+    h.renderer.resolved_source = Path("/tmp/child.jsonl")
+
+    by_native = _open(h, child)  # native id first: must resolve to the job
+    assert "error" not in by_native
+    assert by_native["result"]["session_id"] == child
+    assert h.runtime._liveview_native.get(job) == child  # enrolled, not pass-through
+    assert json.loads(h.renderer.status_files[0].read_text())["status"] == "following"
+
+    h.finish(job, "succeeded")  # the enrolled viewer follows the job's outcome
+    assert json.loads(h.renderer.status_files[0].read_text())["status"] == "succeeded"
+
+    by_job = _open(h, job)  # job id reuses the SAME surface
+    assert "error" not in by_job
+    assert by_job["result"]["session_id"] == child
+    assert len(h.presentation.open_calls) == 1  # no duplicate tab
+    assert h.view.tracked_sessions() == (child,)
 
 
-def test_on_demand_unknown_colon_id_is_not_rewritten(
+def test_on_demand_unknown_colon_id_is_rejected_not_rewritten(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    # A job-shaped id that is not a known job is NOT blindly ':'-substituted;
-    # it passes through as a native id and fails fast on the missing source.
+    # A job-shaped id that is not a known job is NOT blindly ':'-substituted
+    # into a worker id: it is rejected as an unknown target, named verbatim,
+    # before the renderer is ever asked to resolve a source.
     h = Harness(tmp_path, monkeypatch)
     with pytest.raises(ValueError) as exc:
         h.runtime._op_liveview({"sessionId": "deadbeefdead:9"})
-    assert "could not open" in str(exc.value)
-    # It was requested verbatim, not transformed into a worker id.
-    assert h.renderer.resolved_for == ["deadbeefdead:9"]
+    assert "deadbeefdead:9" in str(exc.value)
+    # It was rejected verbatim, not transformed into a worker id.
+    assert h.renderer.resolved_for == []
 
 
 def test_on_demand_foreign_job_id_still_resolves_and_opens(
@@ -1045,13 +1259,14 @@ def test_on_demand_open_does_not_hold_the_evaluation_lock(
     release = threading.Event()
     h = Harness(tmp_path, monkeypatch, presentation=BlockingPresentation(entered=entered, release=release))
     h.renderer.resolved_source = Path("/tmp/confirm-on-demand.jsonl")  # openable source
+    job = h.add_job()
 
     replies: dict[str, Any] = {}
 
     def fire_liveview() -> None:
         replies["view"] = h.runtime.handle(
             {"kind": "request", "id": "lv", "operation": "liveview",
-             "arguments": {"sessionId": "native-x"}}
+             "arguments": {"sessionId": job}}
         )
 
     viewer = threading.Thread(target=fire_liveview, daemon=True)
@@ -1331,8 +1546,9 @@ def test_all_four_settings_wired_through_session_runtime(
 
     # 2. On-demand opens regardless of ``enabled`` and applies ``follow_focus``.
     h.renderer.resolved_source = Path("/tmp/manual.jsonl")
+    manual_job = h.add_job(run="c" * 32)
     before = len(h.presentation.open_calls)
-    reply = _open(h, "manual-native-session")
+    reply = _open(h, manual_job)
     assert "error" not in reply
     assert len(h.presentation.open_calls) == before + 1
     assert h.presentation.open_calls[-1][2] is follow_focus
@@ -1341,7 +1557,7 @@ def test_all_four_settings_wired_through_session_runtime(
         # No automatic viewer exists, so nothing was ever autoclosed; the manual
         # viewer is retained forever regardless of the autoclose flags.
         assert h.presentation.closed == []
-        assert "manual-native-session" in h.view.tracked_sessions()
+        assert _child_id(manual_job) in h.view.tracked_sessions()
         return
 
     # 3. ``autoclose``/``autoclose_error`` drive closure of automatic viewers,
@@ -1359,7 +1575,7 @@ def test_all_four_settings_wired_through_session_runtime(
     )
 
     # The manual viewer is never autoclosed regardless of any setting.
-    assert "manual-native-session" in h.view.tracked_sessions()
+    assert _child_id(manual_job) in h.view.tracked_sessions()
 
 
 # --- tab title flows through the real runtime + Submit/SQLite ---------------
@@ -1438,13 +1654,15 @@ def test_on_demand_known_job_title_falls_back_to_stored_task_goal(
     assert job not in h.presentation.titles[0]
 
 
-def test_on_demand_arbitrary_session_title_is_session_label_no_id(
+def test_on_demand_native_session_id_view_is_titled_from_the_job(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    # An arbitrary native session with no associated job has neither role nor a
-    # task: its title is the neutral session label, never an invented task or id.
+    # A view opened by the job's native session id resolves to the owning job,
+    # so its tab title comes from the job's role — never a neutral label for
+    # an unmatched arbitrary session.
     h = Harness(tmp_path, monkeypatch)
-    h.renderer.resolved_source = Path("/tmp/parent.jsonl")
-    reply = _open(h, PARENT)
+    job = h.add_job()  # role builder, no dispatch title captured
+    h.renderer.resolved_source = Path("/tmp/child.jsonl")
+    reply = _open(h, _child_id(job))
     assert "error" not in reply
-    assert h.presentation.titles == ["Session"]
+    assert h.presentation.titles == ["builder"]

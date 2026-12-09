@@ -13,6 +13,11 @@ the same session twice. Whether to *attempt* an open is decided by the caller
 while user-requested viewing uses the same :meth:`LiveView.open_for` regardless
 of that setting. ``open_for`` enforces the no-empty-viewer rule itself.
 
+One coordinator serves every runtime. Each open names the runtime that produced
+the session, and the coordinator renders through that runtime's registered
+renderer; policy, tracking, and closure stay shared, so a second runtime needs
+no second coordinator and no runtime name is baked into this module.
+
 Completion observation and autoclose ownership are separate. A terminal
 outcome observed for any viewer this coordinator created always publishes the
 core-owned status (the viewer's completion footer); whether that same outcome
@@ -27,6 +32,7 @@ coordinator.
 from __future__ import annotations
 
 import json
+from collections.abc import Mapping
 from dataclasses import dataclass
 from enum import Enum
 from pathlib import Path
@@ -216,12 +222,19 @@ class LiveView:
     def __init__(
         self,
         settings: LiveViewSettings,
-        renderer: RendererAdapter,
+        renderers: Mapping[str, RendererAdapter],
         presentation: PresentationAdapter,
         caller: CallerContext,
     ) -> None:
+        """Bind policy to one renderer per runtime and one presentation adapter.
+
+        ``renderers`` maps a runtime name to the renderer that renders that
+        runtime's saved sessions. Both open paths select from this one mapping by
+        the runtime the caller names, so a run mixing runtimes keeps one
+        coordinator, one open path, and one set of tracked viewers.
+        """
         self._settings = settings
-        self._renderer = renderer
+        self._renderers = dict(renderers)
         self._presentation = presentation
         self._caller = caller
         self._availability: tuple[bool, str] | None = None
@@ -266,12 +279,19 @@ class LiveView:
         self,
         session_id: str,
         *,
+        runtime: str,
         confirmed_source: Path | None = None,
         role: str = "",
         task_name: str = "",
         autoclose_eligible: bool = False,
     ) -> OpenResult:
         """Open one viewer for ``session_id`` through the shared open path.
+
+        ``runtime`` names the runtime that produced ``session_id``; the
+        coordinator selects that runtime's registered renderer for both source
+        resolution and the viewer command. A runtime with no registered renderer
+        opens nothing and reports that, rather than borrowing another runtime's
+        viewer.
 
         ``task_name`` is the human display name the core session resolved for
         this session's run -- the dispatch ``taskLabel`` when supplied, otherwise
@@ -298,13 +318,17 @@ class LiveView:
         source is resolved fail-fast; an unreadable source returns without
         opening so no empty viewer is launched.
 
-        Returns without opening when LiveView is unavailable or when the
-        session already has a tracked viewer (idempotent). On success the
-        created handle is tracked for terminal-outcome closure.
+        Returns without opening when LiveView is unavailable, when the runtime
+        has no registered renderer, or when the session already has a tracked
+        viewer (idempotent). On success the created handle is tracked for
+        terminal-outcome closure.
         """
         available, detail = self.availability()
         if not available:
             return OpenResult(False, None, detail)
+        renderer = self._renderers.get(runtime)
+        if renderer is None:
+            return OpenResult(False, None, f"no live-view renderer for runtime {runtime!r}")
         existing = self._handles.get(session_id)
         if existing is not None:
             # First-created ownership is retained: a reused viewer keeps the
@@ -313,12 +337,12 @@ class LiveView:
         if confirmed_source is not None:
             source = confirmed_source
         else:
-            resolved, source_reason = self._renderer.resolve_source(session_id)
+            resolved, source_reason = renderer.resolve_source(session_id)
             if resolved is None:
                 return OpenResult(False, None, f"source not readable: {source_reason}")
             source = resolved
         status_file = self._publish_status(session_id, "following", role=role)
-        command = self._renderer.viewer_command(
+        command = renderer.viewer_command(
             source, wait=confirmed_source is not None, status_file=status_file
         )
         assert self._pane is not None  # set by a successful availability()

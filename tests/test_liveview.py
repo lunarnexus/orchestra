@@ -103,10 +103,12 @@ def _view(
     renderer: FakeRenderer | None = None,
     presentation: FakePresentation | None = None,
     settings: LiveViewSettings | None = None,
+    renderers: dict[str, FakeRenderer] | None = None,
 ) -> LiveView:
+    selected = renderers if renderers is not None else {"pi": renderer or FakeRenderer()}
     return LiveView(
         settings or _settings(),
-        renderer or FakeRenderer(),
+        selected,
         presentation or FakePresentation(),
         CallerContext(workspace="3", surface="34"),
     )
@@ -127,8 +129,8 @@ def test_availability_probe_runs_once_and_caches() -> None:
     view = _view(presentation=pres)
     assert view.availability()[0] is True
     assert view.availability()[0] is True
-    view.open_for("job:1")
-    view.open_for("job:2")
+    view.open_for("job:1", runtime="pi")
+    view.open_for("job:2", runtime="pi")
     assert pres.probe_calls == 1  # rechecked only on a new attachment, not per open
 
 
@@ -140,12 +142,43 @@ def test_automatic_open_enabled_reflects_enabled_only() -> None:
 # --- open path --------------------------------------------------------------
 
 
+def test_open_for_selects_the_renderer_of_the_requested_runtime() -> None:
+    # One coordinator serves every runtime: each open renders through the
+    # renderer registered for that open's runtime, and a runtime with no
+    # registered renderer opens nothing rather than borrowing another's viewer.
+    pi = FakeRenderer(source=Path("/tmp/pi-session.jsonl"))
+    hermes = FakeRenderer(source=Path("/tmp/hermes-session.jsonl"))
+    pres = FakePresentation()
+    view = _view(presentation=pres, renderers={"pi": pi, "hermes": hermes})
+
+    # Automatic open: the runtime's own confirmed source, with wait intent.
+    automatic = view.open_for(
+        "pi-session",
+        runtime="pi",
+        confirmed_source=Path("/tmp/pi-child.jsonl"),
+    )
+    # User-requested open: the coordinator resolves that runtime's source.
+    manual = view.open_for("hermes-session", runtime="hermes")
+    # A runtime with no renderer never opens.
+    unrendered = view.open_for("atlas-session", runtime="atlas")
+
+    assert automatic.opened is True and manual.opened is True
+    assert pi.command_for == [Path("/tmp/pi-child.jsonl")]
+    assert hermes.command_for == [Path("/tmp/hermes-session.jsonl")]
+    assert [command for _, command, _ in pres.open_calls] == [
+        ("viewer", "/tmp/pi-child.jsonl"),
+        ("viewer", "/tmp/hermes-session.jsonl"),
+    ]
+    assert unrendered.opened is False and "atlas" in unrendered.reason
+    assert view.tracked_sessions() == ("pi-session", "hermes-session")
+
+
 def test_open_for_unavailable_does_not_open_tab() -> None:
     # Unavailability is the single presentation probe failing (no cmux control);
     # the renderer is never consulted and no viewer launches.
     pres = FakePresentation(probe_ok=False, probe_detail="cmux control unreachable")
     view = _view(presentation=pres)
-    result = view.open_for("job:1")
+    result = view.open_for("job:1", runtime="pi")
     assert result.opened is False and result.handle is None
     assert pres.open_calls == []  # never launches a viewer when unavailable
 
@@ -154,7 +187,7 @@ def test_open_for_unreadable_source_never_opens_empty_viewer() -> None:
     renderer = FakeRenderer(source=None, source_reason="no saved messages yet")
     pres = FakePresentation()
     view = _view(renderer=renderer, presentation=pres)
-    result = view.open_for("job:1")
+    result = view.open_for("job:1", runtime="pi")
     assert result.opened is False and "not readable" in result.reason
     assert pres.open_calls == []  # no empty viewer launched
     assert view.tracked_sessions() == ()
@@ -165,7 +198,7 @@ def test_open_for_success_uses_source_path_and_follow_focus() -> None:
     renderer = FakeRenderer(source=src)
     pres = FakePresentation()
     view = _view(renderer=renderer, presentation=pres, settings=_settings(follow_focus=True))
-    result = view.open_for("job:1")
+    result = view.open_for("job:1", runtime="pi")
     assert result.opened is True and result.handle is not None
     assert renderer.command_for == [src]  # viewer renders the resolved source
     pane, command, follow = pres.open_calls[0]
@@ -176,7 +209,7 @@ def test_open_for_success_uses_source_path_and_follow_focus() -> None:
 def test_open_for_respects_follow_focus_false() -> None:
     pres = FakePresentation()
     view = _view(presentation=pres, settings=_settings(follow_focus=False))
-    view.open_for("job:1")
+    view.open_for("job:1", runtime="pi")
     assert pres.open_calls[0][2] is False
 
 
@@ -188,7 +221,7 @@ def test_open_for_confirmed_source_opens_while_file_absent() -> None:
     renderer = FakeRenderer(source=None, source_reason="no saved messages yet")
     pres = FakePresentation()
     view = _view(renderer=renderer, presentation=pres)
-    result = view.open_for("job:1", confirmed_source=confirmed)
+    result = view.open_for("job:1", confirmed_source=confirmed, runtime="pi")
     assert result.opened is True and result.handle is not None
     assert renderer.command_for == [confirmed]  # viewer renders the confirmed path
     assert pres.open_calls[0][1] == ("viewer", str(confirmed))
@@ -199,8 +232,8 @@ def test_open_for_confirmed_source_is_idempotent() -> None:
     confirmed = Path("/tmp/orchestra-worker-job1.jsonl")
     pres = FakePresentation()
     view = _view(presentation=pres)
-    first = view.open_for("job:1", confirmed_source=confirmed)
-    second = view.open_for("job:1", confirmed_source=confirmed)
+    first = view.open_for("job:1", confirmed_source=confirmed, runtime="pi")
+    second = view.open_for("job:1", confirmed_source=confirmed, runtime="pi")
     assert first.opened and second.reason == "already open"
     assert second.handle == first.handle
     assert len(pres.open_calls) == 1
@@ -212,7 +245,7 @@ def test_open_for_without_confirmed_source_still_fails_fast_on_missing() -> None
     renderer = FakeRenderer(source=None, source_reason="no saved messages yet")
     pres = FakePresentation()
     view = _view(renderer=renderer, presentation=pres)
-    result = view.open_for("job:1")
+    result = view.open_for("job:1", runtime="pi")
     assert result.opened is False and "not readable" in result.reason
     assert pres.open_calls == []
 
@@ -221,7 +254,7 @@ def test_open_for_confirmed_source_unavailable_does_not_open() -> None:
     # A confirmed path cannot bypass an unavailable LiveView (cmux control down).
     pres = FakePresentation(probe_ok=False, probe_detail="cmux control unreachable")
     view = _view(presentation=pres)
-    result = view.open_for("job:1", confirmed_source=Path("/tmp/x.jsonl"))
+    result = view.open_for("job:1", confirmed_source=Path("/tmp/x.jsonl"), runtime="pi")
     assert result.opened is False
     assert pres.open_calls == []
 
@@ -229,7 +262,7 @@ def test_open_for_confirmed_source_unavailable_does_not_open() -> None:
 def test_open_for_open_failure_reports_reason_and_does_not_track() -> None:
     pres = FakePresentation(open_ok=False)
     view = _view(presentation=pres)
-    result = view.open_for("job:1")
+    result = view.open_for("job:1", runtime="pi")
     assert result.opened is False and "open failed" in result.reason
     assert view.tracked_sessions() == ()
 
@@ -237,8 +270,8 @@ def test_open_for_open_failure_reports_reason_and_does_not_track() -> None:
 def test_open_for_is_idempotent_per_session() -> None:
     pres = FakePresentation()
     view = _view(presentation=pres)
-    first = view.open_for("job:1")
-    second = view.open_for("job:1")
+    first = view.open_for("job:1", runtime="pi")
+    second = view.open_for("job:1", runtime="pi")
     assert first.opened and second.opened and second.reason == "already open"
     assert second.handle == first.handle
     assert len(pres.open_calls) == 1  # a viewer is created once per session
@@ -246,8 +279,8 @@ def test_open_for_is_idempotent_per_session() -> None:
 
 def test_tracks_independent_viewers_per_session() -> None:
     view = _view()
-    view.open_for("job:1")
-    view.open_for("job:2")
+    view.open_for("job:1", runtime="pi")
+    view.open_for("job:2", runtime="pi")
     assert set(view.tracked_sessions()) == {"job:1", "job:2"}
 
 
@@ -291,8 +324,7 @@ def test_open_for_passes_role_and_task_title_to_presentation() -> None:
         "native-xyz",
         role="builder",
         task_name="Ship the widget",
-        confirmed_source=Path("/tmp/x.jsonl"),
-    )
+        confirmed_source=Path("/tmp/x.jsonl"), runtime="pi")
     assert pres.titles == ["builder \u00b7 Ship the widget"]
 
 
@@ -303,12 +335,10 @@ def test_open_for_two_jobs_one_run_share_task_role_differs_no_id() -> None:
     view = _view(presentation=pres)
     view.open_for(
         "native-builder", role="builder", task_name="Ship the widget",
-        confirmed_source=Path("/tmp/b.jsonl"),
-    )
+        confirmed_source=Path("/tmp/b.jsonl"), runtime="pi")
     view.open_for(
         "native-verifier", role="verifier", task_name="Ship the widget",
-        confirmed_source=Path("/tmp/v.jsonl"),
-    )
+        confirmed_source=Path("/tmp/v.jsonl"), runtime="pi")
     assert pres.titles == ["builder \u00b7 Ship the widget", "verifier \u00b7 Ship the widget"]
     assert pres.titles[0] != pres.titles[1]
     assert "native-" not in pres.titles[0] and "native-" not in pres.titles[1]
@@ -318,14 +348,14 @@ def test_open_for_goal_fallback_title_when_no_task_name() -> None:
     # With no task name supplied, the title is the role alone (no id appended).
     pres = FakePresentation()
     view = _view(presentation=pres)
-    view.open_for("native-xyz", role="builder", confirmed_source=Path("/tmp/x.jsonl"))
+    view.open_for("native-xyz", role="builder", confirmed_source=Path("/tmp/x.jsonl"), runtime="pi")
     assert pres.titles == ["builder"]
 
 
 def test_open_for_unknown_role_no_task_is_session_label() -> None:
     pres = FakePresentation()
     view = _view(presentation=pres)
-    view.open_for("arbitrary-native-session")  # no role, no task (arbitrary view)
+    view.open_for("arbitrary-native-session", runtime="pi")  # no role, no task (arbitrary view)
     assert pres.titles == ["Session"]
 
 
@@ -336,7 +366,7 @@ def test_open_for_title_failure_does_not_drop_handle() -> None:
     # in the adapter, exercised in tests/test_cmux.py).
     pres = FakePresentation()
     view = _view(presentation=pres)
-    result = view.open_for("native-xyz", role="builder", task_name="Ship it")
+    result = view.open_for("native-xyz", role="builder", task_name="Ship it", runtime="pi")
     assert result.opened is True and result.handle is not None
     assert view.tracked_sessions() == ("native-xyz",)
 
@@ -349,7 +379,7 @@ def test_open_for_confirmed_source_requests_wait_intent() -> None:
     # yet, so the foreground viewer can announce a wait and follow on creation.
     renderer = FakeRenderer(source=None, source_reason="no saved messages yet")
     view = _view(renderer=renderer)
-    view.open_for("job:1", confirmed_source=Path("/tmp/orchestra-worker-job1.jsonl"))
+    view.open_for("job:1", confirmed_source=Path("/tmp/orchestra-worker-job1.jsonl"), runtime="pi")
     assert renderer.wait_for == [True]
 
 
@@ -358,7 +388,7 @@ def test_open_for_on_demand_does_not_request_wait() -> None:
     # so it never asks the renderer to wait.
     renderer = FakeRenderer(source=Path("/tmp/orchestra-worker-job1.jsonl"))
     view = _view(renderer=renderer)
-    view.open_for("job:1")
+    view.open_for("job:1", runtime="pi")
     assert renderer.wait_for == [False]
 
 
@@ -421,7 +451,7 @@ def test_publish_terminal_writes_footer_and_never_closes() -> None:
     pres = FakePresentation()
     view = _view(renderer=renderer, presentation=pres,
                  settings=_settings(autoclose=True, autoclose_error=True))
-    view.open_for("job:1", autoclose_eligible=True)
+    view.open_for("job:1", autoclose_eligible=True, runtime="pi")
     view.publish_terminal("job:1", "succeeded")
     assert json.loads(renderer.status_files[0].read_text())["status"] == "succeeded"
     assert pres.closed == []  # publish never closes; closing is close_for's job
@@ -439,7 +469,7 @@ def test_publish_terminal_repeated_same_status_does_not_rewrite() -> None:
     # intervening evaluation; an identical status must not rewrite the sidecar.
     renderer = FakeRenderer()
     view = _view(renderer=renderer)
-    view.open_for("job:1", role="builder")
+    view.open_for("job:1", role="builder", runtime="pi")
     view.publish_terminal("job:1", "succeeded")
     path = renderer.status_files[0]
     mtime = path.stat().st_mtime_ns
@@ -455,7 +485,7 @@ def test_publish_terminal_repeated_same_status_does_not_rewrite() -> None:
 def test_close_for_closes_only_tracked_created_surface() -> None:
     pres = FakePresentation()
     view = _view(presentation=pres, settings=_settings(autoclose=True, autoclose_error=False))
-    opened = view.open_for("job:1", autoclose_eligible=True)
+    opened = view.open_for("job:1", autoclose_eligible=True, runtime="pi")
     assert opened.handle is not None
     decision = view.close_for("job:1", "succeeded")
     assert decision is AutocloseDecision.CLOSE
@@ -466,7 +496,7 @@ def test_close_for_closes_only_tracked_created_surface() -> None:
 def test_close_for_keep_leaves_viewer_open_and_tracked() -> None:
     pres = FakePresentation()
     view = _view(presentation=pres, settings=_settings(autoclose=False, autoclose_error=False))
-    view.open_for("job:1", autoclose_eligible=True)
+    view.open_for("job:1", autoclose_eligible=True, runtime="pi")
     decision = view.close_for("job:1", "failed")
     assert decision is AutocloseDecision.KEEP
     assert pres.closed == []  # never closed
@@ -476,7 +506,7 @@ def test_close_for_keep_leaves_viewer_open_and_tracked() -> None:
 def test_close_for_non_success_status_is_error_outcome() -> None:
     pres = FakePresentation()
     view = _view(presentation=pres, settings=_settings(autoclose=True, autoclose_error=False))
-    view.open_for("job:1", autoclose_eligible=True)
+    view.open_for("job:1", autoclose_eligible=True, runtime="pi")
     assert view.close_for("job:1", "cancelled") is AutocloseDecision.KEEP  # non-success
     assert pres.closed == []
 
@@ -492,8 +522,8 @@ def test_close_for_untracked_session_closes_nothing() -> None:
 def test_close_for_closes_only_the_finished_session() -> None:
     pres = FakePresentation()
     view = _view(presentation=pres, settings=_settings(autoclose=True, autoclose_error=False))
-    b = view.open_for("builder:1", autoclose_eligible=True).handle
-    view.open_for("verifier:1", autoclose_eligible=True)
+    b = view.open_for("builder:1", autoclose_eligible=True, runtime="pi").handle
+    view.open_for("verifier:1", autoclose_eligible=True, runtime="pi")
     view.close_for("builder:1", "succeeded")
     assert pres.closed == [b]  # only the finished builder closes
     assert view.tracked_sessions() == ("verifier:1",)  # verifier viewer untouched
@@ -505,7 +535,7 @@ def test_close_for_run_failed_retains_succeeded_viewer_when_error_flag_off() -> 
     # close policy for every eligible automatic viewer.
     pres = FakePresentation()
     view = _view(presentation=pres, settings=_settings(autoclose=True, autoclose_error=False))
-    view.open_for("builder:1", autoclose_eligible=True)
+    view.open_for("builder:1", autoclose_eligible=True, runtime="pi")
     assert view.close_for("builder:1", "succeeded", run_failed=True) is AutocloseDecision.KEEP
     assert pres.closed == []
     assert view.tracked_sessions() == ("builder:1",)
@@ -516,7 +546,7 @@ def test_close_for_run_failed_closes_succeeded_viewer_when_error_flag_on() -> No
     # viewer -- including a job whose own status was succeeded.
     pres = FakePresentation()
     view = _view(presentation=pres, settings=_settings(autoclose=True, autoclose_error=True))
-    opened = view.open_for("builder:1", autoclose_eligible=True)
+    opened = view.open_for("builder:1", autoclose_eligible=True, runtime="pi")
     assert view.close_for("builder:1", "succeeded", run_failed=True) is AutocloseDecision.CLOSE
     assert pres.closed == [opened.handle]
 
@@ -526,7 +556,7 @@ def test_close_for_run_success_closes_eligible_viewer() -> None:
     # closes its automatic viewer regardless of the error flag.
     pres = FakePresentation()
     view = _view(presentation=pres, settings=_settings(autoclose=True, autoclose_error=False))
-    view.open_for("builder:1", autoclose_eligible=True)
+    view.open_for("builder:1", autoclose_eligible=True, runtime="pi")
     assert view.close_for("builder:1", "succeeded", run_failed=False) is AutocloseDecision.CLOSE
 
 
@@ -535,7 +565,7 @@ def test_close_for_run_failed_true_keeps_manual_viewer_never_closed() -> None:
     # flags are on.
     pres = FakePresentation()
     view = _view(presentation=pres, settings=_settings(autoclose=True, autoclose_error=True))
-    view.open_for("job:1", autoclose_eligible=False)
+    view.open_for("job:1", autoclose_eligible=False, runtime="pi")
     assert view.close_for("job:1", "succeeded", run_failed=True) is AutocloseDecision.KEEP
     assert pres.closed == []
 
@@ -544,10 +574,10 @@ def test_close_for_run_failed_none_falls_back_to_own_status() -> None:
     # No run grouping supplied -> the job's own status governs (unchanged path).
     pres = FakePresentation()
     view = _view(presentation=pres, settings=_settings(autoclose=True, autoclose_error=False))
-    view.open_for("job:1", autoclose_eligible=True)
+    view.open_for("job:1", autoclose_eligible=True, runtime="pi")
     assert view.close_for("job:1", "failed") is AutocloseDecision.KEEP  # own non-success
     view2 = _view(presentation=pres, settings=_settings(autoclose=True, autoclose_error=False))
-    view2.open_for("job:1", autoclose_eligible=True)
+    view2.open_for("job:1", autoclose_eligible=True, runtime="pi")
     assert view2.close_for("job:1", "succeeded") is AutocloseDecision.CLOSE  # own success
 
 
@@ -555,7 +585,7 @@ def test_close_for_run_failed_none_falls_back_to_own_status() -> None:
 def test_core_publishes_viewer_identity_and_terminal_outcome(status: str) -> None:
     renderer = FakeRenderer()
     view = _view(renderer=renderer)
-    view.open_for("native-session-1", role="intern")
+    view.open_for("native-session-1", role="intern", runtime="pi")
     path = renderer.status_files[0]
     assert json.loads(path.read_text()) == {
         "session_id": "native-session-1", "role": "intern", "status": "following"
@@ -578,7 +608,7 @@ def test_ineligible_viewer_publishes_footer_but_never_closes() -> None:
         presentation=pres,
         settings=_settings(autoclose=True, autoclose_error=True),
     )
-    view.open_for("job:1", autoclose_eligible=False)
+    view.open_for("job:1", autoclose_eligible=False, runtime="pi")
     path = renderer.status_files[0]
     assert json.loads(path.read_text())["status"] == "following"
     view.publish_terminal("job:1", "succeeded")
@@ -593,8 +623,8 @@ def test_eligibility_first_created_retained_on_reuse() -> None:
     # resolves to the same session must NOT make it autoclose-eligible.
     pres = FakePresentation()
     view = _view(presentation=pres, settings=_settings(autoclose=True, autoclose_error=True))
-    first = view.open_for("job:1", autoclose_eligible=False)
-    second = view.open_for("job:1", confirmed_source=Path("/tmp/x.jsonl"), autoclose_eligible=True)
+    first = view.open_for("job:1", autoclose_eligible=False, runtime="pi")
+    second = view.open_for("job:1", confirmed_source=Path("/tmp/x.jsonl"), autoclose_eligible=True, runtime="pi")
     assert second.reason == "already open" and second.handle == first.handle
     assert len(pres.open_calls) == 1  # no duplicate tab
     assert view.close_for("job:1", "succeeded") is AutocloseDecision.KEEP
@@ -606,8 +636,8 @@ def test_autoclose_eligibility_first_created_retained_for_auto_first() -> None:
     # when a later manual request reuses the same session surface.
     pres = FakePresentation()
     view = _view(presentation=pres, settings=_settings(autoclose=True, autoclose_error=False))
-    auto = view.open_for("job:1", autoclose_eligible=True)
-    manual = view.open_for("job:1", autoclose_eligible=False)
+    auto = view.open_for("job:1", autoclose_eligible=True, runtime="pi")
+    manual = view.open_for("job:1", autoclose_eligible=False, runtime="pi")
     assert manual.reason == "already open" and manual.handle == auto.handle
     assert view.close_for("job:1", "succeeded") is AutocloseDecision.CLOSE
     assert pres.closed == [auto.handle]  # auto-first ownership retained: closes

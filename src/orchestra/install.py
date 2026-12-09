@@ -1,24 +1,36 @@
 """Local installer for Orchestra 2 host plugins.
 
-Currently supports ``init pi``: installs the Pi host extension into the
-configured Pi agent directory. Core keeps only the ``init`` argument surface;
-the Pi-specific installation is delegated to the pi bundle's own ``install``
-module, reached through plugin discovery the same way the worker is loaded.
-Replacing an existing installation requires ``--force``.
+Core owns only the ``init`` argument surface. It discovers bundles and gives
+each bundle that ships its own ``install.py`` the subparser named for that
+bundle, so every installable plugin gets ``orchestra init <bundle>`` without
+core naming any runtime. A bundle's installer registers its own flags and
+handler on the subparser it is handed, prints its own success output, and
+raises ``InstallError`` for a user-facing failure, which core reports on stderr
+with exit status 1. A bundle without an ``install.py`` gets no init
+subcommand; replacing an existing installation is the installer's own
+decision, expressed through whatever flag it registers.
 """
 
 from __future__ import annotations
 
 import argparse
 import importlib
+import importlib.util
 import sys
+from types import ModuleType
 
 from orchestra.plugins import discover
 
+# The optional bundle-local module that registers a bundle's init command.
+INSTALL_MODULE = "install"
 
-def _pi_install_module():
-    """The pi bundle's install module, loaded through plugin discovery."""
-    return importlib.import_module(f"{discover()['pi'].__package__}.install")
+
+def _installer_module(bundle: ModuleType) -> ModuleType | None:
+    """The bundle's ``install`` module, or ``None`` when it ships none."""
+    name = f"{bundle.__package__}.{INSTALL_MODULE}"
+    if importlib.util.find_spec(name) is None:
+        return None
+    return importlib.import_module(name)
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -26,21 +38,21 @@ def main(argv: list[str] | None = None) -> int:
         prog="orchestra init", description="Install Orchestra 2 host plugins"
     )
     subparsers = parser.add_subparsers(dest="host", required=True)
-    pi = subparsers.add_parser("pi", help="install the Pi host extension")
-    pi.add_argument(
-        "--force",
-        action="store_true",
-        help="replace an existing installation",
-    )
+    installers: dict[str, ModuleType] = {}
+    for name, bundle in sorted(discover().items()):
+        module = _installer_module(bundle)
+        if module is None:
+            continue
+        installers[name] = module
+        module.register(
+            subparsers.add_parser(name, help=f"install the {name} host plugin")
+        )
     args = parser.parse_args(argv)
-    module = _pi_install_module()
     try:
-        target = module.install_pi(force=args.force)
-    except module.InstallError as exc:
+        args.handler(args)
+    except installers[args.host].InstallError as exc:
         print(f"orchestra init: {exc}", file=sys.stderr)
         return 1
-    print(f"Installed Orchestra Pi extension at {target}")
-    print("Verify inside Pi with the /orch doctor command.")
     return 0
 
 

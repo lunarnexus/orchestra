@@ -337,6 +337,8 @@ class Workflow:
         self.sender = _Send()
         self.renderer = FakeRenderer()
         self.presentation = FakePresentation()
+        # One renderer per runtime the fixture config can select; both the
+        # builder and verifier roles run the pi runtime.
         self.view = LiveView(
             LiveViewSettings(
                 enabled=True,
@@ -344,7 +346,7 @@ class Workflow:
                 autoclose=autoclose,
                 autoclose_error=autoclose_error,
             ),
-            self.renderer,
+            {"pi": self.renderer},
             self.presentation,
             CallerContext("3", "34"),
         )

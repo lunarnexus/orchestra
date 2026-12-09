@@ -21,7 +21,6 @@ Errors go to stderr as plain text and exit nonzero: failures are loud.
 from __future__ import annotations
 
 import argparse
-import importlib
 import json
 import os
 import shutil
@@ -175,12 +174,6 @@ def _cmd_dispatch(args: argparse.Namespace) -> None:
     # queued follow-ups) is in the queue but before the dispatcher claims work.
     # A read-only queue query — no extra status subprocess and no reconcile.
     session_status = render_session_counts(status_query(queue, args.session_id))
-    # Worker-session naming is a Pi runtime detail: the pi bundle's worker
-    # module, reached through the loaded bundle's package namespace.
-    # TODO(cleanup): hardcoded Pi selection — this ack advertises the Pi-shaped
-    # id for EVERY job regardless of its role's runtime; a per-plugin identity
-    # capability would remove it.
-    pi_worker = importlib.import_module(f"{discover()['pi'].__package__}.worker")
     ack_payload: dict[str, object] = {
         "type": "ack",
         "run_id": submission.run_id,
@@ -191,7 +184,6 @@ def _cmd_dispatch(args: argparse.Namespace) -> None:
                 "job_id": job.job_id,
                 "sequence": job.sequence,
                 "role": job.role,
-                "worker_session_id": pi_worker.worker_session_id(job.job_id),
             }
             for job in submission.jobs
         ],
@@ -853,9 +845,10 @@ Session operations:
   stop --session-id ID --run-id RUN     Cancel an active run owned by the session.
   roles                                 List configured roles, models, and skills (read-only).
   liveview --session-id ID              (session runtime) open a read-only live view of
-    one session in the caller's cmux pane. Pass the Orchestra job id from the dispatch
-    acknowledgement/report (for example 'run:1') to view a subagent, or a native session
-    id for an arbitrary local session. On-demand only, when the user explicitly asks.
+    one Orchestra-dispatched job in the caller's cmux pane. The id is either the
+    Orchestra job id from the dispatch acknowledgement/report (for example 'run:1')
+    or that job's native session id; both identify the same dispatched job.
+    On-demand only, when the user explicitly asks.
   session-return --session-id ID --run-id RUN [--run-id RUN ...]
     Assembles one consolidated return across the explicitly listed completed
     runs of the session. Assembly is blocked loudly while any job of the
@@ -1018,17 +1011,17 @@ _STATUS_DESCRIPTION_BASE = (
     "roles (read-only)."
 )
 _STATUS_DESCRIPTION_LIVEVIEW = (
-    "Open a read-only live view of one session only when the user explicitly "
-    "asks to view it (action 'liveview' with its sessionId). To view a "
-    "subagent, pass the Orchestra job id printed in the dispatch acknowledgement "
-    "or report (for example 'run:1'), not the parent session id shown in the "
-    "report header. A native session id is also accepted to view an arbitrary "
-    "local session."
+    "Open a read-only live view of one Orchestra-dispatched job only when the "
+    "user explicitly asks to view it (action 'liveview' with its sessionId). "
+    "The target is either the Orchestra job id printed in the dispatch "
+    "acknowledgement or report (for example 'run:1') or that job's native "
+    "session id; both identify the same dispatched job, never the parent "
+    "session id shown in the report header."
 )
 _STATUS_PARAM_SESSION_ID = (
     "Live-view target: the Orchestra job id from the dispatch acknowledgement/"
-    "report to view a subagent (not the parent session id in the report header), "
-    "or a native session id to view an arbitrary local session."
+    "report (not the parent session id in the report header), or that job's "
+    "native session id; both identify the same Orchestra-dispatched job."
 )
 
 

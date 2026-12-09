@@ -46,7 +46,6 @@ cancellation, never a side effect of the connection ending.
 
 from __future__ import annotations
 
-import importlib
 import json
 import os
 import select
@@ -111,27 +110,33 @@ SHUTDOWN_CAUSE = "the session is shutting down"
 
 
 def _default_liveview_factory(config: OrchestraConfig) -> Any:
-    """Build the core :class:`LiveView` for a native Pi + cmux attachment.
+    """Build the core :class:`LiveView` for a native host + cmux attachment.
 
-    The integration boundary: it constructs the core coordinator with the Pi
-    renderer adapter and the cmux presentation adapter and the cmux-derived
-    caller context. The core coordinator itself imports neither Pi nor cmux; only
-    here, at the harness integration seam, are those native adapters wired in, so
-    the same core policy can drive any harness. Returns ``None`` when there is no
-    cmux caller context (e.g. a plain terminal), so LiveView is silently
-    unavailable rather than guessing a target pane. Imports are deferred so an
-    attachment without live-view configuration never pays for the native modules.
+    The integration boundary: it constructs the core coordinator with one renderer
+    per discovered runtime and the cmux presentation adapter and the cmux-derived
+    caller context. The core coordinator itself imports neither a runtime nor
+    cmux; only here, at the harness integration seam, are those native adapters
+    wired in, so the same core policy can drive any harness. Returns ``None`` when
+    there is no cmux caller context (e.g. a plain terminal), so LiveView is
+    silently unavailable rather than guessing a target pane. Imports are deferred
+    so an attachment without live-view configuration never pays for the native
+    modules.
     """
     from orchestra.cmux import CmuxPresentationAdapter, caller_from_env
     from orchestra.liveview import LiveView, LiveViewSettings
     from orchestra.plugins import discover
 
-    # Live-view rendering is a Pi runtime detail: the pi bundle's worker
-    # module, reached through the loaded bundle's package namespace.
-    # TODO(cleanup): hardcoded Pi selection — this factory builds the Pi
-    # renderer unconditionally; a per-plugin renderer capability would remove it.
-    worker = importlib.import_module(f"{discover()['pi'].__package__}.worker")
-    PiLiveViewRenderer = worker.PiLiveViewRenderer
+    # Every discovered runtime MAY supply its own renderer through its bundle's
+    # optional ``make_renderer`` export, so core names no runtime here: the
+    # mapping is the registry, keyed by the runtime name each bundle was
+    # discovered as. A bundle without the export is simply absent, and the
+    # coordinator reports that runtime as having no live-view renderer when
+    # one is requested.
+    renderers = {
+        runtime: entry.make_renderer()
+        for runtime, entry in discover().items()
+        if hasattr(entry, "make_renderer")
+    }
 
     caller = caller_from_env()
     if caller is None:
@@ -145,7 +150,7 @@ def _default_liveview_factory(config: OrchestraConfig) -> Any:
     )
     return LiveView(
         settings,
-        PiLiveViewRenderer(),
+        renderers,
         CmuxPresentationAdapter(),
         caller,
     )
@@ -882,8 +887,14 @@ class SessionRuntime:
                 return
             if not isinstance(native_file, str) or not native_file:
                 return  # no confirmed path from the native runtime: no empty tab
+            runtime = self._job_runtime(job)
+            if runtime is None:
+                # A job whose role resolves to no runtime has no renderer to open
+                # through; ownership and liveness are already proven above.
+                return
             result = view.open_for(
                 native_id,
+                runtime=runtime,
                 confirmed_source=Path(native_file),
                 role=job.role,
                 task_name=self._run_titles.get(run_id, ""),
@@ -1064,39 +1075,63 @@ class SessionRuntime:
                             flush=True,
                         )
 
-    def _resolve_liveview_target(self, target: str) -> tuple[str, str | None]:
+    def _resolve_liveview_target(self, target: str) -> tuple[str, str, str]:
         """Resolve an on-demand target to the native session id to open.
 
-        A known Orchestra job id — the identifier printed in the dispatch
-        acknowledgement (``#<seq> <run_id>:<sequence> (<role>)``) and in each
-        report job line — resolves through the configured harness mapping to the
-        subagent's actual native session id (the worker session launched for that
-        job), NEVER the originating/parent session shown in the report header.
-        This reuses :meth:`_pi_worker_session_id`, so the ``orchestra-worker-``
-        prefix and the ``:`` -> ``-`` shape are defined in exactly one place and
-        are never applied blindly to arbitrary input.
+        Both supported inputs resolve to one Orchestra job before anything
+        opens:
 
-        A target that is not a known job id — a native session id, including the
-        parent a user deliberately asks to view — passes through unchanged: an
-        arbitrary supported local session remains intentionally viewable, so
-        there is no ownership ban on this read-only operation. A known job whose
-        harness has no live-view mapping (e.g. a shell job) raises an actionable
-        error rather than inventing a session.
+        - A known Orchestra job id — the identifier printed in the dispatch
+          acknowledgement (``#<seq> <run_id>:<sequence> (<role>)``) and in each
+          report job line — resolves through the configured harness mapping to
+          the subagent's actual native session id (the worker session launched
+          for that job), NEVER the originating/parent session shown in the
+          report header. The id itself comes from that runtime's bundle (see
+          :meth:`_native_session_id`), never from a shape applied blindly to
+          arbitrary input.
+        - That job's native session id — matched against the SAME harness
+          mapping over the known jobs (:meth:`_job_for_native_session`), so it
+          resolves to its owning job and opens through the same path as the job
+          id. The runtime is never guessed from the raw id's shape.
 
-        Returns the native session id to open plus the resolved job id (or
-        ``None`` when the target was passed through as a native id).
+        A target that matches neither — a session Orchestra never dispatched or
+        an unknown id — is rejected with an actionable error: no external
+        session search and no pass-through of unrelated ids. A known job whose
+        runtime is implemented by no discovered plugin (e.g. a shell job) raises
+        an actionable error rather than inventing a session.
+
+        Returns the native session id to open, the resolved job id, and the
+        runtime that job's role selects (the renderer the coordinator picks).
         """
         try:
             job = self._queue.get_job(target)
         except QueueError:
-            return target, None
-        worker_id = self._pi_worker_session_id(job)
-        if worker_id is None:
+            job = self._job_for_native_session(target)
+        if job is None:
             raise ValueError(
-                f"job {job.job_id} uses a harness with no live view; pass its "
-                "native session id directly if it is viewable"
+                f"liveview target {target!r} matches no Orchestra job or job "
+                "session; pass the job id from the acknowledgement/report or "
+                "that job's native session id"
             )
-        return worker_id, job.job_id
+        runtime = self._job_runtime(job)
+        native_id = self._native_session_id(job)
+        if native_id is None or runtime is None:
+            raise ValueError(f"job {job.job_id} uses a harness with no live view")
+        return native_id, job.job_id, runtime
+
+    def _job_for_native_session(self, native_id: str) -> Any:
+        """The known Orchestra job whose mapped native session id matches.
+
+        Reuses the SAME harness mapping :meth:`_native_session_ids` computes
+        for every job, so a job's native session id resolves to its owning job
+        with no second id scheme and no runtime guessed from the id's shape.
+        An id matching no known job yields ``None`` (rejected upstream): no
+        external session search.
+        """
+        for job in self._queue.list_jobs():
+            if self._native_session_id(job) == native_id:
+                return job
+        return None
 
     def _task_name_for_job(self, job: Any) -> str:
         """Resolve a known job's tab-title task name for an on-demand view.
@@ -1139,25 +1174,25 @@ class SessionRuntime:
         already enforced before this operation is reached. The ``sessionId``
         accepts either an Orchestra job id from the dispatch acknowledgement or
         report (resolved to the subagent's native session, never the parent) or
-        an arbitrary native session id (passed through, including a deliberately
-        viewed parent). The source path is resolved from the native runtime, never
-        taken from the request; an arbitrary on-demand source that is not readable
-        fails fast rather than opening an empty viewer.
+        that job's native session id (resolved to its owning job through the
+        same mapping); a target matching neither is rejected. The source path is
+        resolved from the native runtime, never taken from the request; an
+        on-demand source that is not readable fails fast rather than opening an
+        empty viewer.
 
         A viewer opened for a known Orchestra job is enrolled in the core's
         authoritative completion observation so it shows the same terminal-status
         footer as an automatic viewer, but it is never autoclosed: a manual viewer
-        is not autoclose-eligible regardless of the autoclose settings. An
-        arbitrary (non-job) session has no authoritative job outcome, so it gets
-        no invented terminal status.
+        is not autoclose-eligible regardless of the autoclose settings.
         """
         session_id = arguments.get("sessionId")
         if not isinstance(session_id, str) or not session_id.strip():
             raise ValueError("liveview requires a sessionId")
-        # A job id resolves to its subagent's native session through the harness
-        # mapping; a native id passes through. Runs before the view lock: it only
-        # reads authoritative queue/config state, never native control.
-        target, job_id = self._resolve_liveview_target(session_id.strip())
+        # A job id resolves to its subagent's native session and a native id
+        # resolves to its owning job, both through the harness mapping. Runs
+        # before the view lock: it only reads authoritative queue/config state,
+        # never native control.
+        target, job_id, runtime = self._resolve_liveview_target(session_id.strip())
         role = ""
         task_name = ""
         if job_id is not None:
@@ -1193,7 +1228,11 @@ class SessionRuntime:
             # A user-requested viewer is never autoclose-eligible (default flag);
             # it still records its job's authoritative terminal status as a footer.
             result = view.open_for(
-                target, role=role, task_name=task_name, autoclose_eligible=False
+                target,
+                runtime=runtime,
+                role=role,
+                task_name=task_name,
+                autoclose_eligible=False,
             )
             if (
                 result.opened
@@ -1228,39 +1267,52 @@ class SessionRuntime:
             "text": f"Live view {state} for session {target}.\n",
         }
 
-    def _pi_worker_session_id(self, job: Any) -> str | None:
-        """The Pi worker session id for ``job``, or ``None`` if it is not a Pi job.
+    def _job_runtime(self, job: Any) -> str | None:
+        """The agent runtime ``job``'s own role selects, or ``None`` if unresolved.
 
-        The single Pi harness->worker-id mapping, reused by both the native
-        session-id projection and the on-demand live-view target resolution, so
-        the ``orchestra-worker-`` prefix and the role->harness check live in one
-        place and are never duplicated. Derived from the SAME plugin session-id
-        function used to launch Pi (via :func:`worker_session_id`), and only for
-        a job whose role's configured harness is Pi; a shell/Hermes or unknown
-        role, or a runtime with no configuration, yields ``None`` rather than a
-        guessed id.
+        The single role -> runtime resolution every live-view decision reads, so
+        the renderer and the native session id come from one lookup and no runtime
+        is inferred from the caller, a default role, or an id's shape. ``None``
+        covers an unknown role, a role whose harness config no longer resolves, and
+        a no-config runtime.
         """
         if self._config is None:
             return None
-        from orchestra.plugins import discover
-
         role = self._config.catalog.roles.get(job.role)
         if role is None:
             return None
         harness = self._config.harnesses.get(role.harness_config)
-        if harness is None or harness.harness != "pi":
+        if harness is None:
             return None
-        # TODO(cleanup): hardcoded Pi selection — the gate above and this
-        # Pi-shaped id are the Pi runtime's naming, reached through the
-        # loaded pi bundle's package namespace.
-        worker = importlib.import_module(f"{discover()['pi'].__package__}.worker")
-        return worker.worker_session_id(job.job_id)
+        return harness.harness
+
+    def _native_session_id(self, job: Any) -> str | None:
+        """The native session id the runtime for ``job`` names, or ``None``.
+
+        The single job -> native-id mapping, reused by both the native
+        session-id projection and the on-demand live-view target resolution. The
+        name itself is the runtime's: it comes from that runtime's discovered
+        bundle's optional ``native_session_id`` export, so core holds no runtime's
+        naming. A job whose role resolves to no discovered runtime (or a no-config
+        runtime), or whose bundle exports no ``native_session_id``, yields
+        ``None`` rather than a guessed id.
+        """
+        from orchestra.plugins import discover
+
+        runtime = self._job_runtime(job)
+        if runtime is None or runtime not in discover():
+            return None
+        entry = discover()[runtime]
+        native_session_id = getattr(entry, "native_session_id", None)
+        if native_session_id is None:
+            return None
+        return native_session_id(job.job_id)
 
     def _native_session_ids(self, snap: Any) -> list[str]:
-        """Native Pi session handles for the session's owned Pi jobs.
+        """Native session handles for the session's owned agent jobs.
 
-        Uses :meth:`_pi_worker_session_id` (the shared harness mapping) for every
-        job in the snapshot, deduplicating the result. These are transient
+        Uses :meth:`_native_session_id` (the shared job -> native-id mapping) for
+        every job in the snapshot, deduplicating the result. These are transient
         transport handles for the native renderer: nothing is cached here and no
         queue row or cost data is copied. A runtime with no configuration has no
         harness mapping and emits an empty list (injected no-config tests).
@@ -1268,14 +1320,14 @@ class SessionRuntime:
         Completed jobs are included so the native footer keeps showing the
         session's finished usage, INCLUDING attachment-baseline runs. The
         baseline only suppresses REPORT replay; it must never erase accounting,
-        so a completed Pi job from a prior attach still yields its id. Foreign
-        sessions and non-Pi roles are still excluded (they are not this
-        session's subagent usage).
+        so a completed job from a prior attach still yields its id. Foreign
+        sessions and jobs whose runtime resolves to no discovered plugin are still
+        excluded (they are not this session's subagent usage).
         """
         ids: list[str] = []
         seen: set[str] = set()
         for job in snap.jobs:
-            session_id = self._pi_worker_session_id(job)
+            session_id = self._native_session_id(job)
             if session_id is not None and session_id not in seen:
                 seen.add(session_id)
                 ids.append(session_id)

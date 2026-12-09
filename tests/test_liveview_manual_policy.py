@@ -141,8 +141,10 @@ class Harness:
             autoclose=autoclose,
             autoclose_error=autoclose_error,
         )
+        # One renderer per runtime the fixture config can select; its builder
+        # role runs the pi runtime, so pi is the only registered runtime.
         self.view = LiveView(
-            settings, self.renderer, self.presentation, CallerContext("3", "34")
+            settings, {"pi": self.renderer}, self.presentation, CallerContext("3", "34")
         )
         self.runtime = session_mod.SessionRuntime(
             queue=self.queue,
@@ -210,15 +212,14 @@ def test_manual_viewer_not_autoclosed_on_success(
     # Point the renderer to a resolvable path so on-demand open succeeds.
     h.renderer.resolve_result = (Path("/tmp/manual-session.jsonl"), "")
 
-    # Open via manual on-demand path.
-    reply = h.request_manual_view("manual-target-session")
+    # Open via manual on-demand path for an owned job.
+    job = h.add_job()
+    reply = h.request_manual_view(job)
     assert reply is not None and "error" not in reply
     assert len(h.presentation.open_calls) == 1
-    assert h.view.tracked_sessions() == ("manual-target-session",)
+    assert h.view.tracked_sessions() == (_child_id(job),)
 
-    # Create and finish a job — even if its native id matches the manual target,
-    # the on-demand path never populates the job→native autoclose mapping.
-    job = h.add_job()
+    # Finish the job — the manual viewer must NOT be closed.
     h.finish(job, "succeeded")
 
     # The manually-opened viewer must NOT be closed.
@@ -232,10 +233,11 @@ def test_manual_viewer_not_autoclosed_on_failure(
     h = Harness(tmp_path, monkeypatch, autoclose=True, autoclose_error=True)
 
     h.renderer.resolve_result = (Path("/tmp/manual-session.jsonl"), "")
-    h.request_manual_view("manual-fail-target")
+    job = h.add_job()
+    reply = h.request_manual_view(job)
+    assert reply is not None and "error" not in reply
     assert len(h.presentation.open_calls) == 1
 
-    job = h.add_job()
     h.finish(job, "failed")
 
     assert h.presentation.closed == []
@@ -248,10 +250,11 @@ def test_manual_viewer_not_autoclosed_on_cancelled(
     h = Harness(tmp_path, monkeypatch, autoclose=True, autoclose_error=True)
 
     h.renderer.resolve_result = (Path("/tmp/manual-session.jsonl"), "")
-    h.request_manual_view("manual-cancel-target")
+    job = h.add_job()
+    reply = h.request_manual_view(job)
+    assert reply is not None and "error" not in reply
     assert len(h.presentation.open_calls) == 1
 
-    job = h.add_job()
     h.finish(job, "failed")
 
     assert h.presentation.closed == []
@@ -264,15 +267,16 @@ def test_manual_viewer_survives_many_terminals(
     h = Harness(tmp_path, monkeypatch, autoclose=True, autoclose_error=True)
 
     h.renderer.resolve_result = (Path("/tmp/manual-session.jsonl"), "")
-    h.request_manual_view("manual-persist")
 
-    for i in range(3):
-        run = f"{'a' * 30}{i:02d}"
-        job = h.add_job(run=run)
+    jobs = [h.add_job(run=f"{'a' * 30}{i:02d}") for i in range(3)]
+    reply = h.request_manual_view(jobs[0])
+    assert reply is not None and "error" not in reply
+
+    for job in jobs:
         h.finish(job, "succeeded")
 
     assert h.presentation.closed == []
-    assert "manual-persist" in h.view.tracked_sessions()
+    assert _child_id(jobs[0]) in h.view.tracked_sessions()
 
 
 # --- contrast: auto-path viewers DO autoclose --------------------------------
@@ -382,20 +386,15 @@ def test_manual_first_reused_by_auto_stays_manual(
     assert json.loads(h.renderer.status_files[0].read_text())["status"] == "succeeded"
 
 
-def test_manual_arbitrary_native_session_gets_no_invented_footer(
+def test_manual_unrelated_session_is_rejected_without_opening(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """An arbitrary (non-Orchestra-job) manual viewer has no authoritative job
-    outcome, so a later unrelated job completion must not fabricate a footer."""
+    """A native session id belonging to no Orchestra job is rejected: no
+    external-session search, no invented viewer, and nothing opened."""
     h = Harness(tmp_path, monkeypatch, autoclose=True, autoclose_error=True)
     h.renderer.resolve_result = (Path("/tmp/arbitrary.jsonl"), "")
 
-    reply = h.request_manual_view("some-arbitrary-native-session")
-    assert reply is not None and "error" not in reply
-    path = h.renderer.status_files[0]
-    assert json.loads(path.read_text())["status"] == "following"
-
-    job = h.add_job()
-    h.finish(job, "succeeded")
-    assert json.loads(path.read_text())["status"] == "following"  # unchanged
-    assert h.presentation.closed == []
+    reply = h.request_manual_view("some-unrelated-native-session")
+    assert reply is not None and "error" in reply
+    assert h.presentation.open_calls == []
+    assert h.view.tracked_sessions() == ()

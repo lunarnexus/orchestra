@@ -181,8 +181,10 @@ class _Harness:
         settings = LiveViewSettings(
             enabled=True, follow_focus=False, autoclose=False, autoclose_error=True
         )
+        # One renderer per runtime the fixture config can select; its builder
+        # and verifier roles both run the pi runtime.
         self.view = LiveView(
-            settings, self.renderer, self.presentation, CallerContext("3", "34")
+            settings, {"pi": self.renderer}, self.presentation, CallerContext("3", "34")
         )
         self.runtime = session_mod.SessionRuntime(
             queue=self.queue,

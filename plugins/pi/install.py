@@ -6,11 +6,16 @@ configured Pi agent directory (``PI_CODING_AGENT_DIR`` or ``~/.pi/agent``), and
 an ``install.json`` record written beside the installed extension pins this
 checkout's root and dedicated interpreter, so the installed extension always
 invokes Python from this checkout's project-local environment. Replacing an
-existing installation requires ``force``.
+existing installation requires ``--force``.
+
+This module is the bundle half of ``orchestra init``. Core discovers it by
+convention and hands it the subparser named ``pi``; :func:`register` adds this
+bundle's own flags and handler there, so no core module names Pi.
 """
 
 from __future__ import annotations
 
+import argparse
 import json
 import os
 import shutil
@@ -43,6 +48,24 @@ def default_pi_agent_dir() -> Path:
 
 def pi_extension_target(agent_dir: Path | None = None) -> Path:
     return (agent_dir or default_pi_agent_dir()) / "extensions" / "orchestra"
+
+
+def register(subparser: argparse.ArgumentParser) -> None:
+    """Register this bundle's init flags and handler on core's subparser."""
+    subparser.add_argument(
+        "--force",
+        action="store_true",
+        help="replace an existing installation",
+    )
+    subparser.set_defaults(handler=install_host)
+
+
+def install_host(args: argparse.Namespace) -> Path:
+    """Run this bundle's init command and report where it installed."""
+    target = install_pi(force=args.force)
+    print(f"Installed Orchestra Pi extension at {target}")
+    print("Verify inside Pi with the /orch doctor command.")
+    return target
 
 
 def install_pi(force: bool = False, source_root: Path | None = None) -> Path:

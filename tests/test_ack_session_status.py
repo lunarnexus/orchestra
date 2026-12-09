@@ -128,6 +128,24 @@ def test_ack_session_status_reflects_queue_not_global_slots(
     assert ack["session_status"] == "Session jobs: 1 dispatched, 1 pending."
 
 
+def test_ack_jobs_carry_job_ids_without_pi_worker_session(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """The standalone ack advertises orchestration job ids, not a Pi-shaped worker session id."""
+    monkeypatch.setenv("ORCHESTRA_CONFIG", str(_config_dir(tmp_path)))
+    _stub_run(monkeypatch)
+
+    assert cli.main(["dispatch", "--session-id", SESSION, "--goal", "Build widget"]) == 0
+    ack = json.loads(next(line for line in capsys.readouterr().out.strip().split("\n") if line.strip()))
+
+    job = ack["jobs"][0]
+    # Orchestration job identity is preserved on every acked job.
+    assert job["job_id"]
+    assert "sequence" in job
+    # The Pi-specific worker-session id is no longer advertised on the ack.
+    assert "worker_session_id" not in job
+
+
 def test_render_session_counts_formatting(tmp_path: Path) -> None:
     queue = JobQueue(tmp_path / "q.db")
     queue.add_job(run_id="a", parent_session=SESSION, role="builder", model="m1")
