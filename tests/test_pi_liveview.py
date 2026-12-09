@@ -9,17 +9,20 @@ agent — the renderer is read-only by contract.
 
 from __future__ import annotations
 
+import importlib
 import time
 from pathlib import Path
 
 import pytest
 
-from orchestra import pi_harness
-from orchestra.pi_harness import (
-    PiLiveViewRenderer,
-    _default_viewer_path,
-    worker_session_id,
-)
+from orchestra.plugins import discover
+
+# Pi live-view symbols come from the discovered pi bundle's worker module,
+# retrieved through the same loader production routing uses.
+_pi_worker = importlib.import_module(f"{discover()['pi'].__package__}.worker")
+PiLiveViewRenderer = _pi_worker.PiLiveViewRenderer
+_default_viewer_path = _pi_worker._default_viewer_path
+worker_session_id = _pi_worker.worker_session_id
 
 
 @pytest.fixture
@@ -127,7 +130,7 @@ def test_viewer_command_preserves_special_path_as_single_token() -> None:
 
 def test_default_viewer_path_matches_bundled_script() -> None:
     # The derived path must point at the actual bundled viewer that ships in
-    # this checkout (extensions/pi/liveview/viewer.mjs from repo root).
+    # this checkout (plugins/pi/liveview/viewer.mjs beside the bundle).
     derived = _default_viewer_path()
-    repo_root = Path(pi_harness.__file__).resolve().parents[2]
-    assert derived == repo_root / "extensions" / "pi" / "liveview" / "viewer.mjs"
+    repo_root = Path(_pi_worker.__file__).resolve().parents[2]
+    assert derived == repo_root / "plugins" / "pi" / "liveview" / "viewer.mjs"

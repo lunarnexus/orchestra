@@ -8,6 +8,7 @@ transcript file so transcript lookup runs for real.
 
 from __future__ import annotations
 
+import importlib
 import os
 import signal
 import threading
@@ -20,8 +21,15 @@ import pytest
 
 from orchestra.guidance import CANCEL_REASON_MARK
 from orchestra.harness import AgentPlan, Budgets, CommandJob, HarnessError, Outcome
-from orchestra.pi_harness import BUDGET_SOFT_REASON, BUDGET_TURN_REASON, PiHarness
+from orchestra.plugins import discover
 from orchestra.queue import JobQueue
+
+# Pi runtime symbols come from the discovered pi bundle's worker module,
+# retrieved through the same loader production routing uses.
+_pi_worker = importlib.import_module(f"{discover()['pi'].__package__}.worker")
+BUDGET_SOFT_REASON = _pi_worker.BUDGET_SOFT_REASON
+BUDGET_TURN_REASON = _pi_worker.BUDGET_TURN_REASON
+PiHarness = _pi_worker.PiHarness
 
 STUB_PI = r"""
 import json, os, sys

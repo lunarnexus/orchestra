@@ -1,8 +1,9 @@
 """Supported-checkout install regression for the live-view renderer.
 
-The live-view viewer is resolved relative to the Orchestra source root
-(``pi_harness._default_viewer_path`` = ``parents[2]/extensions/pi/liveview``),
-not copied into the installed Pi extension. The supported install flow is an
+The live-view viewer is resolved from the Pi plugin bundle
+(``plugins/pi/worker._default_viewer_path`` = the bundle's
+``plugins/pi/liveview/viewer.mjs``), not copied into the installed Pi
+extension. The supported install flow is an
 editable install whose recorded ``install.json`` points the installed extension
 back at the checkout (``root``) and its dedicated interpreter (``python``); the
 installed extension then runs that interpreter with ``PYTHONPATH = root/src``.
@@ -157,8 +158,10 @@ def test_installed_extension_record_resolves_liveview_renderer(
     python = record["python"]
 
     resolve = (
-        "from orchestra.pi_harness import _default_viewer_path; "
-        "p=_default_viewer_path(); "
+        "import importlib; "
+        "from orchestra.plugins import discover; "
+        f"worker = importlib.import_module(f\"{{discover()['pi'].__package__}}.worker\"); "
+        "p = worker._default_viewer_path(); "
         "assert p.is_file(), 'viewer file not found at ' + str(p); "
         "print('VIEWER', p)"
     )
@@ -173,7 +176,7 @@ def test_installed_extension_record_resolves_liveview_renderer(
     assert "VIEWER" in resolved.stdout
     # The resolved viewer is the checkout's bundled viewer (root-relative).
     viewer = Path(resolved.stdout.split("VIEWER", 1)[1].strip())
-    assert viewer == root / "extensions" / "pi" / "liveview" / "viewer.mjs"
+    assert viewer == root / "plugins" / "pi" / "liveview" / "viewer.mjs"
 
     # Launch the real viewer via node against a source that does not exist (no
     # --wait): module resolution happens first, so if the public Pi imports were

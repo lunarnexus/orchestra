@@ -21,6 +21,7 @@ Errors go to stderr as plain text and exit nonzero: failures are loud.
 from __future__ import annotations
 
 import argparse
+import importlib
 import json
 import os
 import shutil
@@ -39,7 +40,6 @@ from orchestra.dispatcher import JobEvent
 from orchestra.dispatcher import run as run_dispatcher
 from orchestra.harness import AgentPlan, Budgets, CommandJob, Handle, Harness, Outcome
 from orchestra.lifetime import DispatcherLifetimeLock
-from orchestra.pi_harness import worker_session_id
 from orchestra.plugins import discover
 from orchestra.queue import Job, JobQueue
 from orchestra.reconcile import ReconcileReport, reconcile_abandoned
@@ -175,6 +175,12 @@ def _cmd_dispatch(args: argparse.Namespace) -> None:
     # queued follow-ups) is in the queue but before the dispatcher claims work.
     # A read-only queue query — no extra status subprocess and no reconcile.
     session_status = render_session_counts(status_query(queue, args.session_id))
+    # Worker-session naming is a Pi runtime detail: the pi bundle's worker
+    # module, reached through the loaded bundle's package namespace.
+    # TODO(cleanup): hardcoded Pi selection — this ack advertises the Pi-shaped
+    # id for EVERY job regardless of its role's runtime; a per-plugin identity
+    # capability would remove it.
+    pi_worker = importlib.import_module(f"{discover()['pi'].__package__}.worker")
     ack_payload: dict[str, object] = {
         "type": "ack",
         "run_id": submission.run_id,
@@ -185,7 +191,7 @@ def _cmd_dispatch(args: argparse.Namespace) -> None:
                 "job_id": job.job_id,
                 "sequence": job.sequence,
                 "role": job.role,
-                "worker_session_id": worker_session_id(job.job_id),
+                "worker_session_id": pi_worker.worker_session_id(job.job_id),
             }
             for job in submission.jobs
         ],

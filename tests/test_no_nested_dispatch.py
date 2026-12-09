@@ -20,6 +20,7 @@ These tests prove the restored contract at every independent layer:
 
 from __future__ import annotations
 
+import importlib
 import io
 import json
 import os
@@ -44,9 +45,13 @@ from orchestra.dispatch_guard import (
     orchestra_can_dispatch,
 )
 from orchestra.harness import AgentPlan, Budgets, CommandJob
-from orchestra.pi_harness import PiHarness
+from orchestra.plugins import discover
 from orchestra.queue import JobQueue
 from orchestra.submit import Assignment, SubmitError, submit
+
+# The Pi runtime symbol comes from the discovered pi bundle's worker module,
+# retrieved through the same loader production routing uses.
+PiHarness = importlib.import_module(f"{discover()['pi'].__package__}.worker").PiHarness
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 SESSION = "sess-main"

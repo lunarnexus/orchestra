@@ -57,7 +57,7 @@ function newRec() {
 
 try {
   const jiti = createJiti(import.meta.url);
-  const { default: activate } = await jiti.import('../extensions/pi/orchestra/index.ts');
+  const { default: activate } = await jiti.import('../plugins/pi/orchestra/index.ts');
 
   // --- Positive control: unmarked parent registers tools + command ---------
   {

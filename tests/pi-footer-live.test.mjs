@@ -124,7 +124,7 @@ const IDLE_ZERO_FOOTER = '↑0 ↓0 R0 CH0% -$0.000 (Orchestra:on)';
 
 try {
   const jiti = createJiti(import.meta.url);
-  const { default: activate } = await jiti.import('../extensions/pi/orchestra/index.ts');
+  const { default: activate } = await jiti.import('../plugins/pi/orchestra/index.ts');
   await activate({
     on: (name, handler) => hooks.set(name, handler),
     registerTool: (t) => tools.set(t.name, t),

@@ -79,7 +79,7 @@ const tools = new Map();
 
 try {
   const jiti = createJiti(import.meta.url);
-  const { default: activate } = await jiti.import('../extensions/pi/orchestra/index.ts');
+  const { default: activate } = await jiti.import('../plugins/pi/orchestra/index.ts');
   const steers = [];
   await activate({
     on: (name, handler) => hooks.set(name, handler),

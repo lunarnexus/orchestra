@@ -1,67 +1,24 @@
 """Local installer for Orchestra 2 host plugins.
 
-Currently supports ``init pi``: install the Pi host extension into the
-configured Pi agent directory (``PI_CODING_AGENT_DIR`` or ``~/.pi/agent``)
-and record this checkout's root and dedicated interpreter in an
-``install.json`` beside the extension, so the installed extension always
-invokes Python from this checkout's project-local environment. Replacing an
-existing installation requires ``--force``.
+Currently supports ``init pi``: installs the Pi host extension into the
+configured Pi agent directory. Core keeps only the ``init`` argument surface;
+the Pi-specific installation is delegated to the pi bundle's own ``install``
+module, reached through plugin discovery the same way the worker is loaded.
+Replacing an existing installation requires ``--force``.
 """
 
 from __future__ import annotations
 
 import argparse
-import json
-import os
-import shutil
+import importlib
 import sys
-from pathlib import Path
 
-ROOT = Path(__file__).resolve().parents[2]
-EXTENSION_SOURCE = ROOT / "extensions" / "pi" / "orchestra"
-PI_AGENT_DIR_ENV = "PI_CODING_AGENT_DIR"
-INSTALL_MARKER = "install.json"
+from orchestra.plugins import discover
 
 
-class InstallError(Exception):
-    """Raised when the installation cannot proceed; the message is user-facing."""
-
-
-def default_pi_agent_dir() -> Path:
-    raw = os.environ.get(PI_AGENT_DIR_ENV, "").strip()
-    if raw:
-        return Path(raw).expanduser()
-    return Path.home() / ".pi" / "agent"
-
-
-def pi_extension_target(agent_dir: Path | None = None) -> Path:
-    return (agent_dir or default_pi_agent_dir()) / "extensions" / "orchestra"
-
-
-def install_pi(force: bool = False, source_root: Path | None = None) -> Path:
-    """Install the Pi extension and return the installation directory."""
-    root = (source_root or ROOT).resolve()
-    source = root / "extensions" / "pi" / "orchestra"
-    if not (source / "index.ts").is_file():
-        raise InstallError(f"Pi extension source not found: {source}")
-    python = root / ".venv" / "bin" / "python"
-    if not python.is_file():
-        raise InstallError(
-            "checkout environment not prepared; run ./orchestra once first"
-        )
-    target = pi_extension_target()
-    if target.exists():
-        if not force:
-            raise InstallError(
-                f"extension already installed at {target}; pass --force to replace it"
-            )
-        shutil.rmtree(target)
-    shutil.copytree(source, target)
-    (target / INSTALL_MARKER).write_text(
-        json.dumps({"root": str(root), "python": str(python)}, indent=2) + "\n",
-        encoding="utf-8",
-    )
-    return target
+def _pi_install_module():
+    """The pi bundle's install module, loaded through plugin discovery."""
+    return importlib.import_module(f"{discover()['pi'].__package__}.install")
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -76,9 +33,10 @@ def main(argv: list[str] | None = None) -> int:
         help="replace an existing installation",
     )
     args = parser.parse_args(argv)
+    module = _pi_install_module()
     try:
-        target = install_pi(force=args.force)
-    except InstallError as exc:
+        target = module.install_pi(force=args.force)
+    except module.InstallError as exc:
         print(f"orchestra init: {exc}", file=sys.stderr)
         return 1
     print(f"Installed Orchestra Pi extension at {target}")

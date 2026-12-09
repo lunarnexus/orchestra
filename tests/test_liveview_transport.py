@@ -19,6 +19,7 @@ environment is cleaned of leaked Orchestra subagent markers.
 
 from __future__ import annotations
 
+import importlib
 import json
 import os
 import time
@@ -31,12 +32,15 @@ import pytest
 import orchestra.cli as cli_mod
 from orchestra.dispatcher import JobEvent, run
 from orchestra.harness import AgentPlan, Budgets, CommandJob, Outcome
-from orchestra.pi_harness import (
-    PiHarness,
-    _find_transcript,
-    _PiRpcHandle,
-)
+from orchestra.plugins import discover
 from orchestra.queue import Job, JobQueue
+
+# Pi runtime symbols come from the discovered pi bundle's worker module,
+# retrieved through the same loader production routing uses.
+_pi_worker = importlib.import_module(f"{discover()['pi'].__package__}.worker")
+PiHarness = _pi_worker.PiHarness
+_find_transcript = _pi_worker._find_transcript
+_PiRpcHandle = _pi_worker._PiRpcHandle
 
 # Leaked subagent environment that must never reach a controlled child harness
 # test (the accepted clean-suite baseline removes the same set).

@@ -24,6 +24,7 @@ Covered behaviours of this slice:
 
 from __future__ import annotations
 
+import importlib
 import json
 import shutil
 import threading
@@ -905,9 +906,9 @@ def test_on_demand_completed_reported_failure_shows_footer_and_never_closes(
 
 
 def _child_id(job_id: str) -> str:
-    from orchestra.pi_harness import worker_session_id
+    from orchestra.plugins import discover
 
-    return worker_session_id(job_id)
+    return importlib.import_module(f"{discover()['pi'].__package__}.worker").worker_session_id(job_id)
 
 
 def _open(h: Harness, target: str) -> dict[str, Any]:
@@ -1114,9 +1115,9 @@ def test_no_view_action_after_originating_session_closes(
 
 
 def test_pi_viewer_command_appends_wait_only_when_requested() -> None:
-    from orchestra.pi_harness import PiLiveViewRenderer
+    from orchestra.plugins import discover
 
-    renderer = PiLiveViewRenderer()
+    renderer = importlib.import_module(f"{discover()['pi'].__package__}.worker").PiLiveViewRenderer()
     source = Path("/tmp/orchestra-worker-run-1.jsonl")
     assert renderer.viewer_command(source) == ("node", str(_default_viewer()), str(source))
     waiting = renderer.viewer_command(source, wait=True)
@@ -1125,9 +1126,9 @@ def test_pi_viewer_command_appends_wait_only_when_requested() -> None:
 
 
 def _default_viewer() -> Path:
-    from orchestra.pi_harness import _default_viewer_path
+    from orchestra.plugins import discover
 
-    return _default_viewer_path()
+    return importlib.import_module(f"{discover()['pi'].__package__}.worker")._default_viewer_path()
 
 
 @pytest.mark.parametrize("outcome", ["succeeded", "failed", "cancelled"])
@@ -1152,10 +1153,11 @@ def test_connected_terminal_publishes_display_status(
 
 
 def test_pi_viewer_command_passes_status_path_as_data() -> None:
-    from orchestra.pi_harness import PiLiveViewRenderer
+    from orchestra.plugins import discover
 
+    renderer = importlib.import_module(f"{discover()['pi'].__package__}.worker").PiLiveViewRenderer()
     path = Path("/tmp/viewer status ; $(not-a-command).json")
-    command = PiLiveViewRenderer().viewer_command(Path("/tmp/session.jsonl"), status_file=path)
+    command = renderer.viewer_command(Path("/tmp/session.jsonl"), status_file=path)
     assert command[-1] == f"--status-file={path}"
 
 

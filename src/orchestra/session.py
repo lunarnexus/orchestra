@@ -46,6 +46,7 @@ cancellation, never a side effect of the connection ending.
 
 from __future__ import annotations
 
+import importlib
 import json
 import os
 import select
@@ -123,7 +124,14 @@ def _default_liveview_factory(config: OrchestraConfig) -> Any:
     """
     from orchestra.cmux import CmuxPresentationAdapter, caller_from_env
     from orchestra.liveview import LiveView, LiveViewSettings
-    from orchestra.pi_harness import PiLiveViewRenderer
+    from orchestra.plugins import discover
+
+    # Live-view rendering is a Pi runtime detail: the pi bundle's worker
+    # module, reached through the loaded bundle's package namespace.
+    # TODO(cleanup): hardcoded Pi selection — this factory builds the Pi
+    # renderer unconditionally; a per-plugin renderer capability would remove it.
+    worker = importlib.import_module(f"{discover()['pi'].__package__}.worker")
+    PiLiveViewRenderer = worker.PiLiveViewRenderer
 
     caller = caller_from_env()
     if caller is None:
@@ -1234,7 +1242,7 @@ class SessionRuntime:
         """
         if self._config is None:
             return None
-        from orchestra.pi_harness import worker_session_id
+        from orchestra.plugins import discover
 
         role = self._config.catalog.roles.get(job.role)
         if role is None:
@@ -1242,7 +1250,11 @@ class SessionRuntime:
         harness = self._config.harnesses.get(role.harness_config)
         if harness is None or harness.harness != "pi":
             return None
-        return worker_session_id(job.job_id)
+        # TODO(cleanup): hardcoded Pi selection — the gate above and this
+        # Pi-shaped id are the Pi runtime's naming, reached through the
+        # loaded pi bundle's package namespace.
+        worker = importlib.import_module(f"{discover()['pi'].__package__}.worker")
+        return worker.worker_session_id(job.job_id)
 
     def _native_session_ids(self, snap: Any) -> list[str]:
         """Native Pi session handles for the session's owned Pi jobs.

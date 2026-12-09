@@ -10,6 +10,7 @@ response is the whole record.
 
 from __future__ import annotations
 
+import importlib
 import io
 import json
 import shutil
@@ -21,10 +22,16 @@ from orchestra import cli
 from orchestra.artifacts import Response, recall
 from orchestra.config import load_orchestra_config
 from orchestra.dispatcher import recorded_reasons
-from orchestra.pi_harness import JobExecutionNote, PiHarness
+from orchestra.plugins import discover
 from orchestra.queue import JobQueue
 from orchestra.submit import Assignment, submit
 from tests.test_pi_harness import STUB_PI
+
+# Pi runtime symbols come from the discovered pi bundle's worker module,
+# retrieved through the same loader production routing uses.
+_pi_worker = importlib.import_module(f"{discover()['pi'].__package__}.worker")
+JobExecutionNote = _pi_worker.JobExecutionNote
+PiHarness = _pi_worker.PiHarness
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 SESSION = "pi:CLI-EXEC"

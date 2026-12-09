@@ -14,6 +14,7 @@ coupling to another agent's in-progress file).
 
 from __future__ import annotations
 
+import importlib
 import json
 import shutil
 from pathlib import Path
@@ -311,9 +312,9 @@ def test_auto_viewer_autocloses_on_failure_with_error_flag(
 
 
 def _child_id(job_id: str) -> str:
-    from orchestra.pi_harness import worker_session_id
+    from orchestra.plugins import discover
 
-    return worker_session_id(job_id)
+    return importlib.import_module(f"{discover()['pi'].__package__}.worker").worker_session_id(job_id)
 
 
 @pytest.mark.parametrize("outcome", ["succeeded", "failed", "cancelled"])

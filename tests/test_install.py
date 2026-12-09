@@ -239,7 +239,7 @@ def test_init_pi_force_replaces_installation(
         env=_agent_dir_env(pi_agent_dir, checkout),
     )
     assert result.returncode == 0, result.stderr
-    source = (checkout / "extensions" / "pi" / "orchestra" / "index.ts").read_text(encoding="utf-8")
+    source = (checkout / "plugins" / "pi" / "orchestra" / "index.ts").read_text(encoding="utf-8")
     assert (target / "index.ts").read_text(encoding="utf-8") == source
     record = json.loads((target / "install.json").read_text(encoding="utf-8"))
     assert record["root"] == str(checkout)

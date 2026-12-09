@@ -104,7 +104,7 @@ const tools = new Map();
 
 try {
   const jiti = createJiti(import.meta.url);
-  const { default: activate } = await jiti.import('../extensions/pi/orchestra/index.ts');
+  const { default: activate } = await jiti.import('../plugins/pi/orchestra/index.ts');
   const commands = new Map();
   const steers = [];
   const entries = [];
@@ -409,7 +409,7 @@ process.exit(r.status ?? 0);
     const malHooks = new Map();
     try {
       const jitiMal = createJiti(import.meta.url);
-      const { default: activateMal } = await jitiMal.import('../extensions/pi/orchestra/index.ts');
+      const { default: activateMal } = await jitiMal.import('../plugins/pi/orchestra/index.ts');
       const malTools = new Map();
       await activateMal({
         on: (name, handler) => malHooks.set(name, handler),
@@ -445,7 +445,7 @@ process.exit(0);
     process.env.PATH = `${badInfoBin}:${savedPath}`;
     try {
       const jitiBad = createJiti(import.meta.url);
-      const { default: activateBad } = await jitiBad.import('../extensions/pi/orchestra/index.ts');
+      const { default: activateBad } = await jitiBad.import('../plugins/pi/orchestra/index.ts');
       const badTools = new Map();
       let threw = false;
       try {

@@ -493,10 +493,11 @@ def _find_transcript(worker_session_id: str) -> Path | None:
 def _default_viewer_path() -> Path:
     """Absolute path to the bundled Pi LiveView viewer script.
 
-    Derived from this module's location (``src/orchestra/pi_harness.py`` ->
-    repo root) so the viewer ships with the checkout without any config.
+    Derived from this module's location (``plugins/pi/worker.py`` ->
+    ``plugins/pi/liveview/viewer.mjs``) so the viewer ships beside the bundle
+    without any config.
     """
-    return Path(__file__).resolve().parents[2] / "extensions" / "pi" / "liveview" / "viewer.mjs"
+    return Path(__file__).resolve().parent / "liveview" / "viewer.mjs"
 
 
 class PiLiveViewRenderer:

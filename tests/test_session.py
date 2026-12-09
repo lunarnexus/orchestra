@@ -9,6 +9,7 @@ native ``accepted`` result. No adapter bookkeeping, no LLM, no network.
 
 from __future__ import annotations
 
+import importlib
 import io
 import json
 import shutil
@@ -25,7 +26,7 @@ import yaml
 from orchestra import cli
 from orchestra.artifacts import Response, append
 from orchestra.config import load_orchestra_config
-from orchestra.pi_harness import worker_session_id
+from orchestra.plugins import discover
 from orchestra.queue import JobQueue
 from orchestra.session import (
     TIMEOUT,
@@ -35,6 +36,10 @@ from orchestra.session import (
     decode_line,
     encode_line,
 )
+
+# The Pi runtime symbol comes from the discovered pi bundle's worker module,
+# retrieved through the same loader production routing uses.
+worker_session_id = importlib.import_module(f"{discover()['pi'].__package__}.worker").worker_session_id
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 SESSION = "pi:LIVE1"
@@ -960,8 +965,6 @@ def test_status_frame_carries_native_ids_and_mode_text(tmp_path: Path) -> None:
     """The status frame adds native_session_ids (Pi worker session ids from the
     SAME launcher helper) and a core-formatted mode_text, and the running meter
     text is unchanged."""
-    from orchestra.pi_harness import worker_session_id
-
     _config_dir(tmp_path)
     queue = JobQueue(tmp_path / "state" / "queue.db")
     send = _RecordingSend()

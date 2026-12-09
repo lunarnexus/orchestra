@@ -87,7 +87,7 @@ async function connectedCoreJourney() {
       sendUserMessage() {},
     };
     const jiti = createJiti(import.meta.url);
-    const { default: activate } = await jiti.import('../extensions/pi/orchestra/index.ts');
+    const { default: activate } = await jiti.import('../plugins/pi/orchestra/index.ts');
     await activate(pi);
     assert.ok(hooks.has('before_agent_start'), 'before_agent_start registered against the live core');
 
@@ -167,7 +167,7 @@ const countOccurrences = (haystack, needle) => haystack.split(needle).length - 1
 
 try {
   const jiti = createJiti(import.meta.url);
-  const { default: activate } = await jiti.import('../extensions/pi/orchestra/index.ts');
+  const { default: activate } = await jiti.import('../plugins/pi/orchestra/index.ts');
   const { hooks, pi } = makeHarness();
   await activate(pi);
   assert.ok(hooks.has('before_agent_start'), 'before_agent_start handler registered');
@@ -261,7 +261,7 @@ try {
   process.env.ORCHESTRA_DISPATCH_BUDGET = '1';
   try {
     const jiti = createJiti(import.meta.url);
-    const { default: activate } = await jiti.import('../extensions/pi/orchestra/index.ts');
+    const { default: activate } = await jiti.import('../plugins/pi/orchestra/index.ts');
     const { hooks: childHooks, pi } = makeHarness();
     await activate(pi);
     assert.equal(childHooks.size, 0,
