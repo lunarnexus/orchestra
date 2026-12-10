@@ -4,8 +4,9 @@
  * This adapter owns ONLY native host concerns and a transport to one persistent
  * core session process. Every Orchestra decision — job lifecycle, admission and
  * readiness, mode, delivery timing, report assembly, and all generic wording —
- * lives in the Python core. The adapter holds NO core business state, NO timers,
- * NO report buffer, NO job/lifecycle maps, and NO mode cache.
+ * lives in the Python core. The adapter holds NO core business state, NO report
+ * buffer, NO job/lifecycle maps, and NO mode cache; its only timer is the single
+ * bounded delivery-receipt deadline.
  *
  * Responsibilities retained here (all Pi-native or transport-only):
  * - Core tool-info fetch before tool registration (one short-lived read).
@@ -15,7 +16,9 @@
  *   `session_start`, speaking newline-framed JSON over stdio.
  * - Native status rendering and command-entry echo.
  * - Native parent-context capture, performed ONLY when core requests it.
- * - Native delivery via `sendUserMessage`, performed ONLY when core requests it.
+ * - Native delivery via `sendUserMessage`, performed ONLY when core requests it
+ *   and acknowledged ONLY when the host's own `message_start` admits that exact
+ *   user message within one bounded wait (never an automatic resend).
  * - Forwarding native availability/agent/compaction/session events to core.
  *
  * Wire contract (frozen): see src/orchestra/session.py.
@@ -44,6 +47,10 @@ const ORCHESTRA_TOOLS = ["orch_dispatch", "orch_status"];
 /** Bound on verifying that a closed core session process has actually exited
  * before /orch off claims its shutdown complete. */
 const CORE_EXIT_TIMEOUT_MS = 5_000;
+
+/** Bound on waiting for the host's own admission (`message_start`) of a
+ * delivered report before its single receipt fails as unconfirmed. */
+const DELIVERY_RECEIPT_TIMEOUT_MS = 60_000;
 
 /** Reserved nested-dispatch marker shared with the Python core
  * (src/orchestra/dispatch_guard.py). A launched Orchestra child carries "1" so
@@ -522,8 +529,17 @@ type StatusHandler = (status: CoreStatus) => void;
 type NativeRequest = { id: string | number; operation: string; arguments: Record<string, unknown> };
 type NativeRequestHandler = (request: NativeRequest) => void;
 
+/** The single pending delivery receipt: one `deliver_report` native transaction
+ * awaiting the host's own admission of its exact user message. */
+interface PendingDelivery {
+  requestId: string | number;
+  text: string;
+  timer: NodeJS.Timeout;
+}
+
 /** A single persistent connection to one core session process. Transport only:
- * it holds a child handle and pending-request promises keyed by request id.
+ * it holds a child handle, pending-request promises keyed by request id, and
+ * the single pending delivery receipt bound to this connection's session.
  * It interprets NO Orchestra state. Closing stops the connection and rejects any
  * in-flight request (a disconnect never leaves a request hanging); it never
  * touches independently-launched core execution, which lives in its own process
@@ -532,6 +548,7 @@ class CoreSessionConnection {
   readonly parentSession: string;
   private readonly proc: ChildProcessByStdio<import("node:stream").Writable, Readable, Readable>;
   private readonly pending = new Map<string, { resolve: (r: Reply) => void; reject: (e: Error) => void }>();
+  private delivery: PendingDelivery | null = null;
   private seq = 0;
   private closed = false;
   private readonly onStatus: StatusHandler;
@@ -597,6 +614,45 @@ class CoreSessionConnection {
     this.write({ kind: "native_result", id, accepted, ...extra });
   }
 
+  /** Arm THE single pending delivery receipt for one `deliver_report` request,
+   * bound to this connection and its session. Any previously armed receipt is
+   * retired first: one slot, never a queue. The receipt completes when the host
+   * admits the exact message (`acknowledgeDelivery`), or fails as unconfirmed
+   * at the deadline while this connection is still open. */
+  armDeliveryReceipt(requestId: string | number, text: string, timeoutMs: number): void {
+    this.retirePendingDelivery();
+    this.delivery = { requestId, text, timer: setTimeout(() => this.onDeliveryDeadline(), timeoutMs) };
+  }
+
+  /** Complete the pending receipt once, when the host admits the exact user
+   * message. Unrelated text, non-user messages, and repeats after the receipt
+   * completed are ignored. Returns whether a receipt was completed. */
+  acknowledgeDelivery(text: string): boolean {
+    const delivery = this.delivery;
+    if (!delivery || delivery.text !== text) return false;
+    this.retirePendingDelivery();
+    this.nativeResult(delivery.requestId, true);
+    return true;
+  }
+
+  /** Retire the pending receipt without answering it (connection closed or
+   * session switched). Returns whether a receipt was pending. */
+  retirePendingDelivery(): boolean {
+    if (!this.delivery) return false;
+    clearTimeout(this.delivery.timer);
+    this.delivery = null;
+    return true;
+  }
+
+  private onDeliveryDeadline(): void {
+    if (!this.delivery) return;
+    const { requestId } = this.delivery;
+    this.delivery = null;
+    // Only while still connected: a closed connection already retired the
+    // receipt, and a receipt on a dead connection can never reach the core.
+    if (!this.closed) this.nativeResult(requestId, false, { error: "delivery not confirmed" });
+  }
+
   /** Close the connection: stop the read loop and reject any in-flight request.
    * Never kills an execution process group (independent workers outlive this). */
   close(): void {
@@ -634,6 +690,7 @@ class CoreSessionConnection {
 
   private teardown(error: Error): void {
     this.closed = true;
+    this.retirePendingDelivery();
     this.rejectPending(error);
   }
 
@@ -731,6 +788,25 @@ class CoreSessionConnection {
  * replaced with a generic success or operation-description fallback). */
 class CoreCommandError extends Error {}
 
+/** The report text a native `message_start` admits, or null when the message
+ * is not a user admission. The event carries no id or source, so the only
+ * correlation key is role `user` plus exact text equality with the string
+ * handed to `sendUserMessage` (no trimming, no re-joining). */
+function admittedUserText(message: { role: string; content?: unknown }): string | null {
+  if (message.role !== "user") return null;
+  const content = message.content;
+  if (content === undefined) return null;
+  if (typeof content === "string") return content;
+  if (!Array.isArray(content)) return null;
+  let text = "";
+  for (const block of content) {
+    if (typeof block !== "object" || block === null) continue;
+    const part = block as { type?: unknown; text?: unknown };
+    if (part.type === "text" && typeof part.text === "string") text += part.text;
+  }
+  return text;
+}
+
 // -- the extension factory ---------------------------------------------------
 
 export default async function orchestraExtension(pi: ExtensionAPI) {
@@ -826,13 +902,21 @@ export default async function orchestraExtension(pi: ExtensionAPI) {
         connection.nativeResult(request.id, false, { error: "deliver_report requires a text argument" });
         return;
       }
+      // One delivery transaction with one final reply: arm the pending receipt
+      // BEFORE the send, so a synchronously emitted host admission and a
+      // synchronous throw both resolve through this one receipt. Native
+      // acceptance is the host admitting this exact user message, NOT that
+      // sendUserMessage returned or the model consumed the report; no resend
+      // or queue is introduced.
+      connection.armDeliveryReceipt(request.id, text, DELIVERY_RECEIPT_TIMEOUT_MS);
       try {
-        // Native acceptance = the host queued/started the message, NOT that the
-        // model consumed the report or completed a turn.
         pi.sendUserMessage(text, { deliverAs: "steer" });
-        connection.nativeResult(request.id, true);
       } catch (error) {
-        connection.nativeResult(request.id, false, { error: errorText(error) });
+        // A synchronous failure reports its real cause; a receipt already
+        // completed by a synchronous admission stays the single reply.
+        if (connection.retirePendingDelivery()) {
+          connection.nativeResult(request.id, false, { error: errorText(error) });
+        }
       }
       return;
     }
@@ -1303,13 +1387,26 @@ export default async function orchestraExtension(pi: ExtensionAPI) {
       return undefined;
     }
   });
+  // The host's own admission of a queued user message completes the pending
+  // delivery receipt exactly once, on the connection whose session emitted it;
+  // a foreign or stale session, unrelated text, and repeated events are ignored.
+  pi.on("message_start", (event, ctx) => {
+    const connection = conn;
+    if (!connection || connection.isClosed || !ownsConnection(ctx, connection)) return;
+    const text = admittedUserText(event.message);
+    if (text === null) return;
+    connection.acknowledgeDelivery(text);
+  });
   pi.on("agent_start", () => forward("agent_start"));
   pi.on("agent_settled", () => forward("available"));
   pi.on("session_before_compact", () => forward("compaction_start"));
   pi.on("session_compact", () => forward("compaction_end"));
   pi.on("session_compact_failed", () => forward("compaction_end"));
-  pi.on("session_before_switch", () => forward("session_switch"));
-  pi.on("session_before_fork", () => forward("session_switch"));
+  // A switch retires the old session's pending receipt: the delivery belongs
+  // to the session it was armed in, and the new session_start attaches a fresh
+  // connection whose receipts stand alone.
+  pi.on("session_before_switch", () => { conn?.retirePendingDelivery(); forward("session_switch"); });
+  pi.on("session_before_fork", () => { conn?.retirePendingDelivery(); forward("session_switch"); });
 
   pi.on("session_shutdown", (_event, ctx) => {
     const owner = ctx as unknown as UiCtx;
