@@ -23,6 +23,9 @@ not the adapter):
 * Acknowledge a report through the queue only after a real native ``accepted``
   result — native acceptance means the host queued the report, not that the
   model consumed it.
+* Retain why a prepared report is not being delivered — the real assembly or
+  native-rejection cause and the runs it covers — and report it through the
+  existing status instead of discarding it.
 
 Security invariants:
 
@@ -55,7 +58,7 @@ import threading
 import time
 from collections.abc import Callable, Mapping
 from contextlib import suppress
-from dataclasses import asdict
+from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any
 
@@ -295,6 +298,32 @@ def _readable(fd: int, timeout: float | None) -> bool:
     return bool(readable)
 
 
+def _rejection_reason(message: Mapping[str, Any]) -> str:
+    """The real cause a host reported with a rejected delivery.
+
+    Read from the ``error`` field of the ``native_result`` frame, the reason the
+    frozen wire contract carries. A rejection that states no reason is reported
+    as having none rather than being given an invented cause.
+    """
+    error = message.get("error")
+    if isinstance(error, str) and error.strip():
+        return f"native host rejected the report: {error.strip()}"
+    return "native host rejected the report (no reason reported)"
+
+
+@dataclass(frozen=True)
+class ReportDeliveryFailure:
+    """Why one prepared report is not being delivered, and which runs it covers.
+
+    In-memory session state for the existing status view: it records the real
+    assembly or native-rejection cause rather than a bare failed flag, so the
+    block stays diagnosable. Nothing here is persisted to the queue.
+    """
+
+    reason: str
+    run_ids: tuple[str, ...]
+
+
 class SessionRuntime:
     """One core session runtime bound to a single native runtime session.
 
@@ -372,7 +401,10 @@ class SessionRuntime:
         # At most one prepared report awaiting native delivery.
         self._prepared: dict[str, Any] | None = None
         self._delivery_request_id: str | None = None
-        self._delivery_failed = False
+        # The retained cause of the current delivery block (None while delivery
+        # is proceeding normally). Set by a report-assembly failure or a native
+        # rejection; cleared only by a real native acceptance.
+        self._delivery_failure: ReportDeliveryFailure | None = None
 
         # Evaluation coalescing and the single active-work timer.
         self._evaluating = False
@@ -572,7 +604,11 @@ class SessionRuntime:
             }
         if operation == "status":
             data = status_query(self._queue, self._parent_session)
-            return {"text": render_status(data, self._mode)}
+            text = render_status(data, self._mode)
+            failure = self._delivery_failure_lines()
+            if failure:
+                text += "\n" + "\n".join(failure) + "\n"
+            return {"text": text}
         # Unreachable: _handle_request routes only READ_OPERATIONS here.
         raise ProtocolError(f"operation {operation!r} is not handled")  # pragma: no cover
 
@@ -1796,14 +1832,19 @@ class SessionRuntime:
                     self._queue.acknowledge_report(self._parent_session, run_ids)
                     self._prepared = None
                     self._delivery_request_id = None
-                    self._delivery_failed = False
+                    self._delivery_failure = None
                 else:
-                    # A rejection is visible and never advances membership. No
-                    # retry loop is introduced; the report stays prepared-but-
-                    # unsent so it remains inspectable and explicit host action
-                    # can recover.
+                    # A rejection is visible and never advances membership. The
+                    # host's real reason and the runs the prepared report covers
+                    # are retained instead of discarded, so status names the
+                    # block. No retry loop is introduced; the report stays
+                    # prepared-but-unsent so it remains inspectable and explicit
+                    # host action can recover.
                     self._delivery_request_id = None
-                    self._delivery_failed = True
+                    self._delivery_failure = ReportDeliveryFailure(
+                        reason=_rejection_reason(message),
+                        run_ids=tuple((self._prepared or {}).get("run_ids", ())),
+                    )
         if acknowledged:
             self.request_evaluation()
 
@@ -1885,16 +1926,19 @@ class SessionRuntime:
                 }
             )
 
-            if self._prepared is None and snap.ready and not self._delivery_failed:
+            if self._prepared is None and snap.ready and self._delivery_failure is None:
                 try:
                     self._prepared = self._assemble(snap.ready_run_ids, snap)
-                except Exception:  # noqa: BLE001 - assembly failure is visible, never a crash
-                    self._delivery_failed = True
+                except Exception as exc:  # noqa: BLE001 - assembly failure is visible, never a crash
+                    self._delivery_failure = ReportDeliveryFailure(
+                        reason=f"report assembly raised {type(exc).__name__}: {exc}",
+                        run_ids=tuple(snap.ready_run_ids),
+                    )
 
             if (
                 self._prepared is not None
                 and self._delivery_request_id is None
-                and not self._delivery_failed
+                and self._delivery_failure is None
                 and self.native_available
             ):
                 self._request_delivery()
@@ -1907,6 +1951,22 @@ class SessionRuntime:
             terminal_actions = self._collect_terminal_actions(snap)
 
         self._settle_terminal_viewers(terminal_actions)
+
+    def _delivery_failure_lines(self) -> list[str]:
+        """Status lines for the current delivery block, empty when none exists.
+
+        The delivery state is session-runtime state, not a queue fact, so it is
+        composed here and appended to the queue-derived status text.
+        """
+        failure = self._delivery_failure
+        if failure is None:
+            return []
+        runs = ", ".join(failure.run_ids) if failure.run_ids else "(none)"
+        return [
+            "Report delivery blocked:",
+            f"  runs: {runs}",
+            f"  reason: {failure.reason}",
+        ]
 
     def _assemble(
         self, run_ids: tuple[str, ...], snap: Any
@@ -1949,7 +2009,7 @@ class SessionRuntime:
         # A prepared-but-failed delivery is not outstanding: it stays for
         # inspection but never becomes a silent retry loop.
         outstanding = snap.active or (
-            self._prepared is not None and not self._delivery_failed
+            self._prepared is not None and self._delivery_failure is None
         )
         if outstanding:
             self._next_due = self._monotonic() + self._interval
