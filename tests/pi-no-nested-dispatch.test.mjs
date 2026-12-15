@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { existsSync, mkdirSync, mkdtempSync, writeFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { createJiti } from 'jiti';
+import { loadOrchestraExtension } from './helpers/orchestra-extension-record.mjs';
 
 // No-nested-dispatch regression (adapter layer). A marked Orchestra child
 // (subagent) MUST NOT register Orchestra tools, MUST NOT expose /orch to
@@ -56,8 +56,7 @@ function newRec() {
 }
 
 try {
-  const jiti = createJiti(import.meta.url);
-  const { default: activate } = await jiti.import('../plugins/pi/orchestra/index.ts');
+  const { activate } = await loadOrchestraExtension({ recordRoot: temp });
 
   // --- Positive control: unmarked parent registers tools + command ---------
   {

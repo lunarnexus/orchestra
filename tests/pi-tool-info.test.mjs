@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { mkdirSync, mkdtempSync, writeFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { createJiti } from 'jiti';
+import { loadOrchestraExtension } from './helpers/orchestra-extension-record.mjs';
 
 // Prove that the extension awaits core tool-info metadata before tool
 // registration, consumes its descriptions/labels/actions, and fails visibly
@@ -126,8 +126,7 @@ process.exit(0);
 process.env.ORCHESTRA_CONFIG = temp;
 
 try {
-  const jiti = createJiti(import.meta.url);
-  const { default: activate } = await jiti.import('../plugins/pi/orchestra/index.ts');
+  const { activate } = await loadOrchestraExtension({ recordRoot: temp });
 
   // --- A: valid metadata -> tools registered with core text ---
   {

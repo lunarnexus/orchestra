@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
-import { createJiti } from 'jiti';
 import { makeSessionStub, makeCtx } from './helpers/orchestra-session-stub.mjs';
+import { loadOrchestraExtension } from './helpers/orchestra-extension-record.mjs';
 
 // Native footer-DISPLAY contract for the Pi translator, driven against the
 // controlled `__session` core STUB (no real core, models, live Pi, or install).
@@ -90,8 +90,7 @@ let active = [];
 const steers = [];
 
 try {
-  const jiti = createJiti(import.meta.url);
-  const { default: activate } = await jiti.import('../plugins/pi/orchestra/index.ts');
+  const { activate } = await loadOrchestraExtension({ recordRoot: stub.temp });
   await activate({
     on: (name, handler) => hooks.set(name, handler),
     registerTool: (t) => { tools.set(t.name, t); active.push(t.name); },

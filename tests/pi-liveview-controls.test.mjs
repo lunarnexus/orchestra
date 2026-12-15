@@ -2,21 +2,60 @@ import assert from 'node:assert/strict';
 import { readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { createJiti } from 'jiti';
 import { createLiveCoreHost, makeContext, text } from './helpers/pi-live-core-host.mjs';
+import { loadOrchestraExtension } from './helpers/orchestra-extension-record.mjs';
 
 // Exercise the real extension's live-view surface against the REAL Orchestra 2
 // core runtime and SQLite queue: the model-callable orch_status(action='liveview',
 // sessionId=...) tool action and the /orch liveview <session-id> slash command
 // must both forward to the core-owned live-view operation and render the core's
 // reply (or a native usage warning) readably — never a local success and never a
-// raw transport envelope. No cmux caller context exists in the controlled test
-// environment, so the core truthfully reports live view unavailable; that proves
-// the request reached core and the outcome is core-owned. No cmux tab or focus is
+// raw transport envelope. This test owns its routing inputs: the ambient cmux
+// caller ids and the Orchestra dispatch-child marker are cleared before anything
+// loads, so there is no caller context at start and the core truthfully reports
+// live view unavailable; that proves the request reached core and the outcome is
+// core-owned. The scripted fake `cmux` control is installed before the first
+// session starts, so a real cmux is never consulted. No cmux tab or focus is
 // ever touched.
+
+// Clear the routing inputs this test owns before the extension loads or any
+// session starts. The repository suite runs inside an Orchestra dispatch child
+// in a cmux terminal, so an inherited CMUX_WORKSPACE_ID/CMUX_SURFACE_ID would
+// make the core truthfully report live view AVAILABLE (every "unavailable"
+// expectation below would be wrong), and an inherited ORCHESTRA_DISPATCH_BUDGET
+// would make the adapter register no Orchestra tools at all. The scenarios that
+// need a caller inject their fake caller explicitly.
+delete process.env.CMUX_WORKSPACE_ID;
+delete process.env.CMUX_SURFACE_ID;
+delete process.env.ORCHESTRA_DISPATCH_BUDGET;
 
 const repoRoot = join(dirname(fileURLToPath(import.meta.url)), '..');
 const host = createLiveCoreHost({ repoRoot });
+
+// A scripted fake `cmux` on PATH (host.temp is first on PATH) is installed here,
+// before the extension loads and before any session_start, so every cmux control
+// the core attempts for the whole run reaches the fake — a real cmux binary is
+// never consulted. It answers only the read-only `identify` control probe, with a
+// caller object matching the requested workspace/surface, and appends one line
+// per invocation so the test can prove the fake answered. Any other subcommand
+// exits nonzero: it is never a pass-through to a real cmux.
+const cmuxCalls = join(host.temp, 'cmux-calls.log');
+writeFileSync(
+  join(host.temp, 'cmux'),
+  `#!${process.execPath}\n`
+  + 'const fs = require("node:fs");\n'
+  + `fs.appendFileSync(${JSON.stringify(cmuxCalls)}, process.argv.slice(2).join(" ") + "\\n");\n`
+  + 'const a = process.argv.slice(2);\n'
+  + "const flag = (n) => { const i = a.indexOf(n); return i >= 0 ? a[i + 1] : ''; };\n"
+  + "if (a.includes('identify')) {\n"
+  + "  const w = flag('--workspace'), s = flag('--surface');\n"
+  + "  process.stdout.write(JSON.stringify({ caller: { workspace_id: w, surface_id: s, pane_id: 'pane-' + s } }));\n"
+  + '  process.exit(0);\n'
+  + '}\n'
+  + 'process.exit(2);\n',
+  { mode: 0o755 },
+);
+const cmuxCallLog = () => { try { return readFileSync(cmuxCalls, 'utf8'); } catch { return ''; } };
 
 const HOST = 'pi:';
 
@@ -24,8 +63,7 @@ const hooks = new Map();
 const tools = new Map();
 
 try {
-  const jiti = createJiti(import.meta.url);
-  const { default: activate } = await jiti.import('../plugins/pi/orchestra/index.ts');
+  const { activate } = await loadOrchestraExtension({ recordRoot: repoRoot });
   const commands = new Map();
   const entries = [];
   let active = [];
@@ -144,31 +182,15 @@ try {
   // FRESH initial-mode reply, then applies the core mode to the active-tool set.
   // Live view is available only when a cmux caller context resolves (caller env
   // present AND the cmux control probe succeeds); toggling that boundary flips the
-  // projection. This proves the adapter reflects each fresh payload exactly —
+  // projection. The scripted fake cmux installed at the top of this file answers
+  // the probe, so the caller boundary is the only thing a scenario toggles.
+  // This proves the adapter reflects each fresh payload exactly —
   // action enum, description, and sessionId target help all MATCH the core reply,
   // not a hardcoded expectation — and that the final active-tool set is driven by
   // the core mode even after re-registration. Both directions are exercised:
   // available -> unavailable -> available. No real cmux is touched: a scripted fake
   // answers the control probe, and with no caller env the core truthfully reports
   // the capability unavailable (the path the earlier sections already pinned).
-
-  // A scripted fake `cmux` on PATH (host.temp is already first on PATH) answers
-  // only the read-only `identify` control probe with a caller object matching the
-  // requested workspace/surface, so the presentation probe resolves a pane. Any
-  // other subcommand exits nonzero — it is never a pass-through to a real cmux.
-  writeFileSync(
-    join(host.temp, 'cmux'),
-    `#!${process.execPath}\n`
-    + 'const a = process.argv.slice(2);\n'
-    + "const flag = (n) => { const i = a.indexOf(n); return i >= 0 ? a[i + 1] : ''; };\n"
-    + "if (a.includes('identify')) {\n"
-    + "  const w = flag('--workspace'), s = flag('--surface');\n"
-    + "  process.stdout.write(JSON.stringify({ caller: { workspace_id: w, surface_id: s, pane_id: 'pane-' + s } }));\n"
-    + '  process.exit(0);\n'
-    + '}\n'
-    + 'process.exit(2);\n',
-    { mode: 0o755 },
-  );
 
   // Toggle the cmux caller boundary the core reads at session_start.
   function setCaller(on) {
@@ -222,6 +244,11 @@ try {
     assert.match(fresh.tools.status.description, /live view/i,
       'available: the fresh core description carries the live-view clause');
     assert.ok(active.includes('orch_status'), 'available + mode on: orch_status is active');
+    // The available projection is reachable only through a successful control
+    // probe, and the call log proves the scripted fake served it for THIS
+    // scenario's scratch caller ids — no real cmux target was ever asked.
+    assert.match(cmuxCallLog(), /identify --workspace ws-test --surface surface-test/,
+      'available: the scripted fake cmux answered the control probe (no real cmux consulted)');
   }
 
   // --- 6b: unavailable (no caller) — the projection is withdrawn again ---
@@ -260,6 +287,9 @@ try {
 
   console.log('Pi live-view controls passed');
 } finally {
+  // Leave no injected caller behind for the fixture teardown or its spawns.
+  delete process.env.CMUX_WORKSPACE_ID;
+  delete process.env.CMUX_SURFACE_ID;
   try { hooks.get('session_shutdown')({}, makeContext('C1')); } catch { /* best-effort */ }
   await host.teardown();
   try { rmSync(host.temp, { recursive: true, force: true }); } catch { /* already removed */ }

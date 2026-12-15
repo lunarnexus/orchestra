@@ -3,8 +3,8 @@ import { spawnSync } from 'node:child_process';
 import { writeFileSync, mkdirSync, rmSync } from 'node:fs';
 import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { createJiti } from 'jiti';
 import { createLiveCoreHost, makeContext, text } from './helpers/pi-live-core-host.mjs';
+import { loadOrchestraExtension } from './helpers/orchestra-extension-record.mjs';
 
 // Connected integration, migrated onto the shared live-core-host fixture: the
 // real Pi extension talks to the REAL Python core over one persistent
@@ -103,8 +103,7 @@ const hooks = new Map();
 const tools = new Map();
 
 try {
-  const jiti = createJiti(import.meta.url);
-  const { default: activate } = await jiti.import('../plugins/pi/orchestra/index.ts');
+  const { activate } = await loadOrchestraExtension({ recordRoot: repoRoot });
   const commands = new Map();
   const steers = [];
   const entries = [];
@@ -408,8 +407,7 @@ process.exit(r.status ?? 0);
     process.env.PATH = `${malBin}:${savedPath}`;
     const malHooks = new Map();
     try {
-      const jitiMal = createJiti(import.meta.url);
-      const { default: activateMal } = await jitiMal.import('../plugins/pi/orchestra/index.ts');
+      const { activate: activateMal } = await loadOrchestraExtension({ recordRoot: repoRoot });
       const malTools = new Map();
       await activateMal({
         on: (name, handler) => malHooks.set(name, handler),
@@ -444,8 +442,7 @@ process.exit(0);
     const savedPath = process.env.PATH;
     process.env.PATH = `${badInfoBin}:${savedPath}`;
     try {
-      const jitiBad = createJiti(import.meta.url);
-      const { default: activateBad } = await jitiBad.import('../plugins/pi/orchestra/index.ts');
+      const { activate: activateBad } = await loadOrchestraExtension({ recordRoot: repoRoot });
       const badTools = new Map();
       let threw = false;
       try {

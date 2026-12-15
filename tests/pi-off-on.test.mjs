@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
-import { createJiti } from 'jiti';
 import { makeSessionStub, makeCtx } from './helpers/orchestra-session-stub.mjs';
+import { loadOrchestraExtension } from './helpers/orchestra-extension-record.mjs';
 
 // This test drives the adapter as an UNMARKED parent (the suite's normal
 // context); a marked Orchestra child deliberately disables the whole adapter.
@@ -49,8 +49,7 @@ function ctxFor(id) {
 }
 
 try {
-  const jiti = createJiti(import.meta.url);
-  const { default: activate } = await jiti.import('../plugins/pi/orchestra/index.ts');
+  const { activate } = await loadOrchestraExtension({ recordRoot: stub.temp });
   await activate({
     on: (name, handler) => hooks.set(name, handler),
     registerTool: () => {},

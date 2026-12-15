@@ -2,8 +2,8 @@ import assert from 'node:assert/strict';
 import { rmSync, readFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { createJiti } from 'jiti';
 import { createLiveCoreHost, makeContext, text } from './helpers/pi-live-core-host.mjs';
+import { loadOrchestraExtension } from './helpers/orchestra-extension-record.mjs';
 
 // Exercise the real extension's management surface against the REAL Orchestra 2
 // core runtime and SQLite queue: the read-only `orch_status` tool (status,
@@ -24,8 +24,7 @@ const hooks = new Map();
 const tools = new Map();
 
 try {
-  const jiti = createJiti(import.meta.url);
-  const { default: activate } = await jiti.import('../plugins/pi/orchestra/index.ts');
+  const { activate } = await loadOrchestraExtension({ recordRoot: repoRoot });
   const commands = new Map();
   const steers = [];
   const entries = [];

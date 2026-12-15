@@ -2,8 +2,8 @@ import assert from 'node:assert/strict';
 import { existsSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { createJiti } from 'jiti';
 import { createLiveCoreHost, makeContext, text } from './helpers/pi-live-core-host.mjs';
+import { loadOrchestraExtension } from './helpers/orchestra-extension-record.mjs';
 
 // ACTUAL core<->footer LIFETIME visibility against the REAL Python core (real
 // queue/SQLite, real detached __run worker, real transport frames). Only the
@@ -123,8 +123,7 @@ const IDLE_USAGE_FOOTER = '↑1.5k ↓200 R0 CH80% -$0.000 (Orchestra:on)';
 const IDLE_ZERO_FOOTER = '↑0 ↓0 R0 CH0% -$0.000 (Orchestra:on)';
 
 try {
-  const jiti = createJiti(import.meta.url);
-  const { default: activate } = await jiti.import('../plugins/pi/orchestra/index.ts');
+  const { activate } = await loadOrchestraExtension({ recordRoot: repoRoot });
   await activate({
     on: (name, handler) => hooks.set(name, handler),
     registerTool: (t) => tools.set(t.name, t),

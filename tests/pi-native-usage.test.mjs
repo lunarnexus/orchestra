@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { mkdtempSync, writeFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { createJiti } from 'jiti';
+import { loadOrchestraExtension } from './helpers/orchestra-extension-record.mjs';
 
 // Native usage/cost footer contract for the Pi translator, against a controlled
 // `__session` core STUB (no real core, models, live Pi, or install).
@@ -188,8 +188,7 @@ async function poll(label, fn, timeoutMs = 5000) {
 const hooks = new Map();
 
 try {
-  const jiti = createJiti(import.meta.url);
-  const { default: activate } = await jiti.import('../plugins/pi/orchestra/index.ts');
+  const { activate } = await loadOrchestraExtension({ recordRoot: temp });
   await activate({
     on: (name, handler) => hooks.set(name, handler),
     registerTool() {},

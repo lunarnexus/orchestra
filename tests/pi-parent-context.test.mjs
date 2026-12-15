@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
-import { createJiti } from 'jiti';
 import { makeSessionStub, makeCtx } from './helpers/orchestra-session-stub.mjs';
+import { loadOrchestraExtension } from './helpers/orchestra-extension-record.mjs';
 
 // Translator contract: the adapter captures parent context ONLY when the core
 // requests it via a persistent-`__session` native_request `get_parent_context`,
@@ -53,8 +53,7 @@ async function waitFor(label, fn, timeoutMs = 4000) {
 const hooks = new Map();
 let ctx;
 try {
-  const jiti = createJiti(import.meta.url);
-  const { default: activate } = await jiti.import('../plugins/pi/orchestra/index.ts');
+  const { activate } = await loadOrchestraExtension({ recordRoot: stub.temp });
   const tools = new Map();
   await activate({
     on: (name, handler) => hooks.set(name, handler),

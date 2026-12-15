@@ -3,8 +3,8 @@ import { spawnSync } from 'node:child_process';
 import { rmSync, readFileSync, existsSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { createJiti } from 'jiti';
 import { createLiveCoreHost, makeContext, text } from './helpers/pi-live-core-host.mjs';
+import { loadOrchestraExtension } from './helpers/orchestra-extension-record.mjs';
 
 // Item: dispatcher-death recovery, against the REAL Python core session runtime
 // (real queue/SQLite, real detached per-run `__run` dispatcher workers, real
@@ -49,8 +49,7 @@ const hooks = new Map();
 const tools = new Map();
 
 try {
-  const jiti = createJiti(import.meta.url);
-  const { default: activate } = await jiti.import('../plugins/pi/orchestra/index.ts');
+  const { activate } = await loadOrchestraExtension({ recordRoot: repoRoot });
   const steers = [];
   await activate({
     on: (name, handler) => hooks.set(name, handler),

@@ -95,8 +95,8 @@ interface ToolInfo {
  * this checkout's root and interpreter, so the core session uses this checkout's
  * environment instead of an arbitrary system Python. */
 interface InstallRecord {
-  root?: string;
-  python?: string;
+  root: string;
+  python: string;
 }
 
 function moduleDir(): string {
@@ -108,33 +108,77 @@ function moduleDir(): string {
   return typeof __dirname !== "undefined" ? __dirname : process.cwd();
 }
 
-function loadInstallRecord(): InstallRecord | null {
+/** The install record path beside the extension file the installer copied. */
+const INSTALL_RECORD_PATH = join(moduleDir(), "install.json");
+
+/** The usable record, or the real reason there is none — a missing file, a file
+ * that is not JSON, or an entry that is not a non-blank string. Reading is
+ * total: nothing here guesses a value the record did not state. */
+function readInstallRecord(path: string): { record?: InstallRecord; cause?: string } {
+  let raw: string;
   try {
-    const parsed: unknown = JSON.parse(readFileSync(join(moduleDir(), "install.json"), "utf8"));
-    if (parsed && typeof parsed === "object") {
-      const record = parsed as InstallRecord;
-      if (typeof record.root === "string" && typeof record.python === "string") return record;
-    }
-  } catch {
-    // No install record; fall back to the environment below.
+    raw = readFileSync(path, "utf8");
+  } catch (error) {
+    const reason = error instanceof Error ? error.message : String(error);
+    return { cause: `was not found or could not be read (${reason})` };
   }
-  return null;
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    return { cause: `contains malformed JSON: ${raw.slice(0, 120)}` };
+  }
+  if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
+    return { cause: "is not a JSON object recording \"root\" and \"python\"" };
+  }
+  const entry = parsed as { root?: unknown; python?: unknown };
+  if (typeof entry.root !== "string" || entry.root.trim().length === 0) {
+    return { cause: "has no non-blank string \"root\" (the Orchestra checkout this installation pins)" };
+  }
+  if (typeof entry.python !== "string" || entry.python.trim().length === 0) {
+    return { cause: "has no non-blank string \"python\" (the interpreter this installation pins)" };
+  }
+  return { record: { root: entry.root, python: entry.python } };
 }
 
-const install: InstallRecord | null = loadInstallRecord();
-const orchestraPython: string = install?.python ?? "python3";
+let recordedInstall: InstallRecord | null = null;
 
-/** Environment for core invocations: Orchestra 2 config dir, and its src/ on
- * PYTHONPATH so `python3 -m orchestra` resolves this checkout's package. */
-function orchestraEnv(): NodeJS.ProcessEnv {
-  const configDir = process.env.ORCHESTRA_CONFIG ?? install?.root ?? "";
-  const pythonPath = [configDir ? join(configDir, "src") : "", process.env.PYTHONPATH ?? ""]
-    .filter((part) => part.length > 0)
-    .join(":");
+/** The installation this extension must run: a valid install record is REQUIRED
+ * for every core launch. A missing, malformed, or unusable record fails loudly
+ * with its real cause and the record path — never an ambient interpreter,
+ * configuration, or `PYTHONPATH` substitution. Resolved once so every core
+ * launch (one-shot reads and the session runtime) uses the same installation. */
+function requireInstallRecord(): InstallRecord {
+  if (recordedInstall) return recordedInstall;
+  const { record, cause } = readInstallRecord(INSTALL_RECORD_PATH);
+  if (!record) {
+    throw new Error(
+      `Orchestra cannot start: the install record ${INSTALL_RECORD_PATH} ${cause}. ` +
+        "Install the extension from an Orchestra checkout (./orchestra init pi) to write it.",
+    );
+  }
+  recordedInstall = record;
+  return record;
+}
+
+/** Environment for every core invocation, with code provenance and
+ * configuration kept separate.
+ *
+ * CODE: `PYTHONPATH` is exactly the recorded checkout's `src/`, replacing any
+ * inherited value, so `python -m orchestra` always imports the core this
+ * installation recorded. Neither an inherited `PYTHONPATH` nor a config dir's
+ * `src/` can supply a different checkout's code.
+ *
+ * CONFIGURATION: `ORCHESTRA_CONFIG` selects only which configuration core
+ * reads. An explicitly set ambient config dir is preserved for that purpose;
+ * with none set, the recorded root is the config dir, which is where the
+ * installer put this installation's configuration. */
+function orchestraEnv(install: InstallRecord): NodeJS.ProcessEnv {
+  const configDir = process.env.ORCHESTRA_CONFIG ?? install.root;
   return {
     ...process.env,
-    ...(configDir ? { ORCHESTRA_CONFIG: configDir } : {}),
-    ...(pythonPath ? { PYTHONPATH: pythonPath } : {}),
+    ORCHESTRA_CONFIG: configDir,
+    PYTHONPATH: join(install.root, "src"),
   };
 }
 
@@ -420,9 +464,10 @@ function renderRoleSuffix(theme: Theme, runningRoles: Record<string, number> | u
 // -- one-shot core read used ONLY for registration metadata -----------------
 
 function runToolInfo(): Promise<{ code: number; stdout: string; stderr: string }> {
+  const install = requireInstallRecord();
   return new Promise((resolve) => {
-    const child = spawn(orchestraPython, ["-m", "orchestra", "tool-info"], {
-      env: orchestraEnv(),
+    const child = spawn(install.python, ["-m", "orchestra", "tool-info"], {
+      env: orchestraEnv(install),
       stdio: ["pipe", "pipe", "pipe"],
     });
     let stdout = "";
@@ -566,10 +611,11 @@ class CoreSessionConnection {
     this.parentSession = parentSession;
     this.onStatus = handlers.onStatus;
     this.onNativeRequest = handlers.onNativeRequest;
+    const install = requireInstallRecord();
     this.proc = spawn(
-      orchestraPython,
+      install.python,
       ["-m", "orchestra", "__session", "--parent-session", parentSession],
-      { env: orchestraEnv(), stdio: ["pipe", "pipe", "pipe"] },
+      { env: orchestraEnv(install), stdio: ["pipe", "pipe", "pipe"] },
     ) as ChildProcessByStdio<import("node:stream").Writable, Readable, Readable>;
 
     this.proc.stdin.on("error", () => {

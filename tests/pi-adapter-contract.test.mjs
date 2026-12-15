@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
-import { createJiti } from 'jiti';
 import { makeSessionStub, makeCtx } from './helpers/orchestra-session-stub.mjs';
+import { loadOrchestraExtension } from './helpers/orchestra-extension-record.mjs';
 
 // Thin Pi-adapter translator contract over the persistent core `__session`.
 // Raw dispatch-ack JSON (run_id/jobs/role/ack policy) is now produced and
@@ -51,8 +51,7 @@ const steers = [];
 let ctx;
 
 try {
-  const jiti = createJiti(import.meta.url);
-  const { default: activate } = await jiti.import('../plugins/pi/orchestra/index.ts');
+  const { activate } = await loadOrchestraExtension({ recordRoot: stub.temp });
   await activate({
     on: (name, handler) => hooks.set(name, handler),
     registerTool: (t) => tools.set(t.name, t),

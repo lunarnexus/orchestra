@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
-import { createJiti } from 'jiti';
 import { makeSessionStub, makeCtx } from './helpers/orchestra-session-stub.mjs';
+import { loadOrchestraExtension } from './helpers/orchestra-extension-record.mjs';
 
 // Exercise the real extension's parent-context capture + deterministic
 // references digest end to end. The only controlled boundary is the core
@@ -40,8 +40,7 @@ function capturedDigest() {
 const hooks = new Map();
 let ctx;
 try {
-  const jiti = createJiti(import.meta.url);
-  const { default: activate } = await jiti.import('../plugins/pi/orchestra/index.ts');
+  const { activate } = await loadOrchestraExtension({ recordRoot: stub.temp });
 
   const tools = new Map();
   await activate({
@@ -160,6 +159,18 @@ try {
   try {
     if (hooks.has('session_shutdown') && ctx) hooks.get('session_shutdown')({}, ctx);
   } finally {
-    stub.cleanup();
+    try {
+      // Each stub core appends its session_exit frame when that process exits,
+      // which lands after the synchronous shutdown handler returns. Observe the
+      // recorded exit of every core this test opened before removing the temp
+      // dir the append writes into.
+      const openedPids = stub.frames().filter((f) => f.frame === 'session_open').map((f) => f.pid);
+      await waitFor('session_exit for every opened core', () => {
+        const exited = new Set(stub.frames().filter((f) => f.frame === 'session_exit').map((f) => f.pid));
+        return openedPids.every((pid) => exited.has(pid));
+      });
+    } finally {
+      stub.cleanup();
+    }
   }
 }
