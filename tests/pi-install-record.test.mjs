@@ -91,9 +91,12 @@ try {
         launches[0].pythonPath.split(':').includes(join(env.root, 'src')),
         `PYTHONPATH must carry the recorded checkout src, got ${launches[0].pythonPath}`,
       );
+      // The reverse side of the same rule, stated without naming any account:
+      // every entry must BE the recorded checkout's src, so an ambient checkout
+      // path can never ride along whoever it belongs to.
       assert.ok(
-        launches[0].pythonPath.split(':').every((p) => p.length > 0 && !p.startsWith('/Users/james/workspace/orchestra')),
-        `PYTHONPATH must not leak an ambient checkout, got ${launches[0].pythonPath}`,
+        launches[0].pythonPath.split(':').every((p) => p === join(env.root, 'src')),
+        `PYTHONPATH must carry nothing but the recorded checkout src, got ${launches[0].pythonPath}`,
       );
       assert.equal(launches[0].config, env.root, 'core must read config from the recorded checkout root');
     } finally {

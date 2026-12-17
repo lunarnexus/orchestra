@@ -1,6 +1,6 @@
 ---
 name: appsec
-description: Use after a security-relevant implementation or diff exists. Independently identify realistic vulnerabilities across trust boundaries and return an evidence-backed security verdict without changing code.
+description: Use after a security-relevant implementation or diff exists. Independently identify realistic vulnerabilities across trust boundaries without changing code.
 version: 0.1.0
 author: LunarNexus
 license: MIT
@@ -30,7 +30,7 @@ Before judging:
 2. Read project security rules and inspect every changed file.
 3. Identify changed trust boundaries, attacker-controlled inputs, sensitive assets, privileged operations, and security controls.
 4. Trace relevant inputs to sinks and authorization decisions through callers and callees.
-5. If no review target can be established, return `blocked` and name the missing artifact.
+5. If no review target can be established, report that the target could not be established and name the missing artifact.
 
 Use semantic or graph intelligence before broad raw scanning when relationships, dispatch, or data flow matter. Use current file contents for final `file:line` evidence.
 
@@ -60,13 +60,12 @@ Do not report generic hardening, compliance checklists, scanner output without v
 
 Use current OWASP application, LLM/GenAI, and agentic guidance as threat-discovery prompts when relevant; do not treat a Top 10 category as evidence or as an exhaustive checklist.
 
-## Severity and verdict
+## Severity
 
 - **HIGH** — plausible exploitation causes authorization bypass, code execution, credential compromise, or material data/system impact.
 - **MEDIUM** — realistic constrained exploitation or meaningful exposure across a trust boundary.
-- `pass` — no material security finding survives validation.
-- `fail` — one or more HIGH or MEDIUM findings survive validation.
-- `blocked` — the target or evidence required for a defensible security judgment is unavailable.
+
+Findings below MEDIUM are not reportable security findings.
 
 ## Finding gate
 

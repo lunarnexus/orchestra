@@ -90,24 +90,26 @@ pi:
   command: ["pi"]
 """
 
-# A harness config for a runtime Orchestra does not implement: declared here
-# (and its executable may exist on PATH), but no agent runtime stands behind it.
-HERMES_HARNESS_ENTRY = """
-hermes:
-  harness: hermes
-  command: ["hermes", "--profile", "{profile}", "-z", "{prompt}"]
+# A harness config for a runtime no discovered plugin bundle implements. It is
+# named for an identifier that is deliberately never a plugin directory, so the
+# runtime stays unsupported even once a real bundle and PATH executable exist
+# for some other name: discovery keys on plugin bundle directory names.
+NOSUCHRUNTIME_HARNESS_ENTRY = """
+nosuchruntime:
+  harness: nosuchruntime
+  command: ["nosuchruntime"]
 """
 
-HERMES_AGENT_ROLES_YAML = """
-default_role: hermes_agent
+NOSUCHRUNTIME_AGENT_ROLES_YAML = """
+default_role: nosuchruntime_agent
 model_limits:
   "m1":
     concurrency: 3
 roles:
-  hermes_agent:
+  nosuchruntime_agent:
     enabled: manual
-    dispatch_hint: Return hermes result.
-    harness_config: hermes
+    dispatch_hint: Return nosuchruntime result.
+    harness_config: nosuchruntime
     model: "m1"
     env: {}
     skills: []
@@ -115,7 +117,7 @@ roles:
     auto_verify: false
 """
 
-HERMES_VERIFIER_ROLES_YAML = """
+NOSUCHRUNTIME_VERIFIER_ROLES_YAML = """
 default_role: builder
 model_limits:
   "m1":
@@ -133,7 +135,7 @@ roles:
   verifier:
     enabled: auto
     dispatch_hint: Return verdict and evidence.
-    harness_config: hermes
+    harness_config: nosuchruntime
     model: "m1"
     env: {}
     skills: []
@@ -320,18 +322,20 @@ def test_unsupported_agent_runtime_rejected_before_queueing(
     # is rejected at submission even when that runtime's executable is on PATH:
     # the agent prompt must never degrade into shell argv.
     config = _load_config(
-        tmp_path, HERMES_AGENT_ROLES_YAML, HARNESSES_YAML + HERMES_HARNESS_ENTRY
+        tmp_path,
+        NOSUCHRUNTIME_AGENT_ROLES_YAML,
+        HARNESSES_YAML + NOSUCHRUNTIME_HARNESS_ENTRY,
     )
     with pytest.raises(SubmitError) as exc_info:
         _submit(
             queue,
             config,
-            Assignment(goal="do the work", role="hermes_agent"),
+            Assignment(goal="do the work", role="nosuchruntime_agent"),
             context_provider=lambda: "PARENT CONTEXT",
         )
     msg = str(exc_info.value)
-    assert "hermes" in msg, f"error must name the unsupported runtime: {msg}"
-    assert "hermes_agent" in msg
+    assert "nosuchruntime" in msg, f"error must name the unsupported runtime: {msg}"
+    assert "nosuchruntime_agent" in msg
     # Rejected before queueing: nothing queued and no side-effect records,
     # not even the parent-context capture the role opted into.
     assert queue.list_jobs() == ()
@@ -347,7 +351,9 @@ def test_unsupported_runtime_verifier_rejected_before_queueing(
     # the directly submitted job would have made: no provider call and no
     # capture artifact left behind by a submission that queued nothing.
     config = _load_config(
-        tmp_path, HERMES_VERIFIER_ROLES_YAML, HARNESSES_YAML + HERMES_HARNESS_ENTRY
+        tmp_path,
+        NOSUCHRUNTIME_VERIFIER_ROLES_YAML,
+        HARNESSES_YAML + NOSUCHRUNTIME_HARNESS_ENTRY,
     )
     captures: list[str] = []
 
@@ -363,7 +369,7 @@ def test_unsupported_runtime_verifier_rejected_before_queueing(
             context_provider=provide_parent_context,
         )
     msg = str(exc_info.value)
-    assert "hermes" in msg, f"error must name the unsupported runtime: {msg}"
+    assert "nosuchruntime" in msg, f"error must name the unsupported runtime: {msg}"
     assert captures == [], f"rejected submission captured parent context: {captures}"
     assert not (config.runtime.state_dir / "artifacts").exists()
     assert queue.list_jobs() == ()

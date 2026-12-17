@@ -52,11 +52,12 @@ def run_bounded(
     env: Mapping[str, str] | None = None,
     timeout: float = COMMAND_TIMEOUT_SECONDS,
 ) -> subprocess.CompletedProcess[str]:
-    """Run argv in its own process group; on timeout kill only that group."""
+    """Run argv in its own process group inside ``isolated_env()``; on
+    timeout kill only that group."""
     process = subprocess.Popen(
         argv,
         cwd=str(cwd) if cwd else None,
-        env=dict(env) if env else None,
+        env=dict(env) if env else isolated_env(),
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         text=True,
@@ -75,8 +76,26 @@ def run_bounded(
 
 
 def isolated_env(**overrides: str) -> dict[str, str]:
+    """A subprocess environment routed only through the checkout under test.
+
+    The owned routing inputs are dropped -- the markers this project's own code
+    reads to decide *where* work runs or whether it may run at all:
+
+    - ``PYTHONPATH`` resolves ``import orchestra``, and ``ORCHESTRA_CONFIG``
+      resolves config and state (``src/orchestra/config/__init__.py``);
+    - ``ORCHESTRA_DISPATCH_BUDGET`` is the reserved nested-dispatch marker
+      (``src/orchestra/dispatch_guard.py``), also read by the Pi adapter to
+      decide its tool surface.
+
+    So a subprocess can only reach the checkout its own launcher or interpreter
+    pins, and never inherits a claim that it is somebody else's dispatch child;
+    explicit *overrides* still win. ``ORCHESTRA_TOOLS`` is not an environment
+    input: the Pi adapter's tool names are a constant, read from nowhere else.
+    """
     env = {key: value for key, value in os.environ.items()}
     env.pop("ORCHESTRA_CONFIG", None)
+    env.pop("ORCHESTRA_DISPATCH_BUDGET", None)
+    env.pop("PYTHONPATH", None)
     env.update(overrides)
     return env
 
@@ -375,6 +394,98 @@ def test_init_pi_force_replaces_installation(
     assert (target / "index.ts").read_text(encoding="utf-8") == source
     record = json.loads((target / "install.json").read_text(encoding="utf-8"))
     assert record["root"] == str(checkout)
+
+
+def _scratch_poisoned_caller_env(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> Path:
+    """Route the caller's project-routing env at adversarial scratch paths.
+
+    ``PYTHONPATH`` gains a fake ``orchestra`` package and ``ORCHESTRA_CONFIG``
+    a scratch config directory, both written by the calling test, and the
+    nested-dispatch marker ``ORCHESTRA_DISPATCH_BUDGET`` is set because the
+    suite itself runs inside an Orchestra dispatch child. A subprocess that
+    inherits them resolves *those* files, or believes it is a nested dispatch
+    child, so the poisoning reproduces real ambient leakage without pointing at
+    any real checkout.
+    """
+    poison_src = tmp_path / "poison-checkout" / "src"
+    (poison_src / "orchestra").mkdir(parents=True)
+    (poison_src / "orchestra" / "__init__.py").write_text(
+        '__route__ = "poison-checkout"\n', encoding="utf-8"
+    )
+    poison_config = tmp_path / "poison-config"
+    poison_config.mkdir()
+    monkeypatch.setenv("PYTHONPATH", str(poison_src))
+    monkeypatch.setenv("ORCHESTRA_CONFIG", str(poison_config))
+    monkeypatch.setenv("ORCHESTRA_DISPATCH_BUDGET", "1")
+    return poison_src
+
+
+def test_subprocess_resolves_the_pinned_checkout_when_the_caller_routes_elsewhere(
+    checkout: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # The runner must hand subprocesses the checkout they were pinned to even
+    # when the caller's own environment routes imports and config elsewhere.
+    poison_src = _scratch_poisoned_caller_env(monkeypatch, tmp_path)
+
+    probe = run_bounded(
+        [
+            str(checkout / ".venv" / "bin" / "python"),
+            "-c",
+            "import os; import orchestra; print(orchestra.__file__); "
+            "print(os.environ.get('ORCHESTRA_CONFIG', '')); "
+            "print(os.environ.get('ORCHESTRA_DISPATCH_BUDGET', ''))",
+        ],
+        cwd=tmp_path,
+    )
+    assert probe.returncode == 0, probe.stderr
+    lines = probe.stdout.splitlines()
+    resolved = lines[0]
+    config = lines[1] if len(lines) > 1 else ""
+    assert Path(resolved).is_relative_to(checkout), (
+        f"the subprocess imported {resolved}, outside the pinned checkout"
+    )
+    assert config == "", "ambient ORCHESTRA_CONFIG reached the subprocess"
+    budget = lines[2] if len(lines) > 2 else "?"
+    assert budget == "", "ambient ORCHESTRA_DISPATCH_BUDGET reached the subprocess"
+
+    # Control: the scratch poison really does shadow a leaking subprocess, so
+    # the assertions above could fail if the routing input were inherited.
+    leaked = run_bounded(
+        [
+            str(checkout / ".venv" / "bin" / "python"),
+            "-c",
+            "import orchestra; print(orchestra.__file__)",
+        ],
+        cwd=tmp_path,
+        env=isolated_env(PYTHONPATH=str(poison_src)),
+    )
+    assert Path(leaked.stdout.strip()) == poison_src / "orchestra" / "__init__.py"
+
+
+def test_init_pi_records_the_pinned_checkout_when_the_caller_routes_elsewhere(
+    checkout: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # The recorded install must pin the checkout under test, not whatever the
+    # caller's PYTHONPATH makes ``orchestra`` resolve to.
+    _scratch_poisoned_caller_env(monkeypatch, tmp_path)
+    agent_dir = tmp_path / "pi-agent"
+    agent_dir.mkdir()
+
+    result = run_bounded(
+        [str(checkout / "orchestra"), "init", "pi"],
+        cwd=checkout,
+        env=_agent_dir_env(agent_dir, checkout),
+    )
+    assert result.returncode == 0, result.stderr
+    record = json.loads(
+        (agent_dir / "extensions" / "orchestra" / "install.json").read_text(
+            encoding="utf-8"
+        )
+    )
+    assert record["root"] == str(checkout)
+    assert Path(record["python"]) == checkout / ".venv" / "bin" / "python"
 
 
 def test_init_pi_installs_from_the_bundle_without_core_pi_knowledge(

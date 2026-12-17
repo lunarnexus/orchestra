@@ -33,6 +33,17 @@ All design and features are actually tested and benchmarked to prevent gimicky o
 - More agents do not guarantee better results. Model selection, assignment
   quality, and available parallel capacity affect whether delegation pays off.
 
+## Feature matrix
+
+| Features | Pi | Hermes |
+|---|---|---|
+| Installation | `./orchestra init pi` | `./orchestra init hermes` |
+| Orchestrator | ✓ | Experimental |
+| Subagent | ✓ | Experimental |
+| Live view | ✓ | ✗ |
+
+Hermes automatic replies are visible on Desktop and `--tui`; classic chat does not display them ([#171844](https://github.com/NousResearch/hermes-agent/issues/171844)).
+
 ## Quick start
 
 Requires Python 3.11+ and [Pi](https://pi.dev) with a configured model provider.

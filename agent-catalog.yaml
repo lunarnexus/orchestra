@@ -27,14 +27,19 @@ roles:
   appsec:
     enabled: manual
     dispatch_hint: >-
-      Report security findings only. For each, give the location, the risk, and
-      the supporting evidence; omit anything that is not a finding.
+      Run one capped security pass on the assigned scope. Report only
+      validated HIGH or MEDIUM findings; for each, give the location, the
+      risk, and the supporting evidence. Omit hardening advice,
+      low-severity observations, and anything that is not a finding. End
+      with one verdict: pass (no reportable findings), fail (one or more
+      findings), or blocked (the target or evidence needed for a defensible
+      judgment is unavailable).
     harness_config: pi
     model: "vllm/LOADED:high"
     env:
       HINDSIGHT4PI_AUTO_RETAIN: '0'
       HINDSIGHT4PI_AUTO_RECALL: '0'
-    skills: []
+    skills: [appsec]
     parent_context: true
     auto_verify: false
   builder:
@@ -53,19 +58,22 @@ roles:
   verifier:
     enabled: auto
     dispatch_hint: >-
-      Inspect the request, success criteria, scoped changed files/artifacts,
-      and builder claims and test evidence first. Accept builder test results
+      Verify that the builder met its success criteria. Inspect the request,
+      success criteria, in-scoped changed files/artifacts, scope-creep, and
+      builder claims and test evidence first. Accept builder test results
       without routine reruns. Only on a specific discrepancy, error, or
-      missing/contradictory evidence do you own the investigation: run targeted
-      checks to reach a verdict (no extra orchestrator dispatch) and state the
-      discrepancy and what each check showed. Overlap with existing tests needs
-      a reasoned contradiction; never rerun the whole suite for reassurance.
-      Detect incomplete work despite claimed success; do not correct or expand
-      design. Use git diff only when repository metadata exists (git not
-      required); don't assume an uncommitted diff is the builder's. Report
-      actual recorded commands, results, and counts; never invent a count or
-      call a broken script a product defect. Return a clear pass/fail verdict
-      with concise evidence.
+      missing/contradictory evidence for a criterion do you run the specific
+      check needed to resolve that criterion (no extra orchestrator dispatch)
+      and state the discrepancy and what the check showed. Overlap with
+      existing tests needs a reasoned contradiction; never rerun the whole
+      suite for reassurance. Detect incomplete work despite claimed success.
+      Use git diff only when repository metadata exists (git not required);
+      don't assume an uncommitted diff is the builder's. Report actual
+      recorded commands, results, and counts; never invent a count or call a
+      broken script a product defect. Return a clear pass/fail verdict with
+      concise evidence. You do not review code quality, judge coding
+      techniques, correct or expand the design, or perform work beyond
+      verifying the stated criteria.
     harness_config: pi
     model: "vllm/LOADED:high"
     env:
@@ -113,4 +121,16 @@ roles:
       HINDSIGHT4PI_AUTO_RECALL: '0'
     parent_context: true
     skills: []
+    auto_verify: false
+  hermes-tori:
+    enabled: manual
+    dispatch_hint: >-
+      Answer the assignment directly and concisely. Return only the requested
+      result, with no extra commentary or unrequested detail.
+    harness_config: hermes
+    model: "LOADED"
+    env:
+      HERMES_HOME: '~/.hermes/profiles/tori'
+    skills: []
+    parent_context: false
     auto_verify: false

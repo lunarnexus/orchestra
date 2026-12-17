@@ -1,0 +1,16 @@
+# Hermes plugin manifest (schema v2) for the Orchestra Hermes host bundle.
+# The plugin attaches trusted native Hermes sessions to Orchestra core for
+# dispatch context capture, manual dispatch, and report delivery; see
+# __init__.py.
+name: orchestra-hermes
+version: 0.1.0
+description: Attach trusted native Hermes sessions to Orchestra core for dispatch context capture, manual dispatch, and report delivery.
+manifest_version: 2
+api_version: 1
+provides_hooks:
+  - on_session_open
+  - on_session_finalize
+  - pre_llm_call
+tags:
+  - orchestra
+  - orchestration

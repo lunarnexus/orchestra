@@ -24,11 +24,23 @@ Future work only. Completed items belong in `CHANGELOG.md`.
 
 - [ ] Rename catalog role-state values `manual` → `true` and `disabled` → `false`; choose a precise replacement for `auto` with the owner before implementation. Preserve the distinction between directly dispatchable, disabled, and automation-only roles. Defer naming and configuration/parser/test updates until dispatch-control fixes are verified, committed, and pushed for test-server validation.
 
-- [ ] Evaluate discrepancy-driven verification: confirm verifiers inspect scoped changes and reuse builder evidence, run targeted checks only for identified discrepancies, and report actual commands, results, and counts without requiring Git metadata.
-
+- [ ] Skill enhancement workflow: verifier decided (no skill, hint-only); appsec alignment next, then SDD/TDD builder trials, planner, reviewer, researcher methodology. See `docs/skill_workflow.md`.
 - [ ] Measure unnecessary post-dispatch `orch_status` calls in live benchmarks using session-workload acknowledgements; use the evidence to decide whether further changes are warranted.
 
 ### Wishlist
+
+- [ ] **Git hooks:** configurable pre-commit/pre-merge hooks (e.g. fast
+      checks or lint on agent output before it lands). Explore as a
+      convenience layer alongside the `pre_merge` gate, not as a security
+      boundary (agents can bypass or edit hooks; hooks live in the shared
+      `.git` dir and affect the user's own checkout).
+- [ ] **Git worktree isolation:** per-dispatch temporary branch + worktree
+      so parallel subagents edit the same repo without interference, with
+      automatic verify → merge → cleanup and one-attempt auto conflict
+      resolution. Design agreed in principle; see
+      `docs/roadmap-git-worktrees.md` for the full proposal. Open decision:
+      whether core auto-dispatches the conflict resolver or the orchestrator
+      dispatches it.
 
 - [ ] **Review operation:** `/orch review` submits a configured review job or sequence through the normal core submission process; plugins expose the native control.
 - [ ] **Role-setting controls:** `/orch roles ROLE SETTING VALUE` updates supported role settings. Core owns validation and persistence; plugins collect inputs and display results. Existing read-only role listing remains available.
