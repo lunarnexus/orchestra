@@ -691,6 +691,39 @@ def test_verifier_prose_verdict_pass_does_not_trigger_disagreement(
     assert result.category == "all_succeeded"
 
 
+def test_verifier_pass_with_failure_counts_is_not_a_disagreement(
+    queue: JobQueue, config: OrchestraConfig, tmp_path: Path
+) -> None:
+    """Reported bug: a readable PASS sharing its line with test counts.
+
+    The real verifier line is '**Verdict: PASS** \u2014 the recorded gate
+    (5 passed, 0 failed, 5 collected)'. The same-line `fail*` count is evidence
+    about the suite, not a reported failure, so the advisory category stays
+    all_succeeded while both hard queue statuses remain 'succeeded'.
+    """
+    state_dir = tmp_path / "state"
+    verifier_cmd = (
+        "sh",
+        "-c",
+        (
+            "printf '**Verdict: PASS** \u2014 the recorded gate "
+            "(5 passed, 0 failed, 5 collected)\\n'"
+        ),
+    )
+    run_id = _submit_and_run(
+        queue,
+        config,
+        state_dir,
+        Assignment(goal="implement feature"),
+        commands=[("true",)],
+        verifier_payload=verifier_cmd,
+    )
+
+    result = assemble(queue, state_dir, config.prompts, run_id)
+
+    assert result.category == "all_succeeded"
+
+
 def test_verifier_prose_verdict_na_does_not_trigger_disagreement(
     queue: JobQueue, config: OrchestraConfig, tmp_path: Path
 ) -> None:

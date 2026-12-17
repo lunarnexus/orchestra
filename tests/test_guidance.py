@@ -513,9 +513,10 @@ def test_is_semantic_failure_false_on_absent() -> None:
 
 # --- owner-approved broad reported-failure line (shared parser) -------------
 # A single line pairing a verdict mention with a fail* token (case-insensitive)
-# is a reported failure, even in heading/emphasis forms the colon-only parser
-# never matched. Both tokens must fall on the SAME line; a lone 'fail' without a
-# verdict never matches; success/neutral/unknown behaviour is otherwise intact.
+# is a reported-failure candidate, even in heading/emphasis forms the colon-only
+# parser never matched. Both tokens must fall on the SAME line; a lone 'fail'
+# without a verdict never matches. reports_failure_line is the raw matcher;
+# is_semantic_failure lets a verdict value readable on that same line decide it.
 
 
 def test_reports_failure_line_catches_heading_and_mixed_case() -> None:
@@ -554,9 +555,19 @@ def test_is_semantic_failure_true_on_heading_failed_verdict() -> None:
     assert is_semantic_failure("## Verification Verdict: FAILED") is True
 
 
-def test_is_semantic_failure_pass_elsewhere_still_fails_on_broad_line() -> None:
-    # A line pairing verdict + fail wins even if a success word also appears.
-    assert is_semantic_failure("Verdict: PASS overall but the FINAL VERDICT is FAIL") is True
+def test_is_semantic_failure_readable_verdict_decides_its_own_line() -> None:
+    # Precedence decision: a verdict value the colon parser can read ON the
+    # failing line decides that line, so trailing prose that merely mentions
+    # fail no longer overturns it. A line with no readable value is still
+    # decided by the broad pairing (next test).
+    assert is_semantic_failure("Verdict: PASS overall but the FINAL VERDICT is FAIL") is False
+
+
+def test_is_semantic_failure_unreadable_verdict_line_still_fails() -> None:
+    # A clearable line needs a readable value on THAT line: heading forms carry
+    # none, and a readable success never clears a later failing line.
+    assert is_semantic_failure("## Verification Verdict: FAILED") is True
+    assert is_semantic_failure("**Verdict: PASS** (0 failed)\n## Final Verdict: FAILED") is True
 
 
 def test_is_semantic_failure_success_neutral_unknown_preserved() -> None:
@@ -569,8 +580,8 @@ def test_is_semantic_failure_success_neutral_unknown_preserved() -> None:
 
 # --- formatted verdict: trailing explanation / Markdown emphasis -------------
 # The verdict VALUE must be recognized independently of trailing Markdown
-# emphasis closers (``**``) or explanatory prose. The broad failure-line
-# pattern remains unchanged and wins whenever a fail token shares the line.
+# emphasis closers (``**``) or explanatory prose. A recognized success value
+# also decides its own reported-failure line, counts and prose included.
 
 
 def test_extract_verdict_markdown_bold_trailing_explanation() -> None:
@@ -615,10 +626,15 @@ def test_is_semantic_failure_false_on_formatted_pass() -> None:
     assert is_semantic_failure("Verdict: completed successfully") is False
 
 
-def test_is_semantic_failure_formatted_pass_with_broad_fail_wins() -> None:
-    # Even when extract_verdict resolves a success word, a same-line fail token
-    # makes the broad failure line win.
-    assert is_semantic_failure("**Verdict: PASS** \u2014 no failures") is True  # fail on line
+def test_is_semantic_failure_pass_with_test_counts_is_not_a_failure() -> None:
+    # Regression for the reported false disagreement: a readable PASS is not
+    # overturned by same-line test counts or failure prose -- those describe the
+    # suite, not a second verdict.
+    assert is_semantic_failure("**Verdict: PASS** \u2014 no failures") is False
+    assert is_semantic_failure(
+        "**Verdict: PASS** \u2014 the recorded gate (5 passed, 0 failed, 5 collected)"
+    ) is False
+    assert is_semantic_failure("Verdict: PASS \u2014 1 failed") is False
 
 
 # --- reported bug: recognized verdict token must not absorb trailing prose ---
@@ -627,7 +643,8 @@ def test_is_semantic_failure_formatted_pass_with_broad_fail_wins() -> None:
 # still swallowed the following prose word (``pass with``), flipping a clear
 # success into a reported failure. A recognized verdict VALUE is a single token
 # (or the multi-word neutral phrase); trailing explanatory prose is never part
-# of the verdict. The broad same-line fail* matcher is untouched and still wins.
+# of the verdict. The broad same-line matcher is untouched; a readable value on
+# the line decides it.
 
 
 def test_extract_verdict_pass_with_trailing_prose_is_not_a_failure() -> None:
