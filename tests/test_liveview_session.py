@@ -19,6 +19,10 @@ Covered behaviours of this slice:
 * an unavailable view warns once, never per job, and never changes job outcome;
 * on-demand opening resolves a native path (fail-fast when unreadable) and the
   on-demand action requires no confirmed path;
+* an id-less on-demand request defaults to this attachment's latest confirmed
+  launch (independent of automatic opening, still eligible after completion) or
+  reports that concrete reason, while an id-less request without that control's
+  marker still requires a sessionId;
 * no view action runs after the originating session closes.
 """
 
@@ -1666,3 +1670,174 @@ def test_on_demand_native_session_id_view_is_titled_from_the_job(
     reply = _open(h, _child_id(job))
     assert "error" not in reply
     assert h.presentation.titles == ["builder"]
+
+
+# --- id-less on-demand default: this attachment's latest confirmed launch -----
+#
+# An omitted id on the shared live-view operation selects the core-owned default:
+# the latest subagent launch CONFIRMED for the current attachment -- a trusted
+# identity frame for a job this session owns -- tracked independently of
+# automatic opening and still eligible after that subagent completed, or the
+# concrete reason this attachment has none. An id-less request is a native user
+# control's, so it arrives with the core default-target marker; an id-less
+# request without that marker (the agent-facing tool's shape) still requires an
+# explicit sessionId.
+
+
+def _default(h: Harness) -> dict[str, Any]:
+    """One id-less on-demand request, exactly as a native control forwards it."""
+    reply = h.runtime.handle(
+        {"kind": "request", "id": "lv", "operation": "liveview",
+         "arguments": {"defaultTarget": True}}
+    )
+    assert reply is not None
+    return reply
+
+
+def test_id_less_liveview_reports_when_no_launch_confirmed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # A job the queue knows -- even one already claimed and running -- is not a
+    # confirmed launch: only a native identity frame this attachment received
+    # is. With none, the request reports that concrete reason (what is missing is
+    # the confirmation, never a claim that nothing ran) plus the explicit-id
+    # alternative, and never guesses a target or opens an empty viewer.
+    h = Harness(tmp_path, monkeypatch)
+    job = h.add_job()
+    h.start(job)  # queued work that never reported a native session identity
+    reply = _default(h)
+    assert "error" in reply
+    assert "has been confirmed" in reply["error"]
+    assert "attachment" in reply["error"]
+    assert "has launched" not in reply["error"]  # never asserts nothing ran
+    assert "native session id" in reply["error"]
+    assert h.presentation.open_calls == []
+    assert h.renderer.resolved_for == []  # no target was ever guessed
+
+
+def test_id_less_liveview_opens_latest_confirmed_launch_after_completion(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Automatic opening is disabled AND the subagent already finished: the launch
+    # this attachment saw confirmed is still its default, opened through the same
+    # on-demand path (the job's own child session, never the parent) with the
+    # job's authoritative terminal footer and no wait intent.
+    h = Harness(tmp_path, monkeypatch, enabled=False)
+    run_id, job = h.dispatch("Review the retry logic", task_label="Retry review")
+    h.identity(job, run_id=run_id, native_id=_child_id(job))
+    assert h.presentation.open_calls == []  # automatic opening stays off
+
+    h.finish(job, "succeeded")  # completion never retires the default target
+    h.renderer.resolved_source = Path("/tmp/child.jsonl")
+
+    reply = _default(h)
+    assert "error" not in reply, reply
+    assert reply["result"]["session_id"] == _child_id(job)
+    assert h.renderer.resolved_for == [_child_id(job)]
+    assert PARENT not in h.renderer.resolved_for
+    assert h.renderer.wait_for == [False]  # on-demand never waits
+    assert h.presentation.titles == ["builder \u00b7 Retry review"]
+    footer = json.loads(h.renderer.status_files[0].read_text())
+    assert footer["status"] == "succeeded"
+    assert h.presentation.closed == []  # a manual viewer is never autoclosed
+
+
+def test_id_less_liveview_defaults_to_latest_confirmed_not_queued_or_foreign(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # The default is the latest launch CONFIRMED FOR THIS ATTACHMENT: a newer
+    # job that never launched and a newer confirmed launch belonging to another
+    # session are both passed over, and a later confirmed launch of this
+    # attachment then takes over the default.
+    queued_run = "b" * 32
+    foreign_run = "f" * 32
+    h = Harness(tmp_path, monkeypatch, enabled=False)
+    first = h.add_job()
+    h.identity(first, native_id=_child_id(first))
+    newer_queued = h.add_job(run=queued_run)
+    h.start(newer_queued)  # newer, running, but never identity-confirmed here
+    foreign = h.add_job(parent="pi:OTHER", run=foreign_run)
+    h.identity(foreign, run_id=foreign_run, native_id=_child_id(foreign))
+    h.renderer.resolved_source = Path("/tmp/child.jsonl")
+
+    assert "error" not in _default(h)
+    assert h.renderer.resolved_for == [_child_id(first)]
+
+    # A newer confirmed launch for THIS attachment becomes the default.
+    h.identity(newer_queued, run_id=queued_run, native_id=_child_id(newer_queued))
+    assert "error" not in _default(h)
+    assert h.renderer.resolved_for == [_child_id(first), _child_id(newer_queued)]
+    assert _child_id(foreign) not in h.renderer.resolved_for
+
+
+def test_explicit_id_overrides_the_id_less_default(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # An explicit id always resolves exactly as before: it views the named job
+    # even when this attachment has a newer confirmed launch, and asking once by
+    # id leaves the default target untouched.
+    older_run = "a" * 32
+    h = Harness(tmp_path, monkeypatch, enabled=False)
+    older = h.add_job(run=older_run)
+    newer = h.add_job()
+    h.identity(older, run_id=older_run, native_id=_child_id(older))
+    h.identity(newer, native_id=_child_id(newer))  # the current default
+    h.renderer.resolved_source = Path("/tmp/child.jsonl")
+
+    assert "error" not in _open(h, older)
+    assert h.renderer.resolved_for == [_child_id(older)]
+
+    assert "error" not in _default(h)  # unaffected by the explicit request
+    assert h.renderer.resolved_for == [_child_id(older), _child_id(newer)]
+
+
+def test_id_less_liveview_default_is_scoped_to_its_attachment(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # The default is in-memory per attachment (no queue/durable state): a second
+    # attachment over the SAME queue has seen no launch confirmed for itself, so
+    # it gets the concrete reason and opens nothing while the first attachment's
+    # confirmed launch stays its own default.
+    h = Harness(tmp_path, monkeypatch, enabled=False)
+    job = h.add_job()
+    h.identity(job, native_id=_child_id(job))
+    h.renderer.resolved_source = Path("/tmp/child.jsonl")
+    assert "error" not in _default(h)  # the first attachment has its default
+
+    frames: list[dict[str, Any]] = []
+    other = session_mod.SessionRuntime(
+        queue=h.queue,
+        parent_session="pi:LV2",
+        state_dir=h.config.runtime.state_dir,
+        prompts=h.config.prompts,
+        send=frames.append,
+        mode="on",
+        config=h.config,
+        liveview_factory=lambda _cfg: h.view,
+    )
+    reply = other.handle(
+        {"kind": "request", "id": "lv2", "operation": "liveview",
+         "arguments": {"defaultTarget": True}}
+    )
+    assert reply is not None and "error" in reply
+    assert "has been confirmed" in reply["error"]
+    assert len(h.presentation.open_calls) == 1  # only the first attachment's own open
+    assert h.renderer.resolved_for == [_child_id(job)]  # the second opened nothing
+
+
+def test_id_less_default_never_replaces_a_required_session_id(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # The default belongs to the native user control's omission, not to "no id"
+    # in general: with a confirmed launch already tracked, an id-less request
+    # without the default-target marker (the model tool's shape) still names the
+    # missing sessionId, and a marker that is not the boolean core was told to
+    # accept is not treated as one.
+    h = Harness(tmp_path, monkeypatch, enabled=False)
+    job = h.add_job()
+    h.identity(job, native_id=_child_id(job))
+    for arguments in ({}, {"defaultTarget": "true"}, {"sessionId": "  "}):
+        with pytest.raises(ValueError) as exc:
+            h.runtime._op_liveview(arguments)
+        assert "sessionId" in str(exc.value)
+    assert h.presentation.open_calls == []

@@ -9,7 +9,9 @@ Covers the Pi ``get_state`` confirmed-path fact reaching the origin observer:
   worker notifier as a self-describing ``session_identity`` frame;
 * a query that fails, is ignored, or never arrives leaves the job unaffected
   (a live-view concern, never a job failure);
-* the native query is never issued for a caller that did not opt in;
+* every real worker notification channel opts in (automatic opening AND the
+  on-demand default target both need the confirmed identity), and the native
+  query is never issued for a caller without such a channel (inline dispatch);
 * an absent session root short-circuits transcript discovery (no retry budget).
 
 Child RPC is exercised with a real stub subprocess that speaks the protocol, so
@@ -387,30 +389,101 @@ def test_notifier_lifecycle_and_identity_frames(monkeypatch: pytest.MonkeyPatch)
     }
 
 
-def test_notifier_opts_in_only_when_liveview_enabled(
+def test_notifier_opts_in_regardless_of_liveview_enabled(
     monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    read_fd, write_fd = os.pipe()
-    monkeypatch.setattr(cli_mod, "load_orchestra_config", lambda *a, **k: _FakeConfig(True))
-    on = cli_mod._worker_notifier(write_fd)
-    assert getattr(on, "wants_session_identity", None) is True
-    os.close(read_fd)  # write_fd is owned by the notifier's channel
-    read_fd, write_fd = os.pipe()
-    monkeypatch.setattr(cli_mod, "load_orchestra_config", lambda *a, **k: _FakeConfig(False))
-    off = cli_mod._worker_notifier(write_fd)
-    assert getattr(off, "wants_session_identity", None) is False
-    os.close(read_fd)
+    # The confirmed native identity feeds the on-demand default target as well as
+    # automatic opening, so a real notification channel always advertises it:
+    # ``liveview_enabled`` gates automatic opening only and never the transport.
+    for enabled in (True, False):
+        read_fd, write_fd = os.pipe()
+        monkeypatch.setattr(
+            cli_mod,
+            "load_orchestra_config",
+            lambda *a, _enabled=enabled, **k: _FakeConfig(_enabled),
+        )
+        notify = cli_mod._worker_notifier(write_fd)
+        assert getattr(notify, "wants_session_identity", None) is True
+        os.close(read_fd)  # write_fd is owned by the notifier's channel
 
 
-def test_notifier_unreadable_config_opts_out(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_notifier_opts_in_without_reading_config(monkeypatch: pytest.MonkeyPatch) -> None:
+    # The opt-in needs no config, so an unreadable one cannot strand the
+    # on-demand default target: the notifier never consults the runtime config.
     def _boom(*_a: object, **_k: object) -> object:
         raise RuntimeError("no config")
 
     read_fd, write_fd = os.pipe()
     monkeypatch.setattr(cli_mod, "load_orchestra_config", _boom)
     notify = cli_mod._worker_notifier(write_fd)
-    assert getattr(notify, "wants_session_identity", None) is False
+    assert getattr(notify, "wants_session_identity", None) is True
     os.close(read_fd)
+
+
+def _drain_available(read_fd: int) -> list[dict[str, Any]]:
+    # Read every frame already written and flushed: each notify() flushes, so
+    # once a run returns the whole channel content is buffered in the pipe.
+    os.set_blocking(read_fd, False)
+    raw = b""
+    try:
+        while True:
+            try:
+                chunk = os.read(read_fd, 65536)
+            except BlockingIOError:
+                break
+            if not chunk:
+                break
+            raw += chunk
+    finally:
+        os.close(read_fd)
+    return [json.loads(line) for line in raw.decode().splitlines() if line.strip()]
+
+
+def test_real_channel_requests_identity_with_liveview_off(
+    stub_script: Path,
+    tmp_path: Path,
+    absent_session_dir: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Production wiring, not a flag check: the worker's own notifier IS the
+    # dispatcher channel, so a job launched with automatic opening OFF still
+    # transports its confirmed native identity -- the only fact that can confirm
+    # the default target of an id-less on-demand live view.
+    q = JobQueue(tmp_path / "state.db")
+    read_fd, write_fd = os.pipe()
+    try:
+        monkeypatch.setattr(
+            cli_mod, "load_orchestra_config", lambda *a, **k: _FakeConfig(False)
+        )
+        job = _add(q, "r1")
+        notify = cli_mod._worker_notifier(write_fd)
+        assert notify is not None
+        harness = PiHarness(
+            {job.job_id: _plan(stub_script, tmp_path, STUB_STATE="answer")}, "b"
+        )
+        run(
+            q,
+            tmp_path / "state",
+            harness,
+            "r1",
+            global_limit=2,
+            per_session_limit=2,
+            payloads={job.job_id: ["do the work"]},
+            on_event=notify,
+        )
+        identity = [f for f in _drain_available(read_fd) if f.get("type") == "session_identity"]
+        assert identity == [
+            {
+                "type": "session_identity",
+                "run_id": "r1",
+                "job_id": job.job_id,
+                "native_session_id": NATIVE_ID,
+                "native_session_file": NATIVE_FILE,
+            }
+        ], "auto-off must not suppress the identity transport"
+        assert q.get_job(job.job_id).status == "succeeded"  # transport never gates execution
+    finally:
+        q.close()
 
 
 # --- absent-root transcript short-circuit ---

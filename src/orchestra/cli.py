@@ -289,10 +289,12 @@ def _worker_notifier(notify_fd: int | None) -> Callable[[JobEvent], None] | None
     native_session_id, native_session_file}`` frame instead, so the core session
     observer can later hand the confirmed path to the live-view opener. The
     notifier advertises ``wants_session_identity`` so the dispatcher only runs
-    the native query when this channel will actually carry the fact; it opts in
-    only when the runtime has ``liveview_enabled`` on (the confirmed native path
-    exists solely to auto-open a viewer), and stays out when the config cannot
-    be read so no per-job native query runs for a consumer that is absent.
+    the native query when this channel will actually carry the fact; a real
+    channel is always such a consumer, because the confirmed native identity
+    feeds automatic opening AND the default target of an id-less on-demand live
+    view, which ``liveview_enabled`` (automatic opening only) must never
+    suppress. The opt-in is what keeps the per-job native query off for callers
+    with no channel consumer at all, such as the inline dispatch stdout callback.
     """
     if notify_fd is None or notify_fd < 0:
         return None
@@ -303,13 +305,6 @@ def _worker_notifier(notify_fd: int | None) -> Callable[[JobEvent], None] | None
         # aborting a healthy execution over a missing wake channel.
         return None
     stream_lock = threading.Lock()
-    # Opt-in for native-session-identity transport, gated on auto live-view.
-    # Fail-closed: an unreadable config means no live-view consumer, so no
-    # per-job native query is issued.
-    try:
-        wants_identity = load_orchestra_config().runtime.liveview_enabled
-    except Exception:  # noqa: BLE001 - no live-view consumer if config is unreadable
-        wants_identity = False
 
     def notify(event: JobEvent) -> None:
         native_id = getattr(event, "native_session_id", None)
@@ -336,7 +331,9 @@ def _worker_notifier(notify_fd: int | None) -> Callable[[JobEvent], None] | None
             # A closed/broken reader never affects execution or durable record.
             return
 
-    notify.wants_session_identity = wants_identity  # type: ignore[attr-defined]
+    # A usable channel is a consumer: always request the confirmed native
+    # identity, independently of ``liveview_enabled``.
+    notify.wants_session_identity = True  # type: ignore[attr-defined]
     return notify
 
 
@@ -844,11 +841,12 @@ Session operations:
   history --session-id ID [--limit N]   The last N completed runs for the session, newest first.
   stop --session-id ID --run-id RUN     Cancel an active run owned by the session.
   roles                                 List configured roles, models, and skills (read-only).
-  liveview --session-id ID              (session runtime) open a read-only live view of
+  /orch liveview [session-id]           (session runtime) open a read-only live view of
     one Orchestra-dispatched job in the caller's cmux pane. The id is either the
     Orchestra job id from the dispatch acknowledgement/report (for example 'run:1')
     or that job's native session id; both identify the same dispatched job.
-    On-demand only, when the user explicitly asks.
+    Omitting it views the latest subagent launch confirmed for this attachment,
+    or says none has been confirmed. On-demand only, when the user explicitly asks.
   session-return --session-id ID --run-id RUN [--run-id RUN ...]
     Assembles one consolidated return across the explicitly listed completed
     runs of the session. Assembly is blocked loudly while any job of the

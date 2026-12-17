@@ -1162,11 +1162,17 @@ export default async function orchestraExtension(pi: ExtensionAPI) {
         if (!action) {
           return toolResult("orch_status requires an action.", true);
         }
-        // The action is the core operation name; the whole params object is the
-        // argument object. Core reads only the fields it uses (runId, limit) and
-        // ignores unknown arguments. No adapter-side action semantics.
+        // The action names the core operation; only the documented tool fields are
+        // forwarded, built field by field like dispatch. A model cannot smuggle an
+        // undocumented argument (notably the defaultTarget marker, which the native
+        // /orch liveview control alone sends) into a core operation. Core still
+        // owns every argument's semantics; no adapter-side action logic.
+        const args: Record<string, unknown> = {};
+        if (typed.limit !== undefined) args.limit = typed.limit;
+        if (typed.runId !== undefined) args.runId = typed.runId;
+        if (typed.sessionId !== undefined) args.sessionId = typed.sessionId;
         try {
-          const reply = await connection.request(action, typed as Record<string, unknown>);
+          const reply = await connection.request(action, args);
           return toolResult(resultText(reply));
         } catch (error) {
           return toolResult(errorText(error), true);
@@ -1279,12 +1285,13 @@ export default async function orchestraExtension(pi: ExtensionAPI) {
       }
       if (subcommand === "liveview") {
         // On-demand read-only view of one native session (user-request-only).
+        // An omitted id is forwarded rather than rejected locally: core owns the
+        // default target (the latest subagent launch confirmed for this
+        // attachment) and its own reason when this session has none. Only this
+        // native user control sends the marker, so the model-facing tool keeps
+        // requiring an explicit sessionId.
         const sessionId = rest[0];
-        if (!sessionId) {
-          emitOutput(ui, "Usage: /orch liveview <session-id>", "warning");
-          return;
-        }
-        await run("liveview", { sessionId });
+        await run("liveview", sessionId ? { sessionId } : { defaultTarget: true });
         return;
       }
       if (subcommand === "do") {

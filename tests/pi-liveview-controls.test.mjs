@@ -7,10 +7,11 @@ import { loadOrchestraExtension } from './helpers/orchestra-extension-record.mjs
 
 // Exercise the real extension's live-view surface against the REAL Orchestra 2
 // core runtime and SQLite queue: the model-callable orch_status(action='liveview',
-// sessionId=...) tool action and the /orch liveview <session-id> slash command
+// sessionId=...) tool action and the /orch liveview [session-id] slash command
 // must both forward to the core-owned live-view operation and render the core's
-// reply (or a native usage warning) readably — never a local success and never a
-// raw transport envelope. This test owns its routing inputs: the ambient cmux
+// reply readably — never a local success and never a raw transport envelope. An
+// omitted slash id forwards core's own default-target selection; the model tool
+// keeps requiring a sessionId. This test owns its routing inputs: the ambient cmux
 // caller ids and the Orchestra dispatch-child marker are cleared before anything
 // loads, so there is no caller context at start and the core truthfully reports
 // live view unavailable; that proves the request reached core and the outcome is
@@ -146,6 +147,21 @@ try {
   assert.equal(noId.isError, true, 'liveview requires a sessionId');
   assert.match(text(noId), /sessionId/i, 'the core names the missing sessionId');
 
+  // The default-target marker is the native control's, so a model that invents it
+  // must not reach core: the tool forwards only its documented fields, and the
+  // forged action is still refused as id-less instead of selecting a default.
+  const forgedBefore = host.requests('liveview').length;
+  const forged = await statusTool.execute(
+    't2b', { action: 'liveview', defaultTarget: true }, undefined, undefined, ctx1,
+  );
+  assert.equal(host.requests('liveview').length, forgedBefore + 1,
+    'a liveview action with an invented marker still reaches the core operation');
+  const forgedReq = host.requests('liveview').at(-1);
+  assert.ok(!('defaultTarget' in forgedReq.arguments),
+    `the model tool forwards no undocumented argument (got: ${JSON.stringify(forgedReq.arguments)})`);
+  assert.equal(forged.isError, true, 'an invented defaultTarget cannot activate the default target');
+  assert.match(text(forged), /sessionId/i, 'the forged action is still refused for a missing sessionId');
+
   // --- 3: /orch liveview <id> renders the core reply readably ---------------
   entries.length = 0;
   const slashBefore = host.requests('liveview').length;
@@ -161,15 +177,35 @@ try {
   assert.ok(slashOut.includes(resText.trim()),
     `/orch liveview renders the core's own resolution failure (got: ${slashOut})`);
 
-  // --- 4: /orch liveview with no id warns on the native path, never reaches core
-  const warnNotes = [];
-  const guardedBefore = host.requests('liveview').length;
-  await command.handler('liveview', makeContext('C1', { notes: warnNotes }));
-  assert.ok(
-    warnNotes.some((n) => /Usage: \/orch liveview/i.test(n)),
-    `/orch liveview with no id shows usage guidance (got: ${JSON.stringify(warnNotes)})`,
-  );
-  assert.equal(host.requests('liveview').length, guardedBefore, '/orch liveview with no id never reaches the core');
+  // --- 4: bare /orch liveview forwards core's default-target selection -------
+  // An omitted id is a core-owned default, never an adapter-side rejection: the
+  // slash command forwards an id-less default-target request and renders the
+  // REAL core's own outcome. This attachment has no confirmed native subagent
+  // session, so core answers with that concrete reason — never a claim that
+  // nothing ran — plus the explicit-id alternative: core-owned text, never
+  // adapter wording, and it is reached even with no cmux caller context because
+  // nothing is confirmed for this attachment.
+  entries.length = 0;
+  const defaultBefore = host.requests('liveview').length;
+  await command.handler('liveview', ctx1);
+  const defaultReqs = host.requests('liveview');
+  assert.equal(defaultReqs.length, defaultBefore + 1,
+    '/orch liveview with no id reaches the core operation instead of a native rejection');
+  const defaultReq = defaultReqs.at(-1);
+  assert.equal(defaultReq.arguments.defaultTarget, true,
+    'an omitted id is forwarded as the core default-target selection');
+  assert.equal(defaultReq.arguments.sessionId, undefined,
+    'an omitted id is forwarded without inventing a sessionId');
+  const defaultOut = outputs();
+  assert.ok(defaultOut.length > 0 && !defaultOut.trimStart().startsWith('{'),
+    `/orch liveview with no id renders readable core text, not a raw envelope (got: ${defaultOut})`);
+  assert.match(defaultOut, /has been confirmed/i,
+    'the rendered reason is core-owned: no native subagent session is confirmed for this attachment');
+  assert.match(defaultOut, /session id/i,
+    'the rendered reason carries the actionable alternative of an explicit id');
+  // The model-facing path is unchanged: an orch_status liveview action with no
+  // sessionId is still refused (section 2), because only this native control
+  // sends the default-target marker.
 
   // --- 5: the slash command advertises liveview for first-token completion ---
   const completions = command.getArgumentCompletions('live');

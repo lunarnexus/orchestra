@@ -434,6 +434,15 @@ class SessionRuntime:
         self._liveview_lock = threading.Lock()
         self._liveview_warned = False
         self._liveview_native: dict[str, str] = {}
+        # The latest subagent launch CONFIRMED for this attachment: the job id of
+        # the most recent trusted identity frame for a job this session owns.
+        # It is the default target of an id-less on-demand request (a native user
+        # control's omission), recorded independently of whether any viewer
+        # opened and never cleared, so it stays eligible after that subagent
+        # completes. In-memory and attachment-scoped: no queue row, no durable
+        # state, and no other attachment's launches.
+        self._liveview_launch: str | None = None
+
         # Transient per-run task display names, captured at dispatch from the
         # caller-supplied taskLabel (preserved whole) or a shortened assignment
         # goal. Keyed by run id so a run's builder and automatic verifier share
@@ -896,7 +905,10 @@ class SessionRuntime:
         path are native runtime facts (from the harness's own ``get_state``),
         never prompt text. A frame for an unknown, foreign, or already-terminal
         job opens nothing: ownership and liveness come from the authoritative
-        queue, and an unavailable/auto-disabled view opens nothing. After a
+        queue, and an unavailable/auto-disabled view opens nothing. Every frame
+        that does prove an owned launch also records its job as this attachment's
+        latest confirmed launch -- the default target of an id-less on-demand
+        request -- whether or not a viewer opens here. After a
         successful open the mapping lets a later authoritative terminal
         transition autoclose exactly this viewer; a job that went terminal in the
         race window is closed/retained immediately.
@@ -906,15 +918,21 @@ class SessionRuntime:
         with self._liveview_lock:
             if self._closed:
                 return
-            view = self._ensure_liveview()
-            if view is None or not view.automatic_open_enabled:
-                return  # no cmux caller context, or auto opening disabled (on-demand still works)
             try:
                 job = self._queue.get_job(job_id)
             except Exception:  # noqa: BLE001 - unknown/foreign job cannot open a tab
                 return
             if job.parent_session != self._parent_session or job.run_id != run_id:
                 return  # foreign: not this session's owned job
+            # Ownership comes from the authoritative queue and the native id comes
+            # from the job's own runtime, so this attachment saw a subagent launch.
+            # Recorded BEFORE the automatic-opening gates: auto-off, no caller
+            # context, an unavailable view, or a failed open never loses it, and it
+            # is never cleared here, so it outlives the job's own completion.
+            self._liveview_launch = job_id
+            view = self._ensure_liveview()
+            if view is None or not view.automatic_open_enabled:
+                return  # no cmux caller context, or auto opening disabled (on-demand still works)
             if job.is_terminal:
                 return  # identity-after-terminal race: nothing live to follow
             available, detail = view.availability()
@@ -1216,6 +1234,17 @@ class SessionRuntime:
         on-demand source that is not readable fails fast rather than opening an
         empty viewer.
 
+        An omitted id is a native user control's default request: only that
+        control sets ``defaultTarget``, and core then targets this attachment's
+        latest confirmed subagent launch -- tracked from the trusted identity
+        frames, so it needs no automatic opening and stays eligible after that
+        subagent completed. When this attachment has none, the request reports
+        exactly what is missing -- no native subagent session confirmed for this
+        attachment, never an assertion that nothing launched -- instead of
+        guessing a target or opening an empty viewer. An id-less request without
+        the marker -- the shape the agent-facing tool sends -- keeps requiring an
+        explicit ``sessionId``, and an explicit id always resolves as above.
+
         A viewer opened for a known Orchestra job is enrolled in the core's
         authoritative completion observation so it shows the same terminal-status
         footer as an automatic viewer, but it is never autoclosed: a manual viewer
@@ -1223,7 +1252,27 @@ class SessionRuntime:
         """
         session_id = arguments.get("sessionId")
         if not isinstance(session_id, str) or not session_id.strip():
-            raise ValueError("liveview requires a sessionId")
+            # The core-owned default applies only to a native control's omission
+            # (a strict boolean marker; the model tool never sends one, so an
+            # id-less tool call keeps its required-sessionId error). The recorded
+            # job id then resolves through the same single job -> native mapping as
+            # an explicit id, so ownership, dedupe, and the footer are unchanged.
+            if arguments.get("defaultTarget") is not True:
+                raise ValueError("liveview requires a sessionId")
+            with self._liveview_lock:
+                default_job = self._liveview_launch
+            if default_job is None:
+                # Only this attachment's own identity frames can confirm a
+                # launch, so the reason names the missing confirmation rather
+                # than claiming nothing ran (a launch whose native report failed
+                # is indistinguishable from none here).
+                raise ValueError(
+                    "no Orchestra subagent session has been confirmed for this "
+                    "attachment yet, so there is nothing to view; pass the job id "
+                    "from the dispatch acknowledgement/report or that job's native "
+                    "session id"
+                )
+            session_id = default_job
         # A job id resolves to its subagent's native session and a native id
         # resolves to its owning job, both through the harness mapping. Runs
         # before the view lock: it only reads authoritative queue/config state,
