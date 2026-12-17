@@ -867,12 +867,17 @@ export default async function orchestraExtension(pi: ExtensionAPI) {
   // aborts activation with the real cause; no incomplete/fallback tools register.
   const toolInfo = await loadToolInfo();
 
-  // Transport + native handles ONLY (no Orchestra lifecycle state). Each
-  // connection is bound at creation to its own native owner context; there is
-  // no mutable "current native" a stale session context could overwrite, so a
-  // replaced session's callbacks and tool contexts can never control or be
-  // delivered through the live connection.
+  // Transport + native handles ONLY, plus the narrow session-bound confirmed-
+  // off fact below. Each connection is bound at creation to its own native
+  // owner context; there is no mutable "current native" a stale session
+  // context could overwrite, so a replaced session's callbacks and tool
+  // contexts can never control or be delivered through the live connection.
   let conn: CoreSessionConnection | null = null;
+  /** Native session id whose intentional /orch off completed (core shutdown
+   * confirmed and process exit verified). Answers only that session's /orch
+   * status while no connection is live; cleared by new core attachment or a
+   * native lifecycle transition. Not a cached core mode. */
+  let offParentSession: string | null = null;
 
   function setToolsActive(enabled: boolean): void {
     const active = pi.getActiveTools();
@@ -907,18 +912,30 @@ export default async function orchestraExtension(pi: ExtensionAPI) {
     return message || "orchestra command failed.";
   }
 
+  /** The normalized native session id for `ctx`, or null when unavailable. */
+  function contextParentSession(ctx: unknown): string | null {
+    const manager = (ctx as { sessionManager?: { getSessionId?: unknown } } | null | undefined)?.sessionManager;
+    if (!manager || typeof manager.getSessionId !== "function") return null;
+    try {
+      return normalizePiSessionId(String((manager.getSessionId as () => unknown)()));
+    } catch {
+      return null;
+    }
+  }
+
   /** True only when `ctx` is the native session that owns `connection` (its
    * runtime session id matches the identity captured at that connection's
    * session_start). A tool/command context from a stale or foreign native
    * session can therefore never issue work through the live connection. */
   function ownsConnection(ctx: unknown, connection: CoreSessionConnection): boolean {
-    const manager = (ctx as { sessionManager?: { getSessionId?: unknown } } | null | undefined)?.sessionManager;
-    if (!manager || typeof manager.getSessionId !== "function") return false;
-    try {
-      return normalizePiSessionId(String((manager.getSessionId as () => unknown)())) === connection.parentSession;
-    } catch {
-      return false;
-    }
+    return contextParentSession(ctx) === connection.parentSession;
+  }
+
+  /** True only when `ctx` is the native session whose /orch off completed and
+   * no core connection is live: status answers the confirmed off fact locally,
+   * without spawning or querying core. */
+  function ownsConfirmedOff(ctx: unknown): boolean {
+    return conn === null && offParentSession !== null && contextParentSession(ctx) === offParentSession;
   }
 
   /** The mode field must be exactly "on" or "off"; anything else is a protocol
@@ -979,6 +996,7 @@ export default async function orchestraExtension(pi: ExtensionAPI) {
       conn.close();
       conn = null;
     }
+    offParentSession = null;
   }
 
   /** True while one /orch off|on lifecycle control flow is in flight, so a
@@ -1008,6 +1026,7 @@ export default async function orchestraExtension(pi: ExtensionAPI) {
       return;
     }
     setToolsActive(false);
+    offParentSession = null;
     try {
       const reply = await connection.request("shutdown", {}).finally(async () => {
         if (conn === connection) conn = null;
@@ -1017,6 +1036,7 @@ export default async function orchestraExtension(pi: ExtensionAPI) {
       if ((reply.result as { mode?: unknown } | undefined)?.mode !== "off") {
         throw new CoreCommandError('shutdown returned a malformed mode (expected "off").');
       }
+      offParentSession = connection.parentSession;
       emit(resultText(reply));
     } catch (error) {
       emitOutput(ui, errorText(error), "error");
@@ -1055,6 +1075,7 @@ export default async function orchestraExtension(pi: ExtensionAPI) {
       const mode = (reply.result as { mode?: unknown } | undefined)?.mode;
       // Core owns the mode; only a confirmed "on" re-enables the tools.
       setToolsActive(modeEnabled(mode, "on"));
+      offParentSession = null;
       emit(resultText(reply));
     } catch (error) {
       emit(errorText(error));
@@ -1201,6 +1222,11 @@ export default async function orchestraExtension(pi: ExtensionAPI) {
         } finally {
           controlInFlight = false;
         }
+        return;
+      }
+
+      if (subcommand === "status" && ownsConfirmedOff(ctx)) {
+        emit("Orchestra: off");
         return;
       }
 
@@ -1451,8 +1477,16 @@ export default async function orchestraExtension(pi: ExtensionAPI) {
   // A switch retires the old session's pending receipt: the delivery belongs
   // to the session it was armed in, and the new session_start attaches a fresh
   // connection whose receipts stand alone.
-  pi.on("session_before_switch", () => { conn?.retirePendingDelivery(); forward("session_switch"); });
-  pi.on("session_before_fork", () => { conn?.retirePendingDelivery(); forward("session_switch"); });
+  pi.on("session_before_switch", () => {
+    offParentSession = null;
+    conn?.retirePendingDelivery();
+    forward("session_switch");
+  });
+  pi.on("session_before_fork", () => {
+    offParentSession = null;
+    conn?.retirePendingDelivery();
+    forward("session_switch");
+  });
 
   pi.on("session_shutdown", (_event, ctx) => {
     const owner = ctx as unknown as UiCtx;

@@ -95,6 +95,22 @@ try {
     assert.ok(!alive(attachedPid), 'the attached core process has exited');
     assert.match(outputs(), /session shut down/, 'the core text is the success claim');
     assert.equal(widgets.at(-1)?.content, undefined, 'the footer widget is hidden after off');
+
+    // --- 1b: /orch status reports the confirmed off locally, without core.
+    entries.length = 0;
+    const opensAfterOff = sessionOpens().length;
+    const requestsAfterOff = stub.requests().length;
+    await run('status', ctx);
+    assert.equal(outputs().trim(), 'Orchestra: off', 'status after a successful off reports Orchestra off');
+    assert.equal(sessionOpens().length, opensAfterOff, 'status after off starts no new core');
+    assert.equal(stub.requests().length, requestsAfterOff, 'status after off queries no core');
+
+    const { ctx: foreignCtx, notes: foreignNotes } = ctxFor('off-foreign-status');
+    await run('status', foreignCtx);
+    assert.ok(foreignNotes().includes('not connected'), 'a foreign session does not inherit this session off status');
+    assert.ok(!foreignNotes().includes('Orchestra: off'), 'a foreign session is not told it is off');
+    assert.equal(sessionOpens().length, opensAfterOff, 'foreign status starts no new core');
+    assert.equal(stub.requests().length, requestsAfterOff, 'foreign status queries no core');
   }
 
   // --- 2: a cleanup error doesn't lock out /orch on.
@@ -120,11 +136,72 @@ try {
     assert.ok(sessionExits().some((f) => f.pid === attachedPid));
     assert.ok(!alive(attachedPid), 'the core is closed even if cleanup reports an error');
 
+    const notesBeforeStatus = notes().length;
+    const opensBeforeStatus = sessionOpens().length;
+    const requestsBeforeStatus = stub.requests().length;
+    await run('status', ctx);
+    const failedOffStatus = notes().slice(notesBeforeStatus);
+    assert.ok(failedOffStatus.includes('not connected'), 'status after a failed off reports not connected');
+    assert.ok(!failedOffStatus.includes('Orchestra: off'), 'a failed off is never reported as off');
+    assert.equal(sessionOpens().length, opensBeforeStatus, 'status after a failed off starts no core');
+    assert.equal(stub.requests().length, requestsBeforeStatus, 'status after a failed off queries no core');
+
     await run('on', ctx);
     assert.equal(sessionOpens().length, 2, 'on attaches a fresh core without a reload');
     assert.notEqual(sessionOpens()[1].pid, attachedPid);
     assert.ok(active.includes('orch_dispatch') && active.includes('orch_status'));
     assert.match(outputs(), /Orchestra: on/);
+  }
+
+  // --- 2b: unexpected disconnect is reported as not connected, never off.
+  {
+    stub.reset();
+    entries.length = 0;
+    stub.setScenario({ 'initial-mode': { result: { mode: 'on', text: 'Orchestra: on' } } });
+    const { ctx, notes } = ctxFor('unexpected-disconnect');
+    await hooks.get('session_start')({}, ctx);
+    const attachedPid = sessionOpens().at(-1).pid;
+    process.kill(attachedPid, 'SIGKILL');
+    for (let i = 0; i < 100 && alive(attachedPid); i += 1) {
+      await new Promise((r) => setTimeout(r, 10));
+    }
+    await new Promise((r) => setTimeout(r, 50));
+    const opensBeforeStatus = sessionOpens().length;
+    const requestsBeforeStatus = stub.requests().length;
+    await run('status', ctx);
+    assert.ok(notes().includes('not connected'), 'an unexpected disconnect reports not connected');
+    assert.ok(!notes().includes('Orchestra: off'), 'an unexpected disconnect is never reported as off');
+    assert.equal(sessionOpens().length, opensBeforeStatus, 'status after a disconnect starts no core');
+    assert.equal(stub.requests().length, requestsBeforeStatus, 'status after a disconnect queries no core');
+  }
+
+  // --- 2c: the off fact is session-bound and cleared by a new native session.
+  {
+    stub.reset();
+    entries.length = 0;
+    stub.setScenario({
+      'initial-mode': { result: { mode: 'on', text: 'Orchestra: on' } },
+      shutdown: { result: SHUTDOWN_OK },
+      status: { result: { text: 'fresh session status\n' } },
+    });
+    const { ctx: offCtx, notes: offNotes } = ctxFor('off-before-switch');
+    await hooks.get('session_start')({}, offCtx);
+    await run('off', offCtx);
+    const opensAfterOff = sessionOpens().length;
+
+    const { ctx: nextCtx } = ctxFor('after-switch');
+    await hooks.get('session_start')({}, nextCtx);
+    assert.equal(sessionOpens().length, opensAfterOff + 1, 'new native session starts its own core');
+
+    await run('status', offCtx);
+    assert.ok(offNotes().includes('not connected'), 'the stale context is not told it is off');
+    assert.ok(!offNotes().includes('Orchestra: off'), 'the stale context does not inherit off status');
+
+    entries.length = 0;
+    await run('status', nextCtx);
+    assert.match(outputs(), /fresh session status/, 'the new session status queries its live core');
+    assert.ok(!/Orchestra: off/.test(outputs()), 'the new session does not inherit old off status');
+    assert.equal(sessionOpens().length, opensAfterOff + 1, 'status uses the attached core');
   }
 
   // --- 3: /orch on after a successful off — reconnect through the attach setup.
@@ -135,6 +212,7 @@ try {
       'initial-mode': { result: { mode: 'on', text: 'Orchestra: on' } },
       shutdown: { result: SHUTDOWN_OK },
       mode: { result: MODE_ON },
+      status: { result: { text: 'fresh core status\n' } },
     });
     const { ctx } = ctxFor('on-reconnect');
     await hooks.get('session_start')({}, ctx);
@@ -156,6 +234,12 @@ try {
     assert.ok(active.includes('orch_dispatch') && active.includes('orch_status'),
       'both tools are active again after the confirmed mode');
     assert.match(outputs(), /Orchestra: on/);
+
+    entries.length = 0;
+    await run('status', ctx);
+    assert.match(outputs(), /fresh core status/, 'status after reconnect queries the fresh core');
+    assert.ok(!/Orchestra: off/.test(outputs()), 'status after reconnect does not reuse the old off answer');
+    assert.equal(sessionOpens().length, 2, 'status after reconnect starts no third core');
   }
 
   // --- 3b: /orch on reconnect failure — tools stay off, real cause surfaced.
