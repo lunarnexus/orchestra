@@ -18,3 +18,4 @@ logs/
 .env.*
 !.env.example
 /docs/research/
+/uv.lock
