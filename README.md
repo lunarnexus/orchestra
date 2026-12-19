@@ -72,6 +72,7 @@ Requires Python 3.11+ and [Pi](https://pi.dev) with a configured model provider.
    /orch do
    /orch history
    /orch off
+   ```
 
 4. If you encountered any issues, check:
   agent-catalog.yaml for agent or role configuration
