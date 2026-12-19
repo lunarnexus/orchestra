@@ -17,6 +17,7 @@ import os
 import shutil
 import subprocess
 import sys
+import types
 from pathlib import Path
 from typing import Any
 
@@ -176,19 +177,226 @@ def test_unprepared_checkout_environment_fails_with_an_install_error(
     assert not (hermes_home / "plugins").exists()
 
 
-def test_handler_reports_the_install_and_the_activation_command(
-    scratch_checkout: Path, hermes_home: Path, capsys: pytest.CaptureFixture[str]
+def enable_spy(
+    monkeypatch: pytest.MonkeyPatch, returncode: int = 0, stdout: str = "", stderr: str = ""
+) -> list[list[str]]:
+    """Replace the installer's ``subprocess`` with a recorded success/verdict."""
+    calls: list[list[str]] = []
+
+    def fake_run(command, **kwargs):
+        assert kwargs.get("capture_output") is True and kwargs.get("text") is True
+        calls.append(list(command))
+        return types.SimpleNamespace(returncode=returncode, stdout=stdout, stderr=stderr)
+
+    monkeypatch.setattr(install, "subprocess", types.SimpleNamespace(run=fake_run))
+    return calls
+
+
+def test_handler_enables_the_plugin_through_hermes_itself(
+    scratch_checkout: Path,
+    hermes_home: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
 ) -> None:
+    calls = enable_spy(monkeypatch, stdout="\u2713 Plugin orchestra-hermes enabled.\n")
+
     target = install.install_host(parse(["-p", "work"]))
+
     assert target == hermes_home / "profiles" / "work" / "plugins" / "orchestra-hermes"
+    assert calls[0] == ["hermes", "-p", "work", "plugins", "enable", "orchestra-hermes"]
     out = capsys.readouterr().out
     assert f"Installed Orchestra Hermes host plugin at {target}" in out
-    assert "hermes -p work plugins enable orchestra-hermes" in out
+    assert "\u2713 Plugin orchestra-hermes enabled." in out
+    assert "Start a new Hermes session to load the plugin." in out
+    # The scoped profile's fresh config carries the gateway-injection grant.
+    assert install.hermes_config_path("work").read_text(encoding="utf-8") == (
+        "plugins:\n  entries:\n    orchestra-hermes:\n"
+        "      allow_gateway_injection: true\n"
+    )
 
-    default_target = install.install_host(parse([]))
+    install.install_host(parse([]))
+    assert calls[1] == ["hermes", "plugins", "enable", "orchestra-hermes"]
+    assert (hermes_home / "config.yaml").is_file()
+
+
+def test_handler_fails_loudly_when_hermes_refuses_to_enable(
+    scratch_checkout: Path,
+    hermes_home: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # An installed-but-inert bundle is the failure this handler exists to
+    # prevent, so Hermes' own refusal (with its own words) fails the command;
+    # the copied files stay for a retry.
+    enable_spy(monkeypatch, returncode=1, stderr="No plugin named 'orchestra-hermes'.")
+
+    with pytest.raises(install.InstallError, match="enabling it failed") as raised:
+        install.install_host(parse([]))
+
+    assert "No plugin named 'orchestra-hermes'." in str(raised.value)
+    assert (hermes_home / "plugins" / "orchestra-hermes" / "plugin.yaml").is_file()
+
+
+def test_handler_reports_the_manual_command_when_hermes_is_absent(
+    scratch_checkout: Path,
+    hermes_home: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def missing(command, **kwargs):
+        raise FileNotFoundError(command)
+
+    monkeypatch.setattr(install, "subprocess", types.SimpleNamespace(run=missing))
+
+    with pytest.raises(install.InstallError, match="command was not found") as raised:
+        install.install_host(parse(["-p", "work"]))
+
+    assert "hermes -p work plugins enable orchestra-hermes" in str(raised.value)
+    assert (hermes_home / "profiles" / "work" / "plugins" / "orchestra-hermes").is_dir()
+
+
+def test_handler_reports_a_manual_grant_edit_without_failing_the_install(
+    scratch_checkout: Path,
+    hermes_home: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    # A config shape this edit cannot prove safe leaves the file untouched;
+    # install and activation have already succeeded, so this is guidance.
+    hermes_home.mkdir()
+    (hermes_home / "config.yaml").write_text("plugins: {}\n", encoding="utf-8")
+    enable_spy(monkeypatch)
+
+    target = install.install_host(parse([]))
+
+    assert target.is_dir()
     out = capsys.readouterr().out
-    assert f"Installed Orchestra Hermes host plugin at {default_target}" in out
-    assert "hermes plugins enable orchestra-hermes" in out
+    assert "could not add the gateway-injection grant" in out
+    assert "allow_gateway_injection: true" in out
+    assert (hermes_home / "config.yaml").read_text(encoding="utf-8") == "plugins: {}\n"
+
+
+GRANT_CONFIGS = {
+    "fiona-like": (
+        "# Hermes configuration\n"
+        "model:\n"
+        '  default: "LOADED"\n'
+        "plugins:\n"
+        "  # Installation timeouts\n"
+        "  clone_timeout_seconds: 300\n"
+        "  enabled:\n"
+        "    - codex-search\n"
+        "    - hindsight\n"
+        "  disabled:\n"
+        "    - agent-importers\n"
+        "agent:\n"
+        "  max_turns: 100\n"
+    ),
+    "entries-other-plugin": (
+        "plugins:\n"
+        "  enabled:\n"
+        "    - orchestra-hermes\n"
+        "  entries:\n"
+        "    hindsight:\n"
+        "      some_setting: true\n"
+    ),
+    "role-without-grant": (
+        "plugins:\n"
+        "  entries:\n"
+        "    orchestra-hermes:\n"
+        "      allow_tool_override: false\n"
+    ),
+    "grant-false": (
+        "plugins:\n"
+        "  entries:\n"
+        "    orchestra-hermes:\n"
+        "      allow_gateway_injection: false  # denied by hand\n"
+    ),
+}
+
+
+@pytest.mark.parametrize("shape", sorted(GRANT_CONFIGS))
+def test_grant_edit_adds_the_line_and_keeps_every_other_line(
+    tmp_path: Path, shape: str
+) -> None:
+    import yaml
+
+    home = tmp_path / "hermes-home"
+    home.mkdir()
+    text = GRANT_CONFIGS[shape]
+    (home / "config.yaml").write_text(text, encoding="utf-8")
+
+    assert install.ensure_gateway_injection_grant(home=home) == "granted"
+
+    written = (home / "config.yaml").read_text(encoding="utf-8")
+    parsed = yaml.safe_load(written)
+    assert parsed["plugins"]["entries"]["orchestra-hermes"]["allow_gateway_injection"] is True
+    if shape == "grant-false":
+        assert "# denied by hand" in written
+        assert written.count(install.GRANT_KEY) == 1
+    # Every original line survives, in order; only insertions (and the one
+    # false->true flip) are permitted.
+    assert install._inserts_only(text, written)
+    # Settings that existed before are unchanged under the same parse.
+    before = yaml.safe_load(text)
+    for key, value in before.items():
+        if key != "plugins":
+            assert parsed[key] == value
+    if isinstance(before.get("plugins"), dict):
+        for key, value in before["plugins"].items():
+            if key != "entries":
+                assert parsed["plugins"][key] == value
+
+
+def test_grant_edit_is_already_true_and_writes_nothing(tmp_path: Path) -> None:
+    home = tmp_path / "hermes-home"
+    home.mkdir()
+    text = (
+        "plugins:\n  entries:\n    orchestra-hermes:\n"
+        "      allow_gateway_injection: true\n"
+    )
+    (home / "config.yaml").write_text(text, encoding="utf-8")
+
+    assert install.ensure_gateway_injection_grant(home=home) == "already"
+    assert (home / "config.yaml").read_text(encoding="utf-8") == text
+
+
+@pytest.mark.parametrize(
+    ("text", "label"),
+    [
+        ("plugins: {}\n", "inline plugins mapping"),
+        ("plugins:\n  entries: {}\n", "inline entries mapping"),
+        ("plugins:\n  entries:\n    orchestra-hermes: false\n", "scalar role value"),
+        ("plugins:\n\tenabled: []\n", "tab-indented file"),
+        ("plugins:\n  entries:\n    - one\n", "sequence entries"),
+        ("plugins:\n  enabled [\n", "unparseable yaml"),
+        ("just a scalar\n", "non-mapping config"),
+    ],
+)
+def test_grant_edit_fails_closed_untouched(tmp_path: Path, text: str, label: str) -> None:
+    home = tmp_path / "hermes-home"
+    home.mkdir()
+    (home / "config.yaml").write_text(text, encoding="utf-8")
+
+    assert install.ensure_gateway_injection_grant(home=home) == "manual", label
+    assert (home / "config.yaml").read_text(encoding="utf-8") == text
+
+
+def test_grant_edit_creates_a_config_in_an_existing_home(tmp_path: Path) -> None:
+    import yaml
+
+    home = tmp_path / "hermes-home"
+    (home / "plugins").mkdir(parents=True)
+
+    assert install.ensure_gateway_injection_grant(home=home) == "granted"
+
+    parsed = yaml.safe_load((home / "config.yaml").read_text(encoding="utf-8"))
+    assert parsed["plugins"]["entries"]["orchestra-hermes"]["allow_gateway_injection"] is True
+
+
+def test_grant_edit_leaves_a_missing_profile_home_alone(tmp_path: Path) -> None:
+    assert (
+        install.ensure_gateway_injection_grant(home=tmp_path / "absent-home") == "manual"
+    )
+    assert not (tmp_path / "absent-home").exists()
 
 
 def test_the_shipped_bundle_installs_from_the_real_checkout(hermes_home: Path) -> None:
