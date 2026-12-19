@@ -14,7 +14,8 @@ actually admitted:
   delivers through Hermes ``ctx.inject_message`` keyed
   on the delivery route the gateway bound around this hook delivery (read
   inside the hook via ``gateway.session_context.bound_session_key()``) — the
-  stable routing key the host's injector admits, not the CLI session id —
+  stable routing key the host's injector admits, not the native terminal
+  session id —
   while the hook's ``session_id`` stays the bridge's scope label and the
   history read's session id. The core it launches also runs as the Hermes
   profile the bound session belongs to (the session's profile name, resolved
@@ -27,7 +28,7 @@ actually admitted:
   real cause goes to the log and the hook returns, so a broken install never
   raises into the host's hook dispatch.
 * ``on_session_finalize`` — close that session's bridge. This is the
-  supported session-teardown event (CLI/TUI teardown, gateway reset and
+  supported session-teardown event (terminal/TUI teardown, gateway reset and
   shutdown). ``on_session_end`` is NOT the shutdown event: it fires at every
   turn finalization, and closing there would detach the session between turns.
 * ``pre_llm_call`` — the native message observer. Hermes fires it per turn
@@ -354,9 +355,9 @@ _SUBCOMMAND_OPERATIONS = {"do": "dispatch", "on": "mode", "off": "mode"}
 _TOOL_NAMES = {"dispatch": "orch_dispatch", "status": "orch_status"}
 
 # The core's optional dispatch fields the native dispatch command exposes as
-# options. The option names are the repository's existing ones (the core CLI's
-# dispatch options); the payload keys are the ones the core's dispatch
-# operation reads.
+# options. The option names are the repository's existing ones (the core
+# command entry's dispatch options); the payload keys are the ones the core's
+# dispatch operation reads.
 _DISPATCH_OPTIONS = {"--role": "role", "--task-label": "taskLabel"}
 
 

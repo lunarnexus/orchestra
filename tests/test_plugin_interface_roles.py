@@ -8,7 +8,7 @@ from pathlib import Path
 
 import pytest
 
-from orchestra import cli
+from orchestra import plugin_interface
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 
@@ -65,7 +65,7 @@ def test_roles_lists_catalog_read_only(tmp_path: Path, monkeypatch: pytest.Monke
     monkeypatch.setenv("ORCHESTRA_CONFIG", str(directory))
     catalog_before = (directory / "agent-catalog.yaml").read_text(encoding="utf-8")
 
-    assert cli.main(["roles"]) == 0
+    assert plugin_interface.main(["roles"]) == 0
 
     payload = json.loads(capsys.readouterr().out)
     assert payload["default_role"] == "builder"

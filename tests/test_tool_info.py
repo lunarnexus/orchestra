@@ -16,7 +16,7 @@ from typing import Any
 
 import pytest
 
-from orchestra import cli
+from orchestra import plugin_interface
 from orchestra.config import load_orchestra_config
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -62,7 +62,7 @@ def test_tool_info_returns_valid_json_with_required_keys(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
     monkeypatch.setenv("ORCHESTRA_CONFIG", str(_config_dir(tmp_path)))
-    assert cli.main(["tool-info"]) == 0
+    assert plugin_interface.main(["tool-info"]) == 0
     info: dict[str, Any] = json.loads(capsys.readouterr().out)
 
     # Top-level keys
@@ -85,7 +85,7 @@ def test_tool_info_returns_valid_json_with_required_keys(
     assert set(info["command"].keys()) == {"description", "subcommands"}
 
     # the public /orch subcommands are centralized in core for native autocomplete
-    assert sorted(info["command"]["subcommands"]) == sorted(cli.ORCH_SUBCOMMANDS)
+    assert sorted(info["command"]["subcommands"]) == sorted(plugin_interface.ORCH_SUBCOMMANDS)
     assert set(info["command"]["subcommands"]) >= {
         "help",
         "on",
@@ -108,7 +108,7 @@ def test_tool_info_all_text_fields_non_empty(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
     monkeypatch.setenv("ORCHESTRA_CONFIG", str(_config_dir(tmp_path)))
-    assert cli.main(["tool-info"]) == 0
+    assert plugin_interface.main(["tool-info"]) == 0
     info: dict[str, Any] = json.loads(capsys.readouterr().out)
 
     text_fields = [
@@ -142,7 +142,7 @@ def test_tool_info_status_description_requires_explicit_request(
     editable default wording may be reworded without breaking the contract.
     """
     monkeypatch.setenv("ORCHESTRA_CONFIG", str(_config_dir(tmp_path)))
-    assert cli.main(["tool-info"]) == 0
+    assert plugin_interface.main(["tool-info"]) == 0
     info: dict[str, Any] = json.loads(capsys.readouterr().out)
     desc = info["status"]["description"].lower()
     assert "explicit" in desc, "tip must gate on an explicit user request"
@@ -163,7 +163,7 @@ def test_tool_info_liveview_target_guides_to_job_id_not_parent(
     the editable wording free to reword without breaking the contract.
     """
     monkeypatch.setenv("ORCHESTRA_CONFIG", str(_config_dir(tmp_path)))
-    assert cli.main(["tool-info"]) == 0
+    assert plugin_interface.main(["tool-info"]) == 0
     info: dict[str, Any] = json.loads(capsys.readouterr().out)
     status_desc = info["status"]["description"].lower()
     session_param = info["status"]["params"]["sessionId"].lower()
@@ -190,7 +190,7 @@ def test_tool_info_dispatch_description_contains_delegation_guidance(
         "return_hint_cancelled_by_request: cancelled\n"
     )
     monkeypatch.setenv("ORCHESTRA_CONFIG", str(_config_dir(tmp_path, prompts_yaml=prompts)))
-    assert cli.main(["tool-info"]) == 0
+    assert plugin_interface.main(["tool-info"]) == 0
     info: dict[str, Any] = json.loads(capsys.readouterr().out)
     assert marker in info["dispatch"]["description"]
 
@@ -211,7 +211,7 @@ def test_tool_info_role_description_lists_callable_roles_and_default(
         encoding="utf-8",
     )
     monkeypatch.setenv("ORCHESTRA_CONFIG", str(config_dir))
-    assert cli.main(["tool-info"]) == 0
+    assert plugin_interface.main(["tool-info"]) == 0
     description = json.loads(capsys.readouterr().out)["dispatch"]["params"]["role"]
     assert "local_builder" in description
     assert "default" in description
@@ -223,7 +223,7 @@ def test_tool_info_no_forbidden_fields(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
     monkeypatch.setenv("ORCHESTRA_CONFIG", str(_config_dir(tmp_path)))
-    assert cli.main(["tool-info"]) == 0
+    assert plugin_interface.main(["tool-info"]) == 0
     raw = capsys.readouterr().out
     info: dict[str, Any] = json.loads(raw)
     forbidden = {"defaultRole", "historyDefault", "errorMaps", "default_role", "history_default"}
@@ -244,7 +244,7 @@ def _load(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Any:
 def test_projection_available_advertises_liveview_action_and_target_help(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    info = cli.project_tool_metadata(_load(tmp_path, monkeypatch), liveview_available=True)
+    info = plugin_interface.project_tool_metadata(_load(tmp_path, monkeypatch), liveview_available=True)
     assert "liveview" in info["actions"]
     assert "sessionId" in info["status"]["params"]
     assert "live view" in info["status"]["description"].lower()
@@ -253,14 +253,14 @@ def test_projection_available_advertises_liveview_action_and_target_help(
 def test_projection_unavailable_hides_only_liveview_from_agent_surface(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    info = cli.project_tool_metadata(_load(tmp_path, monkeypatch), liveview_available=False)
+    info = plugin_interface.project_tool_metadata(_load(tmp_path, monkeypatch), liveview_available=False)
     # The live-view action disappears from the agent-facing enum and its help text.
     assert "liveview" not in info["actions"]
     assert "sessionId" not in info["status"]["params"]
     assert "live view" not in info["status"]["description"].lower()
     assert "liveview" not in info["status"]["description"].lower()
     # No other management action is removed: every non-liveview action remains.
-    assert sorted(info["actions"]) == sorted(cli.MANAGEMENT_HANDLERS)
+    assert sorted(info["actions"]) == sorted(plugin_interface.MANAGEMENT_HANDLERS)
     # The manual /orch surface and core operation are untouched: the slash
     # subcommand list still advertises liveview for the user-facing command.
     assert "liveview" in info["command"]["subcommands"]
@@ -270,7 +270,7 @@ def test_projection_unavailable_keeps_management_help(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     # Hiding liveview must not strip the general orch_status usage guidance.
-    info = cli.project_tool_metadata(_load(tmp_path, monkeypatch), liveview_available=False)
+    info = plugin_interface.project_tool_metadata(_load(tmp_path, monkeypatch), liveview_available=False)
     desc = info["status"]["description"].lower()
     assert "explicit" in desc and "poll" in desc and "automatic" in desc
     # The remaining management parameter help stays present.
@@ -281,8 +281,8 @@ def test_projection_dispatch_unchanged_by_capability(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     config = _load(tmp_path, monkeypatch)
-    on = cli.project_tool_metadata(config, liveview_available=True)
-    off = cli.project_tool_metadata(config, liveview_available=False)
+    on = plugin_interface.project_tool_metadata(config, liveview_available=True)
+    off = plugin_interface.project_tool_metadata(config, liveview_available=False)
     assert on["dispatch"] == off["dispatch"]
     assert on["command"] == off["command"]
 
@@ -305,7 +305,7 @@ def test_missing_delegation_guidance_raises_config_error(
         "return_hint_cancelled_by_request: cancelled\n"
     )
     monkeypatch.setenv("ORCHESTRA_CONFIG", str(_config_dir(tmp_path, prompts_yaml=prompts)))
-    assert cli.main(["tool-info"]) == 1
+    assert plugin_interface.main(["tool-info"]) == 1
 
 
 # ---------------------------------------------------------------------------
@@ -321,7 +321,7 @@ def test_dispatch_ack_includes_task_label_when_supplied(
     """--task-label value is echoed in the ack and does not prefix the goal."""
     monkeypatch.setenv("ORCHESTRA_CONFIG", str(_config_dir(tmp_path)))
     # Stub dispatch internals: submit returns a fake submission; harness/run do nothing.
-    import orchestra.cli as cli_mod
+    from orchestra import plugin_interface
     from orchestra.lifetime import DispatcherLifetimeLock
     from orchestra.queue import Job
     from orchestra.submit import Submission
@@ -345,10 +345,10 @@ def test_dispatch_ack_includes_task_label_when_supplied(
     fake_sub = Submission(run_id="r-lbl", jobs=(fake_job,), payloads={}, skills={})
 
     monkeypatch.setattr(
-        cli_mod, "submit", lambda *a, **kw: fake_sub
+        plugin_interface, "submit", lambda *a, **kw: fake_sub
     )
-    monkeypatch.setattr(cli_mod, "run_dispatcher", lambda *a, **kw: None)
-    monkeypatch.setattr(cli_mod, "assemble", lambda *a, **kw: type("A", (), {
+    monkeypatch.setattr(plugin_interface, "run_dispatcher", lambda *a, **kw: None)
+    monkeypatch.setattr(plugin_interface, "assemble", lambda *a, **kw: type("A", (), {
         "run_id": "r-lbl",
         "category": "all_succeeded",
         "hint": "ok",
@@ -356,7 +356,7 @@ def test_dispatch_ack_includes_task_label_when_supplied(
         "jobs": (),
     })())
     monkeypatch.setattr(
-        cli_mod, "_stop_event", lambda *a, **kw: type("E", (), {"is_set": lambda s: False, "stop_requested": False})()
+        plugin_interface, "_stop_event", lambda *a, **kw: type("E", (), {"is_set": lambda s: False, "stop_requested": False})()
     )
     monkeypatch.setattr(
         DispatcherLifetimeLock, "create",
@@ -366,7 +366,7 @@ def test_dispatch_ack_includes_task_label_when_supplied(
     # Provide empty stdin for parent context
     monkeypatch.setattr("sys.stdin", __import__("io").StringIO(""))
 
-    assert cli.main([
+    assert plugin_interface.main([
         "dispatch",
         "--session-id", SESSION,
         "--goal", "Build widget",
@@ -388,7 +388,7 @@ def test_dispatch_ack_omits_task_label_when_absent(
 ) -> None:
     """Without --task-label, the ack has no task_label key."""
     monkeypatch.setenv("ORCHESTRA_CONFIG", str(_config_dir(tmp_path)))
-    import orchestra.cli as cli_mod
+    from orchestra import plugin_interface
     from orchestra.lifetime import DispatcherLifetimeLock
     from orchestra.queue import Job
     from orchestra.submit import Submission
@@ -411,9 +411,9 @@ def test_dispatch_ack_omits_task_label_when_absent(
     )
     fake_sub = Submission(run_id="r-nolbl", jobs=(fake_job,), payloads={}, skills={})
 
-    monkeypatch.setattr(cli_mod, "submit", lambda *a, **kw: fake_sub)
-    monkeypatch.setattr(cli_mod, "run_dispatcher", lambda *a, **kw: None)
-    monkeypatch.setattr(cli_mod, "assemble", lambda *a, **kw: type("A", (), {
+    monkeypatch.setattr(plugin_interface, "submit", lambda *a, **kw: fake_sub)
+    monkeypatch.setattr(plugin_interface, "run_dispatcher", lambda *a, **kw: None)
+    monkeypatch.setattr(plugin_interface, "assemble", lambda *a, **kw: type("A", (), {
         "run_id": "r-nolbl",
         "category": "all_succeeded",
         "hint": "ok",
@@ -421,7 +421,7 @@ def test_dispatch_ack_omits_task_label_when_absent(
         "jobs": (),
     })())
     monkeypatch.setattr(
-        cli_mod, "_stop_event", lambda *a, **kw: type("E", (), {"is_set": lambda s: False, "stop_requested": False})()
+        plugin_interface, "_stop_event", lambda *a, **kw: type("E", (), {"is_set": lambda s: False, "stop_requested": False})()
     )
     monkeypatch.setattr(
         DispatcherLifetimeLock, "create",
@@ -429,7 +429,7 @@ def test_dispatch_ack_omits_task_label_when_absent(
     )
     monkeypatch.setattr("sys.stdin", __import__("io").StringIO(""))
 
-    assert cli.main([
+    assert plugin_interface.main([
         "dispatch",
         "--session-id", SESSION,
         "--goal", "Build widget",
@@ -448,7 +448,7 @@ def test_dispatch_ack_echoes_empty_task_label_when_supplied(
 ) -> None:
     """An explicitly supplied empty label echoes literally, not dropped."""
     monkeypatch.setenv("ORCHESTRA_CONFIG", str(_config_dir(tmp_path)))
-    import orchestra.cli as cli_mod
+    from orchestra import plugin_interface
     from orchestra.lifetime import DispatcherLifetimeLock
     from orchestra.queue import Job
     from orchestra.submit import Submission
@@ -471,9 +471,9 @@ def test_dispatch_ack_echoes_empty_task_label_when_supplied(
     )
     fake_sub = Submission(run_id="r-empty", jobs=(fake_job,), payloads={}, skills={})
 
-    monkeypatch.setattr(cli_mod, "submit", lambda *a, **kw: fake_sub)
-    monkeypatch.setattr(cli_mod, "run_dispatcher", lambda *a, **kw: None)
-    monkeypatch.setattr(cli_mod, "assemble", lambda *a, **kw: type("A", (), {
+    monkeypatch.setattr(plugin_interface, "submit", lambda *a, **kw: fake_sub)
+    monkeypatch.setattr(plugin_interface, "run_dispatcher", lambda *a, **kw: None)
+    monkeypatch.setattr(plugin_interface, "assemble", lambda *a, **kw: type("A", (), {
         "run_id": "r-empty",
         "category": "all_succeeded",
         "hint": "ok",
@@ -481,7 +481,7 @@ def test_dispatch_ack_echoes_empty_task_label_when_supplied(
         "jobs": (),
     })())
     monkeypatch.setattr(
-        cli_mod, "_stop_event", lambda *a, **kw: type("E", (), {"is_set": lambda s: False, "stop_requested": False})()
+        plugin_interface, "_stop_event", lambda *a, **kw: type("E", (), {"is_set": lambda s: False, "stop_requested": False})()
     )
     monkeypatch.setattr(
         DispatcherLifetimeLock, "create",
@@ -489,7 +489,7 @@ def test_dispatch_ack_echoes_empty_task_label_when_supplied(
     )
     monkeypatch.setattr("sys.stdin", __import__("io").StringIO(""))
 
-    assert cli.main([
+    assert plugin_interface.main([
         "dispatch",
         "--session-id", SESSION,
         "--goal", "Build widget",

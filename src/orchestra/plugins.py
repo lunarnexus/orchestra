@@ -6,7 +6,8 @@ searched for by walking the working directory, no manifest describes a bundle,
 and no version is declared. Every bundle gets its own Python package named for
 its resolved path, so a bundle's relative imports resolve to its own siblings and
 two bundles — including two bundles sharing a directory name under different
-roots — can never see each other's modules.
+roots — can never see each other's modules. The command surface a discovered
+bundle invokes is :mod:`orchestra.plugin_interface`.
 
 Discovery is lightweight and runs at most once per resolved root per process: a
 bundle executes on first discovery and every later discovery returns the modules

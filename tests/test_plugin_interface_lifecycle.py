@@ -22,7 +22,7 @@ from typing import Any
 
 import pytest
 
-from orchestra import cli
+from orchestra import plugin_interface
 from orchestra.artifacts import Response, Task, append
 from orchestra.lifetime import DispatcherLifetimeLock
 from orchestra.queue import JobQueue
@@ -97,7 +97,7 @@ def _seed_unverified_execution(tmp_path: Path, *, run_id: str) -> str:
 
 
 def _status(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> dict[str, Any]:
-    assert cli.main(["status", "--session-id", SESSION]) == 0
+    assert plugin_interface.main(["status", "--session-id", SESSION]) == 0
     payload: dict[str, Any] = json.loads(capsys.readouterr().out)
     return payload
 
@@ -150,10 +150,10 @@ def test_stop_reports_unresolved_and_leaves_job_running(
 ) -> None:
     monkeypatch.setenv("ORCHESTRA_CONFIG", str(_config_dir(tmp_path)))
     # No live dispatcher will observe the sentinel, so bound the cooperative poll.
-    monkeypatch.setattr(cli, "STOP_POLL_SECONDS", 0.3)
+    monkeypatch.setattr(plugin_interface, "STOP_POLL_SECONDS", 0.3)
     job_id = _seed_unconfirmed(tmp_path, run_id="r2", dependent=True)
 
-    assert cli.main(["stop", "--session-id", SESSION, "--run-id", "r2"]) == 0
+    assert plugin_interface.main(["stop", "--session-id", SESSION, "--run-id", "r2"]) == 0
     payload = json.loads(capsys.readouterr().out)
 
     # Unresolved work is retained, so the run never reaches a terminal state.
@@ -193,7 +193,7 @@ def test_session_return_blocked_with_reason_when_job_unresolved(
 
     # Assembly stays blocked while the retained job is genuinely outstanding, and
     # the caller receives the recorded reason through the loud error path.
-    assert cli.main(["session-return", "--session-id", SESSION, "--run-id", "ok"]) == 1
+    assert plugin_interface.main(["session-return", "--session-id", SESSION, "--run-id", "ok"]) == 1
     err = capsys.readouterr().err
     assert "unresolved" in err
     assert "stuck:1" in err

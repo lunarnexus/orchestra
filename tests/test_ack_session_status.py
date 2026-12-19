@@ -18,7 +18,7 @@ from pathlib import Path
 
 import pytest
 
-from orchestra import cli
+from orchestra import plugin_interface
 from orchestra.queue import JobQueue
 from orchestra.status import render_session_counts
 from orchestra.status import status as status_query
@@ -76,17 +76,17 @@ def _seed_active(tmp_path: Path) -> None:
 
 
 def _stub_run(monkeypatch: pytest.MonkeyPatch) -> None:
-    import orchestra.cli as cli_mod
+    from orchestra import plugin_interface
     from orchestra.lifetime import DispatcherLifetimeLock
 
-    monkeypatch.setattr(cli_mod, "run_dispatcher", lambda *a, **kw: None)
+    monkeypatch.setattr(plugin_interface, "run_dispatcher", lambda *a, **kw: None)
     monkeypatch.setattr(
-        cli_mod,
+        plugin_interface,
         "assemble",
         lambda *a, **kw: type("A", (), {"run_id": "r", "category": "all_succeeded", "hint": "ok", "note": "", "jobs": ()})(),
     )
     monkeypatch.setattr(
-        cli_mod, "_stop_event", lambda *a, **kw: type("E", (), {"is_set": lambda s: False, "stop_requested": False})()
+        plugin_interface, "_stop_event", lambda *a, **kw: type("E", (), {"is_set": lambda s: False, "stop_requested": False})()
     )
     monkeypatch.setattr(
         DispatcherLifetimeLock,
@@ -103,7 +103,7 @@ def test_ack_has_session_status_snapshot_after_submit(
     _seed_active(tmp_path)
     _stub_run(monkeypatch)
 
-    assert cli.main(["dispatch", "--session-id", SESSION, "--goal", "Build widget"]) == 0
+    assert plugin_interface.main(["dispatch", "--session-id", SESSION, "--goal", "Build widget"]) == 0
     lines = [line for line in capsys.readouterr().out.strip().split("\n") if line.strip()]
     ack = json.loads(lines[0])
 
@@ -121,7 +121,7 @@ def test_ack_session_status_reflects_queue_not_global_slots(
     _seed_active(tmp_path)
     _stub_run(monkeypatch)
 
-    assert cli.main(["dispatch", "--session-id", OTHER, "--goal", "Foreign work"]) == 0
+    assert plugin_interface.main(["dispatch", "--session-id", OTHER, "--goal", "Foreign work"]) == 0
     ack = json.loads(next(l for l in capsys.readouterr().out.strip().split("\n") if l.strip()))
     # OTHER had 1 running + 0 pending seeded; dispatch added 1 pending. SESSION's
     # active jobs must NOT be counted here.
@@ -135,7 +135,7 @@ def test_ack_jobs_carry_job_ids_without_pi_worker_session(
     monkeypatch.setenv("ORCHESTRA_CONFIG", str(_config_dir(tmp_path)))
     _stub_run(monkeypatch)
 
-    assert cli.main(["dispatch", "--session-id", SESSION, "--goal", "Build widget"]) == 0
+    assert plugin_interface.main(["dispatch", "--session-id", SESSION, "--goal", "Build widget"]) == 0
     ack = json.loads(next(line for line in capsys.readouterr().out.strip().split("\n") if line.strip()))
 
     job = ack["jobs"][0]

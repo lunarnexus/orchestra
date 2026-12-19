@@ -1,7 +1,7 @@
 """Requested-stop cancellation reporting, end to end over the real core.
 
 Real boundaries: the real SQLite ``JobQueue``, the real dispatcher stop path
-(sentinel watcher + ``cli.control_stop`` + ``harness.terminate``), and the real
+(sentinel watcher + ``plugin_interface.control_stop`` + ``harness.terminate``), and the real
 results assembly. The only controlled boundary is the harness (a shell sleep
 holds the job durably RUNNING so the stop injects into live execution, never a
 run that already finished) and the controlled prompts mapping (configured
@@ -25,7 +25,7 @@ from pathlib import Path
 
 import pytest
 
-from orchestra import cli
+from orchestra import plugin_interface
 from orchestra.artifacts import Response, recall
 from orchestra.config import (
     AgentCatalog,
@@ -114,7 +114,7 @@ def test_requested_running_stop_reports_cancelled_by_request(
         model="sh",
         prerequisites=(running.job_id,),
     )
-    stop_event = cli._stop_event(_config(state), "rstop")
+    stop_event = plugin_interface._stop_event(_config(state), "rstop")
     worker = threading.Thread(
         target=run_dispatcher,
         args=(queue, state, ShellHarness(), "rstop"),
@@ -131,7 +131,7 @@ def test_requested_running_stop_reports_cancelled_by_request(
         # Real cancellation overlap: the job is durably RUNNING in SQLite when
         # the stop is issued, so the stop injects into live execution.
         _wait_status(queue, running.job_id, "running")
-        result = cli.control_stop(queue, state, SESSION, "rstop")
+        result = plugin_interface.control_stop(queue, state, SESSION, "rstop")
         worker.join(timeout=15)
         assert not worker.is_alive()
         assert result["stopped"] is True
@@ -219,10 +219,10 @@ def test_stop_racing_full_completion_preserves_the_return(
 
         stop_requested = True
 
-    monkeypatch.setattr(cli, "_stop_event", lambda *a, **kw: _LateStop())
+    monkeypatch.setattr(plugin_interface, "_stop_event", lambda *a, **kw: _LateStop())
     monkeypatch.setattr("sys.stdin", __import__("io").StringIO(""))
 
-    assert cli.main(["dispatch", "--session-id", SESSION, "--goal", "true"]) == 0
+    assert plugin_interface.main(["dispatch", "--session-id", SESSION, "--goal", "true"]) == 0
     lines = [json.loads(line) for line in capsys.readouterr().out.splitlines()]
     returns = [line for line in lines if line.get("type") == "return"]
     assert len(returns) == 1

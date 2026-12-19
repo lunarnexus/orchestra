@@ -37,7 +37,7 @@ from typing import Any
 
 import pytest
 
-from orchestra import cli
+from orchestra import plugin_interface
 from orchestra.config import OrchestraConfig, load_orchestra_config
 from orchestra.dispatch_guard import (
     ORCHESTRA_DISPATCH_BUDGET_ENV,
@@ -213,7 +213,7 @@ def test_cli_dispatch_rejects_marked_child(
     # The direct dispatch entry reads the parent context from stdin; supply an
     # empty stream so the guard is the only thing under test.
     monkeypatch.setattr(sys, "stdin", io.StringIO(""))
-    code = cli.main(["dispatch", "--session-id", SESSION, "--goal", "nested"])
+    code = plugin_interface.main(["dispatch", "--session-id", SESSION, "--goal", "nested"])
     captured = capsys.readouterr()
     assert code != 0
     assert "ORCHESTRA_DISPATCH_BUDGET" in captured.err

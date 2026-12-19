@@ -189,8 +189,8 @@ def test_builder_outcome_controls_verification_and_return(
     tmp_path: Path, stub_script: Path, sessions_dir: Path,
     answer: str, provider_error: str, expected: str,
 ) -> None:
-    from orchestra.cli import _run_execution
     from orchestra.config import load_orchestra_config
+    from orchestra.plugin_interface import _run_execution
     from orchestra.results import assemble_session, render_report_text
     from orchestra.submit import Assignment, submit
 
@@ -237,8 +237,8 @@ def test_budget_reason_persisted_before_dependent_without_cli_notes(
     from orchestra.config import load_orchestra_config
     from orchestra.dispatcher import recorded_reasons, run
     from orchestra.guidance import BUDGET_EXHAUSTED
-    from orchestra.results import assemble
     from orchestra.queue import JobQueue
+    from orchestra.results import assemble
     from orchestra.submit import Assignment, submit
 
     config = load_orchestra_config(Path(__file__).resolve().parents[1])

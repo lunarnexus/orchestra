@@ -30,7 +30,7 @@ def shutdown_session(
     workers: Sequence[OwnedWorker],
 ) -> None:
     """Stop the dispatchers this connection launched and cancel their jobs."""
-    from orchestra.cli import stop_sentinel
+    from orchestra.plugin_interface import stop_sentinel
 
     reason = f"failed: {CANCEL_REASON_MARK}"
     runs = {worker.run_id for worker in workers}

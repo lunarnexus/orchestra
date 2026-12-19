@@ -3,7 +3,7 @@
 These tests lock in the central predicate migration the earlier pass only
 partly did: the duplicated ``list_jobs`` global scans + manual owner/terminal
 filters in ``status.status``, ``results.assemble_session`` and
-``cli.history_runs`` must be replaced by the single authoritative
+``plugin_interface.history_runs`` must be replaced by the single authoritative
 ``queue.snapshot`` / ``owned_run_jobs`` API, with one snapshot reused by the
 core session evaluator instead of each consumer re-reading the queue.
 
@@ -119,7 +119,7 @@ def test_session_consumers_do_not_rescan_via_list_jobs(
     snap = queue.snapshot(SESSION)
     # status + history + session assembly must work from snapshot/owned helpers.
     assert status(queue, SESSION, snapshot=snap).global_running == 1
-    from orchestra.cli import history_runs
+    from orchestra.plugin_interface import history_runs
 
     entries, _unresolved = history_runs(queue, tmp_path / "state", SESSION, None)
     assert isinstance(entries, list)

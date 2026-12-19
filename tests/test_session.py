@@ -23,7 +23,7 @@ from typing import Any
 import pytest
 import yaml
 
-from orchestra import cli
+from orchestra import plugin_interface
 from orchestra.artifacts import Response, append
 from orchestra.config import load_orchestra_config
 from orchestra.plugins import discover
@@ -674,7 +674,7 @@ def test_session_transport_entry_serves_snapshot(
     )
     monkeypatch.setattr("sys.stdin", io.StringIO(frame + "\n"))
 
-    assert cli.main(["__session", "--parent-session", SESSION]) == 0
+    assert plugin_interface.main(["__session", "--parent-session", SESSION]) == 0
 
     lines = [line for line in capsys.readouterr().out.splitlines() if line.strip()]
     # The opening evaluation emits a status frame before the reply arrives.

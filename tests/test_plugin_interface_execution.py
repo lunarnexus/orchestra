@@ -18,7 +18,7 @@ from pathlib import Path
 
 import pytest
 
-from orchestra import cli
+from orchestra import plugin_interface
 from orchestra.artifacts import Response, recall
 from orchestra.config import load_orchestra_config
 from orchestra.dispatcher import recorded_reasons
@@ -94,7 +94,7 @@ def _dispatch(
     monkeypatch.setenv("ORCHESTRA_CONFIG", str(_config_dir(tmp_path, stub_script)))
     monkeypatch.setenv("STUB_TEXT", text)
     monkeypatch.setattr("sys.stdin", io.StringIO(""))
-    assert cli.main(["dispatch", "--session-id", SESSION, "--goal", "Build", "--role", "builder"]) == 0
+    assert plugin_interface.main(["dispatch", "--session-id", SESSION, "--goal", "Build", "--role", "builder"]) == 0
     lines = [
         json.loads(line)
         for line in capsys.readouterr().out.strip().split("\n")
@@ -118,7 +118,7 @@ def _run_detached(
         submission = submit(state, queue, config, SESSION, assignments)
     plan = {"run_id": submission.run_id, "payloads": dict(submission.payloads)}
     monkeypatch.setattr("sys.stdin", io.StringIO(json.dumps(plan)))
-    assert cli.main(["__run", "--run-id", submission.run_id]) == 0
+    assert plugin_interface.main(["__run", "--run-id", submission.run_id]) == 0
     return submission.run_id
 
 
@@ -222,7 +222,7 @@ def test_run_execution_maps_every_agent_job_to_its_runtime_adapter(
     state = Path(config.runtime.state_dir)
     captured: dict[str, object] = {}
     monkeypatch.setattr(
-        cli, "run_dispatcher", lambda *a, **kw: captured.update(kw)
+        plugin_interface, "run_dispatcher", lambda *a, **kw: captured.update(kw)
     )
     with JobQueue(state / "queue.db") as queue:
         submission = submit(
@@ -230,7 +230,7 @@ def test_run_execution_maps_every_agent_job_to_its_runtime_adapter(
             [Assignment(goal="Build one", role="builder"), Assignment(goal="Build two", role="builder")],
         )
         jobs = queue.list_jobs(submission.run_id)
-        cli._run_execution(config, queue, submission.run_id, jobs, dict(submission.payloads))
+        plugin_interface._run_execution(config, queue, submission.run_id, jobs, dict(submission.payloads))
     agent_ids = {f"{submission.run_id}:1", f"{submission.run_id}:2"}
     assert captured["agent_job_ids"] == frozenset(agent_ids)
     assert set(captured["job_harnesses"]) == agent_ids
