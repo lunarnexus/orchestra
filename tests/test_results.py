@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import json
-from collections.abc import Iterator
+from collections.abc import Iterator, Sequence
 from pathlib import Path
 
 import pytest
@@ -16,7 +16,7 @@ from orchestra.config import (
     load_prompts,
     resolve_config_dir,
 )
-from orchestra.dispatcher import resolve_answer, run
+from orchestra.dispatcher import record_response, resolve_answer, run
 from orchestra.guidance import reports_failure_line
 from orchestra.queue import Job, JobQueue
 from orchestra.results import (
@@ -43,7 +43,7 @@ roles:
   builder:
     enabled: manual
     dispatch_hint: Return builder changes.
-    harness_config: shell
+    harness_config: pi
     model: "m1"
     env: {}
     skills: []
@@ -51,7 +51,7 @@ roles:
   verifier:
     enabled: auto
     dispatch_hint: Return verdict and evidence.
-    harness_config: shell
+    harness_config: pi
     model: "m1"
     env: {}
     skills: []
@@ -59,7 +59,7 @@ roles:
   plain:
     enabled: manual
     dispatch_hint: Return plain result.
-    harness_config: shell
+    harness_config: pi
     model: "m1"
     env: {}
     skills: []
@@ -80,6 +80,9 @@ default_mode: 'off'
 """
 
 HARNESSES_YAML = """
+pi:
+  harness: pi
+  command: ["pi"]
 shell:
   harness: shell
   command: ["sh", "-c"]
@@ -122,13 +125,17 @@ def _submit_and_run(
     config: OrchestraConfig,
     state_dir: Path,
     *assignments: Assignment,
+    commands: Sequence[tuple[str, ...]] = (),
     verifier_payload: tuple[str, ...] | None = None,
 ) -> str:
     submission = submit(state_dir, queue, config, SESSION, list(assignments))
     payloads = dict(submission.payloads)
+    # Every directly-submitted job runs its own deterministic command; an
+    # auto-verify follow-up, when Submit queues one, is always the run's last
+    # job and takes the separate verifier payload.
+    for job, command in zip(submission.jobs[: len(assignments)], commands):
+        payloads[job.job_id] = command
     if verifier_payload is not None:
-        # Shell verifiers need an explicit command payload; agent harnesses
-        # would get theirs from the plugin.
         payloads[submission.jobs[-1].job_id] = verifier_payload
     run(
         queue,
@@ -146,7 +153,8 @@ def test_full_success_journey(queue: JobQueue, config: OrchestraConfig, tmp_path
         queue,
         config,
         state_dir,
-        Assignment(goal="do the thing", payload=("true",)),
+        Assignment(goal="do the thing"),
+        commands=[("true",)],
         verifier_payload=("true",),
     )
 
@@ -176,7 +184,8 @@ def test_failed_verifier_command_is_execution_failure(queue: JobQueue, config: O
         queue,
         config,
         state_dir,
-        Assignment(goal="do the thing", payload=("true",)),
+        Assignment(goal="do the thing"),
+        commands=[("true",)],
         verifier_payload=("false",),
     )
 
@@ -199,7 +208,8 @@ def test_budget_exhausted_preserves_child_response(
         queue,
         config,
         state_dir,
-        Assignment(goal="do the thing", role="plain", payload=("false",)),
+        Assignment(goal="do the thing", role="plain"),
+        commands=[("false",)],
     )
     child_text = "failed: budget wrap-up (turn limit reached)"
     job_id = queue.list_jobs(run_id)[0].job_id
@@ -212,6 +222,140 @@ def test_budget_exhausted_preserves_child_response(
     assert result.category == "budget_exhausted"
     assert result.hint == "budget hit"
     assert result.jobs[0].summary == child_text
+
+
+def test_budget_exhausted_report_omits_worker_task_status(
+    queue: JobQueue, config: OrchestraConfig, tmp_path: Path
+) -> None:
+    """Delivered report of a budget-exhausted run omits the standalone marker.
+
+    The builder hit its budget and its wrap-up handoff ends with a
+    ``Task status: succeeded`` line. The recorded budget failure is the
+    outcome: the delivered report presents the handoff WITHOUT that marker
+    (no second verdict), keeps the recorded failure reason, the budget
+    guidance hint, and the skipped verifier line; the raw Response record
+    keeps the marker untouched.
+    """
+    state_dir = tmp_path / "state"
+    run_id = _submit_and_run(
+        queue,
+        config,
+        state_dir,
+        Assignment(goal="do the thing"),
+        commands=[("false",)],
+        verifier_payload=("true",),
+    )
+    builder_id = queue.list_jobs(run_id)[0].job_id
+    handoff = (
+        "## Handoff\n"
+        "Implemented the approved fix; focused tests pass.\n"
+        "Remaining work: finish the trace.\n"
+        "\n"
+        "Task status: succeeded"
+    )
+    record_response(
+        state_dir,
+        run_id,
+        builder_id,
+        "failed: budget wrap-up (turn limit)",
+        handoff,
+        failure_category="budget_exhausted",
+    )
+
+    result = assemble(queue, state_dir, config.prompts, run_id)
+
+    assert result.category == "budget_exhausted"
+    assert result.hint == "budget hit"  # existing budget guidance preserved
+    by_role = {job.role: job for job in result.jobs}
+    builder_block = by_role["builder"]
+    assert builder_block.status == "failed"  # recorded outcome stands
+    assert "Task status" not in builder_block.summary
+    assert "failed: budget wrap-up (turn limit)" in builder_block.summary
+    assert "Remaining work: finish the trace." in builder_block.summary
+    verifier_block = by_role["verifier"]
+    assert verifier_block.status == "skipped"
+    assert verifier_block.summary == SKIPPED_LINE
+
+    rendered = render_report_text(
+        assemble_session(queue, state_dir, config.prompts, SESSION, [run_id])
+    )
+    assert "Task status" not in rendered
+    assert "Remaining work: finish the trace." in rendered
+    assert "budget hit" in rendered
+
+    # Report-only omission: the raw recorded response keeps the marker.
+    record = next(
+        item
+        for item in reversed(recall(state_dir, run_id))
+        if isinstance(item, Response) and item.job_id == builder_id
+    )
+    assert "Task status: succeeded" in record.response
+
+
+def test_mixed_budget_and_real_error_report_strips_only_budget_marker(
+    queue: JobQueue, config: OrchestraConfig, tmp_path: Path
+) -> None:
+    """Marker omission is per-job by recorded category, not per-run.
+
+    One run holds a hard-failed job whose returned text carries a Task
+    status line (kept: it is not a budget failure) and a budget-exhausted
+    job whose handoff marker is omitted.
+    """
+    state_dir = tmp_path / "state"
+    hard_payload = ("sh", "-c", "echo 'Task status: blocked'; exit 1")
+    run_id = _submit_and_run(
+        queue,
+        config,
+        state_dir,
+        Assignment(goal="hard job", role="plain"),
+        Assignment(goal="budget job", role="plain"),
+        commands=[hard_payload, ("false",)],
+    )
+    jobs = queue.list_jobs(run_id)
+    budget_id = jobs[1].job_id
+    record_response(
+        state_dir,
+        run_id,
+        budget_id,
+        "failed: budget wrap-up (turn limit)",
+        "handoff continues later\n\nTask status: succeeded",
+        failure_category="budget_exhausted",
+    )
+
+    result = assemble(queue, state_dir, config.prompts, run_id)
+
+    assert result.category == "budget_exhausted"
+    by_status = {job.job_id: job for job in result.jobs}
+    hard_block = by_status[jobs[0].job_id]
+    assert hard_block.status == "failed"
+    # Not a budget failure: the hard job's returned text is untouched.
+    assert "Task status: blocked" in hard_block.summary
+    budget_block = by_status[budget_id]
+    assert budget_block.status == "failed"
+    assert "Task status" not in budget_block.summary
+    assert "handoff continues later" in budget_block.summary
+
+
+def test_strip_task_status_matches_only_standalone_markers() -> None:
+    """The shared marker matcher strips marker lines and nothing else."""
+    from orchestra.task_status import strip_task_status
+
+    text = (
+        "## Handoff\n"
+        "- Task status: succeeded\n"
+        "Task status: banana\n"
+        "ended with `Task status: succeeded` in the log\n"
+        "Task status: failed"
+    )
+    stripped = strip_task_status(text)
+    lines = stripped.splitlines()
+    # Valid standalone markers are removed (markdown/presentation tolerated).
+    assert "- Task status: succeeded" not in lines
+    assert "Task status: succeeded" not in lines
+    assert "Task status: failed" not in lines
+    # Non-marker lines survive: unknown value and an in-prose mention.
+    assert "Task status: banana" in lines
+    assert "ended with `Task status: succeeded` in the log" in lines
 
 
 def test_large_answer_resolved_in_results_from_output_file(
@@ -230,7 +374,8 @@ def test_large_answer_resolved_in_results_from_output_file(
         queue,
         config,
         state_dir,
-        Assignment(goal="emit a large answer", role="plain", payload=payload),
+        Assignment(goal="emit a large answer", role="plain"),
+        commands=[payload],
     )
 
     (record,) = [
@@ -253,7 +398,8 @@ def test_failure_with_skipped_dependent(
         queue,
         config,
         state_dir,
-        Assignment(goal="do the thing", payload=("sh", "-c", "echo boom; exit 1")),
+        Assignment(goal="do the thing"),
+        commands=[("sh", "-c", "echo boom; exit 1")],
         verifier_payload=("true",),
     )
 
@@ -281,7 +427,8 @@ def test_uses_real_project_prompts(queue: JobQueue, config: OrchestraConfig, tmp
         queue,
         config,
         state_dir,
-        Assignment(goal="do the thing", payload=("true",)),
+        Assignment(goal="do the thing"),
+        commands=[("true",)],
         verifier_payload=("true",),
     )
 
@@ -302,7 +449,8 @@ def test_single_role_success_hint_is_role_neutral(
         queue,
         config,
         state_dir,
-        Assignment(goal="do the thing", role="plain", payload=("true",)),
+        Assignment(goal="do the thing", role="plain"),
+        commands=[("true",)],
     )
 
     result = assemble(queue, state_dir, real_prompts, run_id)
@@ -319,7 +467,8 @@ def test_deterministic(queue: JobQueue, config: OrchestraConfig, tmp_path: Path)
         queue,
         config,
         state_dir,
-        Assignment(goal="do the thing", payload=("true",)),
+        Assignment(goal="do the thing"),
+        commands=[("true",)],
         verifier_payload=("true",),
     )
 
@@ -345,7 +494,7 @@ def test_multistep_chain_has_ordered_job_boundaries(
         queue,
         config,
         SESSION,
-        [Assignment(goal="first step", role="plain", payload=("sh", "-c", "echo one"))],
+        [Assignment(goal="first step", role="plain")],
     )
     (first_job,) = queue.list_jobs(first.run_id)
     run(
@@ -366,7 +515,6 @@ def test_multistep_chain_has_ordered_job_boundaries(
             Assignment(
                 goal="second step",
                 role="plain",
-                payload=("sh", "-c", "echo two"),
                 prerequisites=(first_job.job_id,),
             )
         ],
@@ -458,7 +606,8 @@ def test_verifier_prose_verdict_fail_is_semantic_disagreement(
         queue,
         config,
         state_dir,
-        Assignment(goal="implement feature", payload=("true",)),
+        Assignment(goal="implement feature"),
+        commands=[("true",)],
         verifier_payload=verifier_cmd,
     )
 
@@ -509,7 +658,8 @@ def test_verifier_heading_verdict_failed_is_semantic_disagreement(
         queue,
         config,
         state_dir,
-        Assignment(goal="implement feature", payload=("true",)),
+        Assignment(goal="implement feature"),
+        commands=[("true",)],
         verifier_payload=verifier_cmd,
     )
 
@@ -531,7 +681,41 @@ def test_verifier_prose_verdict_pass_does_not_trigger_disagreement(
         queue,
         config,
         state_dir,
-        Assignment(goal="implement feature", payload=("true",)),
+        Assignment(goal="implement feature"),
+        commands=[("true",)],
+        verifier_payload=verifier_cmd,
+    )
+
+    result = assemble(queue, state_dir, config.prompts, run_id)
+
+    assert result.category == "all_succeeded"
+
+
+def test_verifier_pass_with_failure_counts_is_not_a_disagreement(
+    queue: JobQueue, config: OrchestraConfig, tmp_path: Path
+) -> None:
+    """Reported bug: a readable PASS sharing its line with test counts.
+
+    The real verifier line is '**Verdict: PASS** \u2014 the recorded gate
+    (5 passed, 0 failed, 5 collected)'. The same-line `fail*` count is evidence
+    about the suite, not a reported failure, so the advisory category stays
+    all_succeeded while both hard queue statuses remain 'succeeded'.
+    """
+    state_dir = tmp_path / "state"
+    verifier_cmd = (
+        "sh",
+        "-c",
+        (
+            "printf '**Verdict: PASS** \u2014 the recorded gate "
+            "(5 passed, 0 failed, 5 collected)\\n'"
+        ),
+    )
+    run_id = _submit_and_run(
+        queue,
+        config,
+        state_dir,
+        Assignment(goal="implement feature"),
+        commands=[("true",)],
         verifier_payload=verifier_cmd,
     )
 
@@ -550,7 +734,8 @@ def test_verifier_prose_verdict_na_does_not_trigger_disagreement(
         queue,
         config,
         state_dir,
-        Assignment(goal="implement feature", payload=("true",)),
+        Assignment(goal="implement feature"),
+        commands=[("true",)],
         verifier_payload=verifier_cmd,
     )
 
@@ -569,7 +754,8 @@ def test_verifier_unknown_verdict_not_invented_as_pass(
         queue,
         config,
         state_dir,
-        Assignment(goal="implement feature", payload=("true",)),
+        Assignment(goal="implement feature"),
+        commands=[("true",)],
         verifier_payload=verifier_cmd,
     )
 
@@ -652,7 +838,8 @@ def test_reports_failure_ignores_native_tool_payload_when_final_answer_clean(
         queue,
         config,
         state_dir,
-        Assignment(goal="implement feature", payload=("true",)),
+        Assignment(goal="implement feature"),
+        commands=[("true",)],
         verifier_payload=verifier_cmd,
     )
 
@@ -699,7 +886,8 @@ def test_resolve_answer_reads_final_answer_not_transcript_pointer_body(
         queue,
         config,
         state_dir,
-        Assignment(goal="implement feature", payload=("true",)),
+        Assignment(goal="implement feature"),
+        commands=[("true",)],
         verifier_payload=verifier_cmd,
     )
     verifier = _verifier_job(queue, run_id)
@@ -741,7 +929,8 @@ def test_reports_failure_true_on_final_answer_broad_line_status_unchanged(
         queue,
         config,
         state_dir,
-        Assignment(goal="implement feature", payload=("true",)),
+        Assignment(goal="implement feature"),
+        commands=[("true",)],
         verifier_payload=verifier_cmd,
     )
 
@@ -777,7 +966,8 @@ def test_reports_failure_matches_final_answer_quoted_or_negated_fail_verdict(
         queue,
         config,
         state_dir,
-        Assignment(goal="implement feature", payload=("true",)),
+        Assignment(goal="implement feature"),
+        commands=[("true",)],
         verifier_payload=verifier_cmd,
     )
 

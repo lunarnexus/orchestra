@@ -4,8 +4,9 @@
  * This adapter owns ONLY native host concerns and a transport to one persistent
  * core session process. Every Orchestra decision — job lifecycle, admission and
  * readiness, mode, delivery timing, report assembly, and all generic wording —
- * lives in the Python core. The adapter holds NO core business state, NO timers,
- * NO report buffer, NO job/lifecycle maps, and NO mode cache.
+ * lives in the Python core. The adapter holds NO core business state, NO report
+ * buffer, NO job/lifecycle maps, and NO mode cache; its only timer is the single
+ * bounded delivery-receipt deadline.
  *
  * Responsibilities retained here (all Pi-native or transport-only):
  * - Core tool-info fetch before tool registration (one short-lived read).
@@ -15,7 +16,9 @@
  *   `session_start`, speaking newline-framed JSON over stdio.
  * - Native status rendering and command-entry echo.
  * - Native parent-context capture, performed ONLY when core requests it.
- * - Native delivery via `sendUserMessage`, performed ONLY when core requests it.
+ * - Native delivery via `sendUserMessage`, performed ONLY when core requests it
+ *   and acknowledged ONLY when the host's own `message_start` admits that exact
+ *   user message within one bounded wait (never an automatic resend).
  * - Forwarding native availability/agent/compaction/session events to core.
  *
  * Wire contract (frozen): see src/orchestra/session.py.
@@ -44,6 +47,10 @@ const ORCHESTRA_TOOLS = ["orch_dispatch", "orch_status"];
 /** Bound on verifying that a closed core session process has actually exited
  * before /orch off claims its shutdown complete. */
 const CORE_EXIT_TIMEOUT_MS = 5_000;
+
+/** Bound on waiting for the host's own admission (`message_start`) of a
+ * delivered report before its single receipt fails as unconfirmed. */
+const DELIVERY_RECEIPT_TIMEOUT_MS = 60_000;
 
 /** Reserved nested-dispatch marker shared with the Python core
  * (src/orchestra/dispatch_guard.py). A launched Orchestra child carries "1" so
@@ -88,8 +95,8 @@ interface ToolInfo {
  * this checkout's root and interpreter, so the core session uses this checkout's
  * environment instead of an arbitrary system Python. */
 interface InstallRecord {
-  root?: string;
-  python?: string;
+  root: string;
+  python: string;
 }
 
 function moduleDir(): string {
@@ -101,33 +108,77 @@ function moduleDir(): string {
   return typeof __dirname !== "undefined" ? __dirname : process.cwd();
 }
 
-function loadInstallRecord(): InstallRecord | null {
+/** The install record path beside the extension file the installer copied. */
+const INSTALL_RECORD_PATH = join(moduleDir(), "install.json");
+
+/** The usable record, or the real reason there is none — a missing file, a file
+ * that is not JSON, or an entry that is not a non-blank string. Reading is
+ * total: nothing here guesses a value the record did not state. */
+function readInstallRecord(path: string): { record?: InstallRecord; cause?: string } {
+  let raw: string;
   try {
-    const parsed: unknown = JSON.parse(readFileSync(join(moduleDir(), "install.json"), "utf8"));
-    if (parsed && typeof parsed === "object") {
-      const record = parsed as InstallRecord;
-      if (typeof record.root === "string" && typeof record.python === "string") return record;
-    }
-  } catch {
-    // No install record; fall back to the environment below.
+    raw = readFileSync(path, "utf8");
+  } catch (error) {
+    const reason = error instanceof Error ? error.message : String(error);
+    return { cause: `was not found or could not be read (${reason})` };
   }
-  return null;
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    return { cause: `contains malformed JSON: ${raw.slice(0, 120)}` };
+  }
+  if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
+    return { cause: "is not a JSON object recording \"root\" and \"python\"" };
+  }
+  const entry = parsed as { root?: unknown; python?: unknown };
+  if (typeof entry.root !== "string" || entry.root.trim().length === 0) {
+    return { cause: "has no non-blank string \"root\" (the Orchestra checkout this installation pins)" };
+  }
+  if (typeof entry.python !== "string" || entry.python.trim().length === 0) {
+    return { cause: "has no non-blank string \"python\" (the interpreter this installation pins)" };
+  }
+  return { record: { root: entry.root, python: entry.python } };
 }
 
-const install: InstallRecord | null = loadInstallRecord();
-const orchestraPython: string = install?.python ?? "python3";
+let recordedInstall: InstallRecord | null = null;
 
-/** Environment for core invocations: Orchestra 2 config dir, and its src/ on
- * PYTHONPATH so `python3 -m orchestra` resolves this checkout's package. */
-function orchestraEnv(): NodeJS.ProcessEnv {
-  const configDir = process.env.ORCHESTRA_CONFIG ?? install?.root ?? "";
-  const pythonPath = [configDir ? join(configDir, "src") : "", process.env.PYTHONPATH ?? ""]
-    .filter((part) => part.length > 0)
-    .join(":");
+/** The installation this extension must run: a valid install record is REQUIRED
+ * for every core launch. A missing, malformed, or unusable record fails loudly
+ * with its real cause and the record path — never an ambient interpreter,
+ * configuration, or `PYTHONPATH` substitution. Resolved once so every core
+ * launch (one-shot reads and the session runtime) uses the same installation. */
+function requireInstallRecord(): InstallRecord {
+  if (recordedInstall) return recordedInstall;
+  const { record, cause } = readInstallRecord(INSTALL_RECORD_PATH);
+  if (!record) {
+    throw new Error(
+      `Orchestra cannot start: the install record ${INSTALL_RECORD_PATH} ${cause}. ` +
+        "Install the extension from an Orchestra checkout (./orchestra init pi) to write it.",
+    );
+  }
+  recordedInstall = record;
+  return record;
+}
+
+/** Environment for every core invocation, with code provenance and
+ * configuration kept separate.
+ *
+ * CODE: `PYTHONPATH` is exactly the recorded checkout's `src/`, replacing any
+ * inherited value, so `python -m orchestra` always imports the core this
+ * installation recorded. Neither an inherited `PYTHONPATH` nor a config dir's
+ * `src/` can supply a different checkout's code.
+ *
+ * CONFIGURATION: `ORCHESTRA_CONFIG` selects only which configuration core
+ * reads. An explicitly set ambient config dir is preserved for that purpose;
+ * with none set, the recorded root is the config dir, which is where the
+ * installer put this installation's configuration. */
+function orchestraEnv(install: InstallRecord): NodeJS.ProcessEnv {
+  const configDir = process.env.ORCHESTRA_CONFIG ?? install.root;
   return {
     ...process.env,
-    ...(configDir ? { ORCHESTRA_CONFIG: configDir } : {}),
-    ...(pythonPath ? { PYTHONPATH: pythonPath } : {}),
+    ORCHESTRA_CONFIG: configDir,
+    PYTHONPATH: join(install.root, "src"),
   };
 }
 
@@ -413,9 +464,10 @@ function renderRoleSuffix(theme: Theme, runningRoles: Record<string, number> | u
 // -- one-shot core read used ONLY for registration metadata -----------------
 
 function runToolInfo(): Promise<{ code: number; stdout: string; stderr: string }> {
+  const install = requireInstallRecord();
   return new Promise((resolve) => {
-    const child = spawn(orchestraPython, ["-m", "orchestra", "tool-info"], {
-      env: orchestraEnv(),
+    const child = spawn(install.python, ["-m", "orchestra", "tool-info"], {
+      env: orchestraEnv(install),
       stdio: ["pipe", "pipe", "pipe"],
     });
     let stdout = "";
@@ -522,8 +574,17 @@ type StatusHandler = (status: CoreStatus) => void;
 type NativeRequest = { id: string | number; operation: string; arguments: Record<string, unknown> };
 type NativeRequestHandler = (request: NativeRequest) => void;
 
+/** The single pending delivery receipt: one `deliver_report` native transaction
+ * awaiting the host's own admission of its exact user message. */
+interface PendingDelivery {
+  requestId: string | number;
+  text: string;
+  timer: NodeJS.Timeout;
+}
+
 /** A single persistent connection to one core session process. Transport only:
- * it holds a child handle and pending-request promises keyed by request id.
+ * it holds a child handle, pending-request promises keyed by request id, and
+ * the single pending delivery receipt bound to this connection's session.
  * It interprets NO Orchestra state. Closing stops the connection and rejects any
  * in-flight request (a disconnect never leaves a request hanging); it never
  * touches independently-launched core execution, which lives in its own process
@@ -532,6 +593,7 @@ class CoreSessionConnection {
   readonly parentSession: string;
   private readonly proc: ChildProcessByStdio<import("node:stream").Writable, Readable, Readable>;
   private readonly pending = new Map<string, { resolve: (r: Reply) => void; reject: (e: Error) => void }>();
+  private delivery: PendingDelivery | null = null;
   private seq = 0;
   private closed = false;
   private readonly onStatus: StatusHandler;
@@ -549,10 +611,11 @@ class CoreSessionConnection {
     this.parentSession = parentSession;
     this.onStatus = handlers.onStatus;
     this.onNativeRequest = handlers.onNativeRequest;
+    const install = requireInstallRecord();
     this.proc = spawn(
-      orchestraPython,
+      install.python,
       ["-m", "orchestra", "__session", "--parent-session", parentSession],
-      { env: orchestraEnv(), stdio: ["pipe", "pipe", "pipe"] },
+      { env: orchestraEnv(install), stdio: ["pipe", "pipe", "pipe"] },
     ) as ChildProcessByStdio<import("node:stream").Writable, Readable, Readable>;
 
     this.proc.stdin.on("error", () => {
@@ -597,6 +660,45 @@ class CoreSessionConnection {
     this.write({ kind: "native_result", id, accepted, ...extra });
   }
 
+  /** Arm THE single pending delivery receipt for one `deliver_report` request,
+   * bound to this connection and its session. Any previously armed receipt is
+   * retired first: one slot, never a queue. The receipt completes when the host
+   * admits the exact message (`acknowledgeDelivery`), or fails as unconfirmed
+   * at the deadline while this connection is still open. */
+  armDeliveryReceipt(requestId: string | number, text: string, timeoutMs: number): void {
+    this.retirePendingDelivery();
+    this.delivery = { requestId, text, timer: setTimeout(() => this.onDeliveryDeadline(), timeoutMs) };
+  }
+
+  /** Complete the pending receipt once, when the host admits the exact user
+   * message. Unrelated text, non-user messages, and repeats after the receipt
+   * completed are ignored. Returns whether a receipt was completed. */
+  acknowledgeDelivery(text: string): boolean {
+    const delivery = this.delivery;
+    if (!delivery || delivery.text !== text) return false;
+    this.retirePendingDelivery();
+    this.nativeResult(delivery.requestId, true);
+    return true;
+  }
+
+  /** Retire the pending receipt without answering it (connection closed or
+   * session switched). Returns whether a receipt was pending. */
+  retirePendingDelivery(): boolean {
+    if (!this.delivery) return false;
+    clearTimeout(this.delivery.timer);
+    this.delivery = null;
+    return true;
+  }
+
+  private onDeliveryDeadline(): void {
+    if (!this.delivery) return;
+    const { requestId } = this.delivery;
+    this.delivery = null;
+    // Only while still connected: a closed connection already retired the
+    // receipt, and a receipt on a dead connection can never reach the core.
+    if (!this.closed) this.nativeResult(requestId, false, { error: "delivery not confirmed" });
+  }
+
   /** Close the connection: stop the read loop and reject any in-flight request.
    * Never kills an execution process group (independent workers outlive this). */
   close(): void {
@@ -634,6 +736,7 @@ class CoreSessionConnection {
 
   private teardown(error: Error): void {
     this.closed = true;
+    this.retirePendingDelivery();
     this.rejectPending(error);
   }
 
@@ -731,6 +834,25 @@ class CoreSessionConnection {
  * replaced with a generic success or operation-description fallback). */
 class CoreCommandError extends Error {}
 
+/** The report text a native `message_start` admits, or null when the message
+ * is not a user admission. The event carries no id or source, so the only
+ * correlation key is role `user` plus exact text equality with the string
+ * handed to `sendUserMessage` (no trimming, no re-joining). */
+function admittedUserText(message: { role: string; content?: unknown }): string | null {
+  if (message.role !== "user") return null;
+  const content = message.content;
+  if (content === undefined) return null;
+  if (typeof content === "string") return content;
+  if (!Array.isArray(content)) return null;
+  let text = "";
+  for (const block of content) {
+    if (typeof block !== "object" || block === null) continue;
+    const part = block as { type?: unknown; text?: unknown };
+    if (part.type === "text" && typeof part.text === "string") text += part.text;
+  }
+  return text;
+}
+
 // -- the extension factory ---------------------------------------------------
 
 export default async function orchestraExtension(pi: ExtensionAPI) {
@@ -745,12 +867,17 @@ export default async function orchestraExtension(pi: ExtensionAPI) {
   // aborts activation with the real cause; no incomplete/fallback tools register.
   const toolInfo = await loadToolInfo();
 
-  // Transport + native handles ONLY (no Orchestra lifecycle state). Each
-  // connection is bound at creation to its own native owner context; there is
-  // no mutable "current native" a stale session context could overwrite, so a
-  // replaced session's callbacks and tool contexts can never control or be
-  // delivered through the live connection.
+  // Transport + native handles ONLY, plus the narrow session-bound confirmed-
+  // off fact below. Each connection is bound at creation to its own native
+  // owner context; there is no mutable "current native" a stale session
+  // context could overwrite, so a replaced session's callbacks and tool
+  // contexts can never control or be delivered through the live connection.
   let conn: CoreSessionConnection | null = null;
+  /** Native session id whose intentional /orch off completed (core shutdown
+   * confirmed and process exit verified). Answers only that session's /orch
+   * status while no connection is live; cleared by new core attachment or a
+   * native lifecycle transition. Not a cached core mode. */
+  let offParentSession: string | null = null;
 
   function setToolsActive(enabled: boolean): void {
     const active = pi.getActiveTools();
@@ -785,18 +912,30 @@ export default async function orchestraExtension(pi: ExtensionAPI) {
     return message || "orchestra command failed.";
   }
 
+  /** The normalized native session id for `ctx`, or null when unavailable. */
+  function contextParentSession(ctx: unknown): string | null {
+    const manager = (ctx as { sessionManager?: { getSessionId?: unknown } } | null | undefined)?.sessionManager;
+    if (!manager || typeof manager.getSessionId !== "function") return null;
+    try {
+      return normalizePiSessionId(String((manager.getSessionId as () => unknown)()));
+    } catch {
+      return null;
+    }
+  }
+
   /** True only when `ctx` is the native session that owns `connection` (its
    * runtime session id matches the identity captured at that connection's
    * session_start). A tool/command context from a stale or foreign native
    * session can therefore never issue work through the live connection. */
   function ownsConnection(ctx: unknown, connection: CoreSessionConnection): boolean {
-    const manager = (ctx as { sessionManager?: { getSessionId?: unknown } } | null | undefined)?.sessionManager;
-    if (!manager || typeof manager.getSessionId !== "function") return false;
-    try {
-      return normalizePiSessionId(String((manager.getSessionId as () => unknown)())) === connection.parentSession;
-    } catch {
-      return false;
-    }
+    return contextParentSession(ctx) === connection.parentSession;
+  }
+
+  /** True only when `ctx` is the native session whose /orch off completed and
+   * no core connection is live: status answers the confirmed off fact locally,
+   * without spawning or querying core. */
+  function ownsConfirmedOff(ctx: unknown): boolean {
+    return conn === null && offParentSession !== null && contextParentSession(ctx) === offParentSession;
   }
 
   /** The mode field must be exactly "on" or "off"; anything else is a protocol
@@ -826,13 +965,21 @@ export default async function orchestraExtension(pi: ExtensionAPI) {
         connection.nativeResult(request.id, false, { error: "deliver_report requires a text argument" });
         return;
       }
+      // One delivery transaction with one final reply: arm the pending receipt
+      // BEFORE the send, so a synchronously emitted host admission and a
+      // synchronous throw both resolve through this one receipt. Native
+      // acceptance is the host admitting this exact user message, NOT that
+      // sendUserMessage returned or the model consumed the report; no resend
+      // or queue is introduced.
+      connection.armDeliveryReceipt(request.id, text, DELIVERY_RECEIPT_TIMEOUT_MS);
       try {
-        // Native acceptance = the host queued/started the message, NOT that the
-        // model consumed the report or completed a turn.
         pi.sendUserMessage(text, { deliverAs: "steer" });
-        connection.nativeResult(request.id, true);
       } catch (error) {
-        connection.nativeResult(request.id, false, { error: errorText(error) });
+        // A synchronous failure reports its real cause; a receipt already
+        // completed by a synchronous admission stays the single reply.
+        if (connection.retirePendingDelivery()) {
+          connection.nativeResult(request.id, false, { error: errorText(error) });
+        }
       }
       return;
     }
@@ -849,6 +996,7 @@ export default async function orchestraExtension(pi: ExtensionAPI) {
       conn.close();
       conn = null;
     }
+    offParentSession = null;
   }
 
   /** True while one /orch off|on lifecycle control flow is in flight, so a
@@ -878,6 +1026,7 @@ export default async function orchestraExtension(pi: ExtensionAPI) {
       return;
     }
     setToolsActive(false);
+    offParentSession = null;
     try {
       const reply = await connection.request("shutdown", {}).finally(async () => {
         if (conn === connection) conn = null;
@@ -887,6 +1036,7 @@ export default async function orchestraExtension(pi: ExtensionAPI) {
       if ((reply.result as { mode?: unknown } | undefined)?.mode !== "off") {
         throw new CoreCommandError('shutdown returned a malformed mode (expected "off").');
       }
+      offParentSession = connection.parentSession;
       emit(resultText(reply));
     } catch (error) {
       emitOutput(ui, errorText(error), "error");
@@ -925,6 +1075,7 @@ export default async function orchestraExtension(pi: ExtensionAPI) {
       const mode = (reply.result as { mode?: unknown } | undefined)?.mode;
       // Core owns the mode; only a confirmed "on" re-enables the tools.
       setToolsActive(modeEnabled(mode, "on"));
+      offParentSession = null;
       emit(resultText(reply));
     } catch (error) {
       emit(errorText(error));
@@ -1011,11 +1162,17 @@ export default async function orchestraExtension(pi: ExtensionAPI) {
         if (!action) {
           return toolResult("orch_status requires an action.", true);
         }
-        // The action is the core operation name; the whole params object is the
-        // argument object. Core reads only the fields it uses (runId, limit) and
-        // ignores unknown arguments. No adapter-side action semantics.
+        // The action names the core operation; only the documented tool fields are
+        // forwarded, built field by field like dispatch. A model cannot smuggle an
+        // undocumented argument (notably the defaultTarget marker, which the native
+        // /orch liveview control alone sends) into a core operation. Core still
+        // owns every argument's semantics; no adapter-side action logic.
+        const args: Record<string, unknown> = {};
+        if (typed.limit !== undefined) args.limit = typed.limit;
+        if (typed.runId !== undefined) args.runId = typed.runId;
+        if (typed.sessionId !== undefined) args.sessionId = typed.sessionId;
         try {
-          const reply = await connection.request(action, typed as Record<string, unknown>);
+          const reply = await connection.request(action, args);
           return toolResult(resultText(reply));
         } catch (error) {
           return toolResult(errorText(error), true);
@@ -1074,6 +1231,11 @@ export default async function orchestraExtension(pi: ExtensionAPI) {
         return;
       }
 
+      if (subcommand === "status" && ownsConfirmedOff(ctx)) {
+        emit("Orchestra: off");
+        return;
+      }
+
       const connection = conn;
       if (!connection || connection.isClosed || !ownsConnection(ctx, connection)) {
         emitOutput(ui, "orchestra is not connected to its core session for this native session.", "error");
@@ -1123,12 +1285,13 @@ export default async function orchestraExtension(pi: ExtensionAPI) {
       }
       if (subcommand === "liveview") {
         // On-demand read-only view of one native session (user-request-only).
+        // An omitted id is forwarded rather than rejected locally: core owns the
+        // default target (the latest subagent launch confirmed for this
+        // attachment) and its own reason when this session has none. Only this
+        // native user control sends the marker, so the model-facing tool keeps
+        // requiring an explicit sessionId.
         const sessionId = rest[0];
-        if (!sessionId) {
-          emitOutput(ui, "Usage: /orch liveview <session-id>", "warning");
-          return;
-        }
-        await run("liveview", { sessionId });
+        await run("liveview", sessionId ? { sessionId } : { defaultTarget: true });
         return;
       }
       if (subcommand === "do") {
@@ -1303,13 +1466,34 @@ export default async function orchestraExtension(pi: ExtensionAPI) {
       return undefined;
     }
   });
+  // The host's own admission of a queued user message completes the pending
+  // delivery receipt exactly once, on the connection whose session emitted it;
+  // a foreign or stale session, unrelated text, and repeated events are ignored.
+  pi.on("message_start", (event, ctx) => {
+    const connection = conn;
+    if (!connection || connection.isClosed || !ownsConnection(ctx, connection)) return;
+    const text = admittedUserText(event.message);
+    if (text === null) return;
+    connection.acknowledgeDelivery(text);
+  });
   pi.on("agent_start", () => forward("agent_start"));
   pi.on("agent_settled", () => forward("available"));
   pi.on("session_before_compact", () => forward("compaction_start"));
   pi.on("session_compact", () => forward("compaction_end"));
   pi.on("session_compact_failed", () => forward("compaction_end"));
-  pi.on("session_before_switch", () => forward("session_switch"));
-  pi.on("session_before_fork", () => forward("session_switch"));
+  // A switch retires the old session's pending receipt: the delivery belongs
+  // to the session it was armed in, and the new session_start attaches a fresh
+  // connection whose receipts stand alone.
+  pi.on("session_before_switch", () => {
+    offParentSession = null;
+    conn?.retirePendingDelivery();
+    forward("session_switch");
+  });
+  pi.on("session_before_fork", () => {
+    offParentSession = null;
+    conn?.retirePendingDelivery();
+    forward("session_switch");
+  });
 
   pi.on("session_shutdown", (_event, ctx) => {
     const owner = ctx as unknown as UiCtx;

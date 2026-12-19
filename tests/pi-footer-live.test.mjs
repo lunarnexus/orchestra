@@ -2,8 +2,8 @@ import assert from 'node:assert/strict';
 import { existsSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { createJiti } from 'jiti';
 import { createLiveCoreHost, makeContext, text } from './helpers/pi-live-core-host.mjs';
+import { loadOrchestraExtension } from './helpers/orchestra-extension-record.mjs';
 
 // ACTUAL core<->footer LIFETIME visibility against the REAL Python core (real
 // queue/SQLite, real detached __run worker, real transport frames). Only the
@@ -38,8 +38,9 @@ import { createLiveCoreHost, makeContext, text } from './helpers/pi-live-core-ho
 //     GENUINE cumulative COMPLETED SUBAGENT transcript usage (nonzero, summed
 //     across both finished Pi subagents — never a fake zero, never the parent
 //     session's usage), plus the mode chip and NO idle filler;
-//   - mode off (a real core mode change) hides the widget entirely; mode on
-//     restores the chip + retained usage;
+//   - /orch off (a real core shutdown that closes the connection, so no further
+//     status frame is ever pushed) hides the widget entirely; /orch on
+//     reconnects and its fresh mode-on frame restores chip + retained usage;
 //   - a same-session REATTACH keeps the completed run as the baseline yet its
 //     finished SUBAGENT usage still renders — baseline suppresses report replay,
 //     it must never erase accounting (no extra model execution added);
@@ -122,8 +123,7 @@ const IDLE_USAGE_FOOTER = '↑1.5k ↓200 R0 CH80% -$0.000 (Orchestra:on)';
 const IDLE_ZERO_FOOTER = '↑0 ↓0 R0 CH0% -$0.000 (Orchestra:on)';
 
 try {
-  const jiti = createJiti(import.meta.url);
-  const { default: activate } = await jiti.import('../extensions/pi/orchestra/index.ts');
+  const { activate } = await loadOrchestraExtension({ recordRoot: repoRoot });
   await activate({
     on: (name, handler) => hooks.set(name, handler),
     registerTool: (t) => tools.set(t.name, t),
@@ -284,18 +284,20 @@ try {
   assert.equal(steers.length, 1, 'exactly one native receipt (steer) — the report was accepted once');
   assert.ok(steers[0].length > 20, 'the steer carries the real report body, not a unit stub');
 
-  // ---- mode off (a real core mode change) hides the widget entirely -----------
+  // ---- /orch off hides the widget entirely ------------------------------------
+  // A real core SHUTDOWN closes the connection instead of pushing a status frame,
+  // so the frame count is snapshotted here: the mode-on wait below then has to
+  // see a genuinely NEW frame from the reconnect, never the last idle one.
+  const framesBeforeOff = statusFrames().length;
   await commands.get('orch').handler('off', liveCtx);
-  await host.poll('mode-off status pushed by the real core',
-    () => lastFrame().mode === 'off');
   await host.poll('mode-off hides the widget', () => lastFooter() === '');
   assert.equal(lastFooter(), '',
-    'a real core mode-off push hides the below-editor widget entirely');
+    'a real core shutdown hides the below-editor widget entirely');
 
-  // ---- mode on restores the chip + retained cumulative subagent usage ---------
+  // ---- mode on reconnects and restores the chip + retained subagent usage -----
   await commands.get('orch').handler('on', liveCtx);
-  await host.poll('mode-on status pushed by the real core',
-    () => lastFrame().mode === 'on');
+  await host.poll('reconnected core pushes a fresh mode-on status frame',
+    () => statusFrames().slice(framesBeforeOff).some((f) => f.mode === 'on'));
   await host.poll('mode-on restores chip + retained usage', () => lastFooter() === IDLE_USAGE_FOOTER);
   assert.ok(lastFooter().includes('(Orchestra:on)'), 'mode-on re-renders the mode chip');
 

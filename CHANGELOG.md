@@ -2,6 +2,40 @@
 
 Notable user-facing changes to Orchestra are recorded here.
 
+## v0.9.3
+
+### Features
+
+- **Plugin-bundle routing:** agent jobs run through discovered plugin bundles, which own rendering,
+  session identity, and harness setup.
+- **`/orch liveview` without an id:** opens the most recent subagent launched from this session.
+  Dispatch a job, then `/orch liveview` — no job id needed. An id still targets a specific job.
+
+### Fixes
+
+- Reject unsupported agent runtimes at dispatch instead of queueing work that cannot run.
+- Report budget exhaustion (turn limit, soft timeout) in consolidated reports and live view,
+  naming completed work so the remaining scope can be redispatched.
+- Repair garbled text in delegation prompts.
+- Surface blocked report delivery in status instead of leaving it indistinguishable from a
+  delivered report.
+- Acknowledge Pi reports only after native admission, so a rejected injection stays visible.
+- `/orch status` reports Orchestra off after `/orch off` in the same session.
+- Pin the installed Pi extension to its Orchestra install record so a stale checkout copy cannot
+  be loaded.
+- Let a readable verdict decide its own reported-failure line, so reports quote the verdict
+  rather than a generic failure.
+
+### Configuration
+
+- **Live view auto-open is off by default** (`liveview_enabled: false`). Manual `/orch liveview`
+  is unaffected.
+- The builder role now includes the TDD skill.
+
+### Improvements
+
+- Added coverage for the installed Pi host end to end, plus Pi control and live-footer lifecycle.
+
 ## v0.9.2
 
 ### Features

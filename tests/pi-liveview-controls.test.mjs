@@ -2,21 +2,61 @@ import assert from 'node:assert/strict';
 import { readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { createJiti } from 'jiti';
 import { createLiveCoreHost, makeContext, text } from './helpers/pi-live-core-host.mjs';
+import { loadOrchestraExtension } from './helpers/orchestra-extension-record.mjs';
 
 // Exercise the real extension's live-view surface against the REAL Orchestra 2
 // core runtime and SQLite queue: the model-callable orch_status(action='liveview',
-// sessionId=...) tool action and the /orch liveview <session-id> slash command
+// sessionId=...) tool action and the /orch liveview [session-id] slash command
 // must both forward to the core-owned live-view operation and render the core's
-// reply (or a native usage warning) readably — never a local success and never a
-// raw transport envelope. No cmux caller context exists in the controlled test
-// environment, so the core truthfully reports live view unavailable; that proves
-// the request reached core and the outcome is core-owned. No cmux tab or focus is
+// reply readably — never a local success and never a raw transport envelope. An
+// omitted slash id forwards core's own default-target selection; the model tool
+// keeps requiring a sessionId. This test owns its routing inputs: the ambient cmux
+// caller ids and the Orchestra dispatch-child marker are cleared before anything
+// loads, so there is no caller context at start and the core truthfully reports
+// live view unavailable; that proves the request reached core and the outcome is
+// core-owned. The scripted fake `cmux` control is installed before the first
+// session starts, so a real cmux is never consulted. No cmux tab or focus is
 // ever touched.
+
+// Clear the routing inputs this test owns before the extension loads or any
+// session starts. The repository suite runs inside an Orchestra dispatch child
+// in a cmux terminal, so an inherited CMUX_WORKSPACE_ID/CMUX_SURFACE_ID would
+// make the core truthfully report live view AVAILABLE (every "unavailable"
+// expectation below would be wrong), and an inherited ORCHESTRA_DISPATCH_BUDGET
+// would make the adapter register no Orchestra tools at all. The scenarios that
+// need a caller inject their fake caller explicitly.
+delete process.env.CMUX_WORKSPACE_ID;
+delete process.env.CMUX_SURFACE_ID;
+delete process.env.ORCHESTRA_DISPATCH_BUDGET;
 
 const repoRoot = join(dirname(fileURLToPath(import.meta.url)), '..');
 const host = createLiveCoreHost({ repoRoot });
+
+// A scripted fake `cmux` on PATH (host.temp is first on PATH) is installed here,
+// before the extension loads and before any session_start, so every cmux control
+// the core attempts for the whole run reaches the fake — a real cmux binary is
+// never consulted. It answers only the read-only `identify` control probe, with a
+// caller object matching the requested workspace/surface, and appends one line
+// per invocation so the test can prove the fake answered. Any other subcommand
+// exits nonzero: it is never a pass-through to a real cmux.
+const cmuxCalls = join(host.temp, 'cmux-calls.log');
+writeFileSync(
+  join(host.temp, 'cmux'),
+  `#!${process.execPath}\n`
+  + 'const fs = require("node:fs");\n'
+  + `fs.appendFileSync(${JSON.stringify(cmuxCalls)}, process.argv.slice(2).join(" ") + "\\n");\n`
+  + 'const a = process.argv.slice(2);\n'
+  + "const flag = (n) => { const i = a.indexOf(n); return i >= 0 ? a[i + 1] : ''; };\n"
+  + "if (a.includes('identify')) {\n"
+  + "  const w = flag('--workspace'), s = flag('--surface');\n"
+  + "  process.stdout.write(JSON.stringify({ caller: { workspace_id: w, surface_id: s, pane_id: 'pane-' + s } }));\n"
+  + '  process.exit(0);\n'
+  + '}\n'
+  + 'process.exit(2);\n',
+  { mode: 0o755 },
+);
+const cmuxCallLog = () => { try { return readFileSync(cmuxCalls, 'utf8'); } catch { return ''; } };
 
 const HOST = 'pi:';
 
@@ -24,8 +64,7 @@ const hooks = new Map();
 const tools = new Map();
 
 try {
-  const jiti = createJiti(import.meta.url);
-  const { default: activate } = await jiti.import('../extensions/pi/orchestra/index.ts');
+  const { activate } = await loadOrchestraExtension({ recordRoot: repoRoot });
   const commands = new Map();
   const entries = [];
   let active = [];
@@ -91,15 +130,37 @@ try {
   assert.equal(host.requests('liveview').length, before + 1, 'the liveview action reaches the core live-view operation');
   const fwd = host.requests('liveview').at(-1);
   assert.equal(fwd.arguments.sessionId, 'some-native-session', 'the sessionId argument is forwarded verbatim');
-  // With no cmux caller context the core truthfully refuses; the tool surfaces a
-  // core error (never a success) naming live view.
-  assert.equal(res.isError, true, 'live view without a cmux caller context is a visible failure, not a success');
-  assert.match(text(res), /live view/i, 'the core live-view reason is surfaced to the model');
+  // The core refuses an id it never dispatched before anything opens, and the
+  // tool surfaces that refusal (never a success). What the model must be able to
+  // act on is WHICH target failed and WHY — not the phrase "live view" — so the
+  // assertion checks the rejection names the forwarded target and its
+  // resolution failure.
+  assert.equal(res.isError, true, 'a live-view request the core refuses is a visible failure, not a success');
+  const resText = text(res);
+  assert.ok(resText.includes('some-native-session'),
+    `the surfaced rejection identifies the target it could not resolve (got: ${resText})`);
+  assert.match(resText, /matches no Orchestra job or job session/i,
+    'the surfaced rejection states the resolution failure, not a generic live-view phrase');
 
   // --- 2: a liveview action with no sessionId is rejected by the core -------
   const noId = await statusTool.execute('t2', { action: 'liveview' }, undefined, undefined, ctx1);
   assert.equal(noId.isError, true, 'liveview requires a sessionId');
   assert.match(text(noId), /sessionId/i, 'the core names the missing sessionId');
+
+  // The default-target marker is the native control's, so a model that invents it
+  // must not reach core: the tool forwards only its documented fields, and the
+  // forged action is still refused as id-less instead of selecting a default.
+  const forgedBefore = host.requests('liveview').length;
+  const forged = await statusTool.execute(
+    't2b', { action: 'liveview', defaultTarget: true }, undefined, undefined, ctx1,
+  );
+  assert.equal(host.requests('liveview').length, forgedBefore + 1,
+    'a liveview action with an invented marker still reaches the core operation');
+  const forgedReq = host.requests('liveview').at(-1);
+  assert.ok(!('defaultTarget' in forgedReq.arguments),
+    `the model tool forwards no undocumented argument (got: ${JSON.stringify(forgedReq.arguments)})`);
+  assert.equal(forged.isError, true, 'an invented defaultTarget cannot activate the default target');
+  assert.match(text(forged), /sessionId/i, 'the forged action is still refused for a missing sessionId');
 
   // --- 3: /orch liveview <id> renders the core reply readably ---------------
   entries.length = 0;
@@ -109,17 +170,42 @@ try {
   assert.equal(host.requests('liveview').length, slashBefore + 1, '/orch liveview forwards to the core live-view operation');
   assert.ok(slashOut.length > 0, '/orch liveview produces output');
   assert.ok(!slashOut.trimStart().startsWith('{'), '/orch liveview renders readable text, not a raw JSON envelope');
-  assert.match(slashOut, /live view/i, '/orch liveview renders the core live-view outcome');
+  // The rendered outcome is the core's own: it names the target it could not
+  // resolve and the reason, rather than adapter wording or a local success.
+  assert.ok(slashOut.includes('some-native-session'),
+    `/orch liveview renders the rejection for the target it was given (got: ${slashOut})`);
+  assert.ok(slashOut.includes(resText.trim()),
+    `/orch liveview renders the core's own resolution failure (got: ${slashOut})`);
 
-  // --- 4: /orch liveview with no id warns on the native path, never reaches core
-  const warnNotes = [];
-  const guardedBefore = host.requests('liveview').length;
-  await command.handler('liveview', makeContext('C1', { notes: warnNotes }));
-  assert.ok(
-    warnNotes.some((n) => /Usage: \/orch liveview/i.test(n)),
-    `/orch liveview with no id shows usage guidance (got: ${JSON.stringify(warnNotes)})`,
-  );
-  assert.equal(host.requests('liveview').length, guardedBefore, '/orch liveview with no id never reaches the core');
+  // --- 4: bare /orch liveview forwards core's default-target selection -------
+  // An omitted id is a core-owned default, never an adapter-side rejection: the
+  // slash command forwards an id-less default-target request and renders the
+  // REAL core's own outcome. This attachment has no confirmed native subagent
+  // session, so core answers with that concrete reason — never a claim that
+  // nothing ran — plus the explicit-id alternative: core-owned text, never
+  // adapter wording, and it is reached even with no cmux caller context because
+  // nothing is confirmed for this attachment.
+  entries.length = 0;
+  const defaultBefore = host.requests('liveview').length;
+  await command.handler('liveview', ctx1);
+  const defaultReqs = host.requests('liveview');
+  assert.equal(defaultReqs.length, defaultBefore + 1,
+    '/orch liveview with no id reaches the core operation instead of a native rejection');
+  const defaultReq = defaultReqs.at(-1);
+  assert.equal(defaultReq.arguments.defaultTarget, true,
+    'an omitted id is forwarded as the core default-target selection');
+  assert.equal(defaultReq.arguments.sessionId, undefined,
+    'an omitted id is forwarded without inventing a sessionId');
+  const defaultOut = outputs();
+  assert.ok(defaultOut.length > 0 && !defaultOut.trimStart().startsWith('{'),
+    `/orch liveview with no id renders readable core text, not a raw envelope (got: ${defaultOut})`);
+  assert.match(defaultOut, /has been confirmed/i,
+    'the rendered reason is core-owned: no native subagent session is confirmed for this attachment');
+  assert.match(defaultOut, /session id/i,
+    'the rendered reason carries the actionable alternative of an explicit id');
+  // The model-facing path is unchanged: an orch_status liveview action with no
+  // sessionId is still refused (section 2), because only this native control
+  // sends the default-target marker.
 
   // --- 5: the slash command advertises liveview for first-token completion ---
   const completions = command.getArgumentCompletions('live');
@@ -132,31 +218,15 @@ try {
   // FRESH initial-mode reply, then applies the core mode to the active-tool set.
   // Live view is available only when a cmux caller context resolves (caller env
   // present AND the cmux control probe succeeds); toggling that boundary flips the
-  // projection. This proves the adapter reflects each fresh payload exactly —
+  // projection. The scripted fake cmux installed at the top of this file answers
+  // the probe, so the caller boundary is the only thing a scenario toggles.
+  // This proves the adapter reflects each fresh payload exactly —
   // action enum, description, and sessionId target help all MATCH the core reply,
   // not a hardcoded expectation — and that the final active-tool set is driven by
   // the core mode even after re-registration. Both directions are exercised:
   // available -> unavailable -> available. No real cmux is touched: a scripted fake
   // answers the control probe, and with no caller env the core truthfully reports
   // the capability unavailable (the path the earlier sections already pinned).
-
-  // A scripted fake `cmux` on PATH (host.temp is already first on PATH) answers
-  // only the read-only `identify` control probe with a caller object matching the
-  // requested workspace/surface, so the presentation probe resolves a pane. Any
-  // other subcommand exits nonzero — it is never a pass-through to a real cmux.
-  writeFileSync(
-    join(host.temp, 'cmux'),
-    `#!${process.execPath}\n`
-    + 'const a = process.argv.slice(2);\n'
-    + "const flag = (n) => { const i = a.indexOf(n); return i >= 0 ? a[i + 1] : ''; };\n"
-    + "if (a.includes('identify')) {\n"
-    + "  const w = flag('--workspace'), s = flag('--surface');\n"
-    + "  process.stdout.write(JSON.stringify({ caller: { workspace_id: w, surface_id: s, pane_id: 'pane-' + s } }));\n"
-    + '  process.exit(0);\n'
-    + '}\n'
-    + 'process.exit(2);\n',
-    { mode: 0o755 },
-  );
 
   // Toggle the cmux caller boundary the core reads at session_start.
   function setCaller(on) {
@@ -210,6 +280,11 @@ try {
     assert.match(fresh.tools.status.description, /live view/i,
       'available: the fresh core description carries the live-view clause');
     assert.ok(active.includes('orch_status'), 'available + mode on: orch_status is active');
+    // The available projection is reachable only through a successful control
+    // probe, and the call log proves the scripted fake served it for THIS
+    // scenario's scratch caller ids — no real cmux target was ever asked.
+    assert.match(cmuxCallLog(), /identify --workspace ws-test --surface surface-test/,
+      'available: the scripted fake cmux answered the control probe (no real cmux consulted)');
   }
 
   // --- 6b: unavailable (no caller) — the projection is withdrawn again ---
@@ -248,6 +323,9 @@ try {
 
   console.log('Pi live-view controls passed');
 } finally {
+  // Leave no injected caller behind for the fixture teardown or its spawns.
+  delete process.env.CMUX_WORKSPACE_ID;
+  delete process.env.CMUX_SURFACE_ID;
   try { hooks.get('session_shutdown')({}, makeContext('C1')); } catch { /* best-effort */ }
   await host.teardown();
   try { rmSync(host.temp, { recursive: true, force: true }); } catch { /* already removed */ }

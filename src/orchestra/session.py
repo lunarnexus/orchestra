@@ -23,6 +23,9 @@ not the adapter):
 * Acknowledge a report through the queue only after a real native ``accepted``
   result — native acceptance means the host queued the report, not that the
   model consumed it.
+* Retain why a prepared report is not being delivered — the real assembly or
+  native-rejection cause and the runs it covers — and report it through the
+  existing status instead of discarding it.
 
 Security invariants:
 
@@ -55,14 +58,14 @@ import threading
 import time
 from collections.abc import Callable, Mapping
 from contextlib import suppress
-from dataclasses import asdict
+from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any
 
 from orchestra import reconcile, results
 from orchestra.artifacts import ArtifactsError, Response, recall
 from orchestra.config import OrchestraConfig
-from orchestra.guidance import CANCELLED_BY_REQUEST
+from orchestra.guidance import BUDGET_EXHAUSTED, CANCELLED_BY_REQUEST
 from orchestra.queue import JobQueue, QueueError
 from orchestra.shutdown import OwnedWorker
 from orchestra.status import render_running_meter, render_status, running_role_counts
@@ -110,20 +113,33 @@ SHUTDOWN_CAUSE = "the session is shutting down"
 
 
 def _default_liveview_factory(config: OrchestraConfig) -> Any:
-    """Build the core :class:`LiveView` for a native Pi + cmux attachment.
+    """Build the core :class:`LiveView` for a native host + cmux attachment.
 
-    The integration boundary: it constructs the core coordinator with the Pi
-    renderer adapter and the cmux presentation adapter and the cmux-derived
-    caller context. The core coordinator itself imports neither Pi nor cmux; only
-    here, at the harness integration seam, are those native adapters wired in, so
-    the same core policy can drive any harness. Returns ``None`` when there is no
-    cmux caller context (e.g. a plain terminal), so LiveView is silently
-    unavailable rather than guessing a target pane. Imports are deferred so an
-    attachment without live-view configuration never pays for the native modules.
+    The integration boundary: it constructs the core coordinator with one renderer
+    per discovered runtime and the cmux presentation adapter and the cmux-derived
+    caller context. The core coordinator itself imports neither a runtime nor
+    cmux; only here, at the harness integration seam, are those native adapters
+    wired in, so the same core policy can drive any harness. Returns ``None`` when
+    there is no cmux caller context (e.g. a plain terminal), so LiveView is
+    silently unavailable rather than guessing a target pane. Imports are deferred
+    so an attachment without live-view configuration never pays for the native
+    modules.
     """
     from orchestra.cmux import CmuxPresentationAdapter, caller_from_env
     from orchestra.liveview import LiveView, LiveViewSettings
-    from orchestra.pi_harness import PiLiveViewRenderer
+    from orchestra.plugins import discover
+
+    # Every discovered runtime MAY supply its own renderer through its bundle's
+    # optional ``make_renderer`` export, so core names no runtime here: the
+    # mapping is the registry, keyed by the runtime name each bundle was
+    # discovered as. A bundle without the export is simply absent, and the
+    # coordinator reports that runtime as having no live-view renderer when
+    # one is requested.
+    renderers = {
+        runtime: entry.make_renderer()
+        for runtime, entry in discover().items()
+        if hasattr(entry, "make_renderer")
+    }
 
     caller = caller_from_env()
     if caller is None:
@@ -137,7 +153,7 @@ def _default_liveview_factory(config: OrchestraConfig) -> Any:
     )
     return LiveView(
         settings,
-        PiLiveViewRenderer(),
+        renderers,
         CmuxPresentationAdapter(),
         caller,
     )
@@ -282,6 +298,32 @@ def _readable(fd: int, timeout: float | None) -> bool:
     return bool(readable)
 
 
+def _rejection_reason(message: Mapping[str, Any]) -> str:
+    """The real cause a host reported with a rejected delivery.
+
+    Read from the ``error`` field of the ``native_result`` frame, the reason the
+    frozen wire contract carries. A rejection that states no reason is reported
+    as having none rather than being given an invented cause.
+    """
+    error = message.get("error")
+    if isinstance(error, str) and error.strip():
+        return f"native host rejected the report: {error.strip()}"
+    return "native host rejected the report (no reason reported)"
+
+
+@dataclass(frozen=True)
+class ReportDeliveryFailure:
+    """Why one prepared report is not being delivered, and which runs it covers.
+
+    In-memory session state for the existing status view: it records the real
+    assembly or native-rejection cause rather than a bare failed flag, so the
+    block stays diagnosable. Nothing here is persisted to the queue.
+    """
+
+    reason: str
+    run_ids: tuple[str, ...]
+
+
 class SessionRuntime:
     """One core session runtime bound to a single native runtime session.
 
@@ -359,7 +401,10 @@ class SessionRuntime:
         # At most one prepared report awaiting native delivery.
         self._prepared: dict[str, Any] | None = None
         self._delivery_request_id: str | None = None
-        self._delivery_failed = False
+        # The retained cause of the current delivery block (None while delivery
+        # is proceeding normally). Set by a report-assembly failure or a native
+        # rejection; cleared only by a real native acceptance.
+        self._delivery_failure: ReportDeliveryFailure | None = None
 
         # Evaluation coalescing and the single active-work timer.
         self._evaluating = False
@@ -389,6 +434,15 @@ class SessionRuntime:
         self._liveview_lock = threading.Lock()
         self._liveview_warned = False
         self._liveview_native: dict[str, str] = {}
+        # The latest subagent launch CONFIRMED for this attachment: the job id of
+        # the most recent trusted identity frame for a job this session owns.
+        # It is the default target of an id-less on-demand request (a native user
+        # control's omission), recorded independently of whether any viewer
+        # opened and never cleared, so it stays eligible after that subagent
+        # completes. In-memory and attachment-scoped: no queue row, no durable
+        # state, and no other attachment's launches.
+        self._liveview_launch: str | None = None
+
         # Transient per-run task display names, captured at dispatch from the
         # caller-supplied taskLabel (preserved whole) or a shortened assignment
         # goal. Keyed by run id so a run's builder and automatic verifier share
@@ -559,7 +613,11 @@ class SessionRuntime:
             }
         if operation == "status":
             data = status_query(self._queue, self._parent_session)
-            return {"text": render_status(data, self._mode)}
+            text = render_status(data, self._mode)
+            failure = self._delivery_failure_lines()
+            if failure:
+                text += "\n" + "\n".join(failure) + "\n"
+            return {"text": text}
         # Unreachable: _handle_request routes only READ_OPERATIONS here.
         raise ProtocolError(f"operation {operation!r} is not handled")  # pragma: no cover
 
@@ -847,7 +905,10 @@ class SessionRuntime:
         path are native runtime facts (from the harness's own ``get_state``),
         never prompt text. A frame for an unknown, foreign, or already-terminal
         job opens nothing: ownership and liveness come from the authoritative
-        queue, and an unavailable/auto-disabled view opens nothing. After a
+        queue, and an unavailable/auto-disabled view opens nothing. Every frame
+        that does prove an owned launch also records its job as this attachment's
+        latest confirmed launch -- the default target of an id-less on-demand
+        request -- whether or not a viewer opens here. After a
         successful open the mapping lets a later authoritative terminal
         transition autoclose exactly this viewer; a job that went terminal in the
         race window is closed/retained immediately.
@@ -857,15 +918,21 @@ class SessionRuntime:
         with self._liveview_lock:
             if self._closed:
                 return
-            view = self._ensure_liveview()
-            if view is None or not view.automatic_open_enabled:
-                return  # no cmux caller context, or auto opening disabled (on-demand still works)
             try:
                 job = self._queue.get_job(job_id)
             except Exception:  # noqa: BLE001 - unknown/foreign job cannot open a tab
                 return
             if job.parent_session != self._parent_session or job.run_id != run_id:
                 return  # foreign: not this session's owned job
+            # Ownership comes from the authoritative queue and the native id comes
+            # from the job's own runtime, so this attachment saw a subagent launch.
+            # Recorded BEFORE the automatic-opening gates: auto-off, no caller
+            # context, an unavailable view, or a failed open never loses it, and it
+            # is never cleared here, so it outlives the job's own completion.
+            self._liveview_launch = job_id
+            view = self._ensure_liveview()
+            if view is None or not view.automatic_open_enabled:
+                return  # no cmux caller context, or auto opening disabled (on-demand still works)
             if job.is_terminal:
                 return  # identity-after-terminal race: nothing live to follow
             available, detail = view.availability()
@@ -874,8 +941,14 @@ class SessionRuntime:
                 return
             if not isinstance(native_file, str) or not native_file:
                 return  # no confirmed path from the native runtime: no empty tab
+            runtime = self._job_runtime(job)
+            if runtime is None:
+                # A job whose role resolves to no runtime has no renderer to open
+                # through; ownership and liveness are already proven above.
+                return
             result = view.open_for(
                 native_id,
+                runtime=runtime,
                 confirmed_source=Path(native_file),
                 role=job.role,
                 task_name=self._run_titles.get(run_id, ""),
@@ -930,23 +1003,42 @@ class SessionRuntime:
         return status
 
     def _run_failed(self, snap: Any, run_id: str) -> bool:
-        """True when a run holds ANY hard non-success OR any reported-verdict failure.
+        """True when a run holds a retention-worthy hard non-success OR a reported-verdict failure.
 
         A run's reported-failure verdict failure is read through the shared
-        advisory parser (the job's own final answer only). A run is considered
-        failed as soon as one job's queue status is not ``succeeded`` (a hard
-        non-success) or one succeeded job reports a failure verdict. This single
-        boolean drives the close policy for every eligible automatic viewer in
-        the run, so a succeeded builder whose verifier failed is retained too.
+        advisory parser (the job's own final answer only). Budget-exhausted
+        failures are not retention reasons -- they are a scheduling failure to
+        decompose, not an error to inspect -- and neither are the skips their
+        failure cascades: a tracked run's prerequisites are always jobs of
+        that same run, so a skipped job's governing non-budget failed
+        prerequisite is weighed by the failed branch above. Every other hard
+        non-success retains, as does failure evidence that cannot be read, so
+        a succeeded builder whose verifier failed is retained too.
         """
         for job in snap.jobs:
             if job.run_id != run_id:
                 continue
-            if job.status != "succeeded":
-                return True
-            with suppress(Exception):  # a verdict read never fails settlement
-                if results.reports_failure(self._state_dir, run_id, job):
+            if job.status == "succeeded":
+                with suppress(Exception):  # a verdict read never fails settlement
+                    if results.reports_failure(self._state_dir, run_id, job):
+                        return True
+            elif job.status == "failed":
+                if not self._job_budget_exhausted(job):
                     return True
+        return False
+
+    def _job_budget_exhausted(self, job: Any) -> bool:
+        """True when the job's recorded failure category is budget_exhausted.
+
+        Reads the job's own recorded Response records -- the same artifacts
+        the report path reads, never report headers or returned prose. Any
+        evidence that cannot be read keeps the conservative False, so the
+        job is treated as a retained failure.
+        """
+        with suppress(Exception):  # unreadable evidence: treat as a retained failure
+            for record in reversed(recall(self._state_dir, job.run_id, job.job_id)):
+                if isinstance(record, Response):
+                    return record.failure_category == BUDGET_EXHAUSTED
         return False
 
     def _collect_terminal_actions(self, snap: Any) -> list[tuple[str, str, str, bool, bool]]:
@@ -1037,39 +1129,63 @@ class SessionRuntime:
                             flush=True,
                         )
 
-    def _resolve_liveview_target(self, target: str) -> tuple[str, str | None]:
+    def _resolve_liveview_target(self, target: str) -> tuple[str, str, str]:
         """Resolve an on-demand target to the native session id to open.
 
-        A known Orchestra job id — the identifier printed in the dispatch
-        acknowledgement (``#<seq> <run_id>:<sequence> (<role>)``) and in each
-        report job line — resolves through the configured harness mapping to the
-        subagent's actual native session id (the worker session launched for that
-        job), NEVER the originating/parent session shown in the report header.
-        This reuses :meth:`_pi_worker_session_id`, so the ``orchestra-worker-``
-        prefix and the ``:`` -> ``-`` shape are defined in exactly one place and
-        are never applied blindly to arbitrary input.
+        Both supported inputs resolve to one Orchestra job before anything
+        opens:
 
-        A target that is not a known job id — a native session id, including the
-        parent a user deliberately asks to view — passes through unchanged: an
-        arbitrary supported local session remains intentionally viewable, so
-        there is no ownership ban on this read-only operation. A known job whose
-        harness has no live-view mapping (e.g. a shell job) raises an actionable
-        error rather than inventing a session.
+        - A known Orchestra job id — the identifier printed in the dispatch
+          acknowledgement (``#<seq> <run_id>:<sequence> (<role>)``) and in each
+          report job line — resolves through the configured harness mapping to
+          the subagent's actual native session id (the worker session launched
+          for that job), NEVER the originating/parent session shown in the
+          report header. The id itself comes from that runtime's bundle (see
+          :meth:`_native_session_id`), never from a shape applied blindly to
+          arbitrary input.
+        - That job's native session id — matched against the SAME harness
+          mapping over the known jobs (:meth:`_job_for_native_session`), so it
+          resolves to its owning job and opens through the same path as the job
+          id. The runtime is never guessed from the raw id's shape.
 
-        Returns the native session id to open plus the resolved job id (or
-        ``None`` when the target was passed through as a native id).
+        A target that matches neither — a session Orchestra never dispatched or
+        an unknown id — is rejected with an actionable error: no external
+        session search and no pass-through of unrelated ids. A known job whose
+        runtime is implemented by no discovered plugin (e.g. a shell job) raises
+        an actionable error rather than inventing a session.
+
+        Returns the native session id to open, the resolved job id, and the
+        runtime that job's role selects (the renderer the coordinator picks).
         """
         try:
             job = self._queue.get_job(target)
         except QueueError:
-            return target, None
-        worker_id = self._pi_worker_session_id(job)
-        if worker_id is None:
+            job = self._job_for_native_session(target)
+        if job is None:
             raise ValueError(
-                f"job {job.job_id} uses a harness with no live view; pass its "
-                "native session id directly if it is viewable"
+                f"liveview target {target!r} matches no Orchestra job or job "
+                "session; pass the job id from the acknowledgement/report or "
+                "that job's native session id"
             )
-        return worker_id, job.job_id
+        runtime = self._job_runtime(job)
+        native_id = self._native_session_id(job)
+        if native_id is None or runtime is None:
+            raise ValueError(f"job {job.job_id} uses a harness with no live view")
+        return native_id, job.job_id, runtime
+
+    def _job_for_native_session(self, native_id: str) -> Any:
+        """The known Orchestra job whose mapped native session id matches.
+
+        Reuses the SAME harness mapping :meth:`_native_session_ids` computes
+        for every job, so a job's native session id resolves to its owning job
+        with no second id scheme and no runtime guessed from the id's shape.
+        An id matching no known job yields ``None`` (rejected upstream): no
+        external session search.
+        """
+        for job in self._queue.list_jobs():
+            if self._native_session_id(job) == native_id:
+                return job
+        return None
 
     def _task_name_for_job(self, job: Any) -> str:
         """Resolve a known job's tab-title task name for an on-demand view.
@@ -1112,25 +1228,56 @@ class SessionRuntime:
         already enforced before this operation is reached. The ``sessionId``
         accepts either an Orchestra job id from the dispatch acknowledgement or
         report (resolved to the subagent's native session, never the parent) or
-        an arbitrary native session id (passed through, including a deliberately
-        viewed parent). The source path is resolved from the native runtime, never
-        taken from the request; an arbitrary on-demand source that is not readable
-        fails fast rather than opening an empty viewer.
+        that job's native session id (resolved to its owning job through the
+        same mapping); a target matching neither is rejected. The source path is
+        resolved from the native runtime, never taken from the request; an
+        on-demand source that is not readable fails fast rather than opening an
+        empty viewer.
+
+        An omitted id is a native user control's default request: only that
+        control sets ``defaultTarget``, and core then targets this attachment's
+        latest confirmed subagent launch -- tracked from the trusted identity
+        frames, so it needs no automatic opening and stays eligible after that
+        subagent completed. When this attachment has none, the request reports
+        exactly what is missing -- no native subagent session confirmed for this
+        attachment, never an assertion that nothing launched -- instead of
+        guessing a target or opening an empty viewer. An id-less request without
+        the marker -- the shape the agent-facing tool sends -- keeps requiring an
+        explicit ``sessionId``, and an explicit id always resolves as above.
 
         A viewer opened for a known Orchestra job is enrolled in the core's
         authoritative completion observation so it shows the same terminal-status
         footer as an automatic viewer, but it is never autoclosed: a manual viewer
-        is not autoclose-eligible regardless of the autoclose settings. An
-        arbitrary (non-job) session has no authoritative job outcome, so it gets
-        no invented terminal status.
+        is not autoclose-eligible regardless of the autoclose settings.
         """
         session_id = arguments.get("sessionId")
         if not isinstance(session_id, str) or not session_id.strip():
-            raise ValueError("liveview requires a sessionId")
-        # A job id resolves to its subagent's native session through the harness
-        # mapping; a native id passes through. Runs before the view lock: it only
-        # reads authoritative queue/config state, never native control.
-        target, job_id = self._resolve_liveview_target(session_id.strip())
+            # The core-owned default applies only to a native control's omission
+            # (a strict boolean marker; the model tool never sends one, so an
+            # id-less tool call keeps its required-sessionId error). The recorded
+            # job id then resolves through the same single job -> native mapping as
+            # an explicit id, so ownership, dedupe, and the footer are unchanged.
+            if arguments.get("defaultTarget") is not True:
+                raise ValueError("liveview requires a sessionId")
+            with self._liveview_lock:
+                default_job = self._liveview_launch
+            if default_job is None:
+                # Only this attachment's own identity frames can confirm a
+                # launch, so the reason names the missing confirmation rather
+                # than claiming nothing ran (a launch whose native report failed
+                # is indistinguishable from none here).
+                raise ValueError(
+                    "no Orchestra subagent session has been confirmed for this "
+                    "attachment yet, so there is nothing to view; pass the job id "
+                    "from the dispatch acknowledgement/report or that job's native "
+                    "session id"
+                )
+            session_id = default_job
+        # A job id resolves to its subagent's native session and a native id
+        # resolves to its owning job, both through the harness mapping. Runs
+        # before the view lock: it only reads authoritative queue/config state,
+        # never native control.
+        target, job_id, runtime = self._resolve_liveview_target(session_id.strip())
         role = ""
         task_name = ""
         if job_id is not None:
@@ -1166,7 +1313,11 @@ class SessionRuntime:
             # A user-requested viewer is never autoclose-eligible (default flag);
             # it still records its job's authoritative terminal status as a footer.
             result = view.open_for(
-                target, role=role, task_name=task_name, autoclose_eligible=False
+                target,
+                runtime=runtime,
+                role=role,
+                task_name=task_name,
+                autoclose_eligible=False,
             )
             if (
                 result.opened
@@ -1201,35 +1352,52 @@ class SessionRuntime:
             "text": f"Live view {state} for session {target}.\n",
         }
 
-    def _pi_worker_session_id(self, job: Any) -> str | None:
-        """The Pi worker session id for ``job``, or ``None`` if it is not a Pi job.
+    def _job_runtime(self, job: Any) -> str | None:
+        """The agent runtime ``job``'s own role selects, or ``None`` if unresolved.
 
-        The single Pi harness->worker-id mapping, reused by both the native
-        session-id projection and the on-demand live-view target resolution, so
-        the ``orchestra-worker-`` prefix and the role->harness check live in one
-        place and are never duplicated. Derived from the SAME plugin session-id
-        function used to launch Pi (via :func:`worker_session_id`), and only for
-        a job whose role's configured harness is Pi; a shell/Hermes or unknown
-        role, or a runtime with no configuration, yields ``None`` rather than a
-        guessed id.
+        The single role -> runtime resolution every live-view decision reads, so
+        the renderer and the native session id come from one lookup and no runtime
+        is inferred from the caller, a default role, or an id's shape. ``None``
+        covers an unknown role, a role whose harness config no longer resolves, and
+        a no-config runtime.
         """
         if self._config is None:
             return None
-        from orchestra.pi_harness import worker_session_id
-
         role = self._config.catalog.roles.get(job.role)
         if role is None:
             return None
         harness = self._config.harnesses.get(role.harness_config)
-        if harness is None or harness.harness != "pi":
+        if harness is None:
             return None
-        return worker_session_id(job.job_id)
+        return harness.harness
+
+    def _native_session_id(self, job: Any) -> str | None:
+        """The native session id the runtime for ``job`` names, or ``None``.
+
+        The single job -> native-id mapping, reused by both the native
+        session-id projection and the on-demand live-view target resolution. The
+        name itself is the runtime's: it comes from that runtime's discovered
+        bundle's optional ``native_session_id`` export, so core holds no runtime's
+        naming. A job whose role resolves to no discovered runtime (or a no-config
+        runtime), or whose bundle exports no ``native_session_id``, yields
+        ``None`` rather than a guessed id.
+        """
+        from orchestra.plugins import discover
+
+        runtime = self._job_runtime(job)
+        if runtime is None or runtime not in discover():
+            return None
+        entry = discover()[runtime]
+        native_session_id = getattr(entry, "native_session_id", None)
+        if native_session_id is None:
+            return None
+        return native_session_id(job.job_id)
 
     def _native_session_ids(self, snap: Any) -> list[str]:
-        """Native Pi session handles for the session's owned Pi jobs.
+        """Native session handles for the session's owned agent jobs.
 
-        Uses :meth:`_pi_worker_session_id` (the shared harness mapping) for every
-        job in the snapshot, deduplicating the result. These are transient
+        Uses :meth:`_native_session_id` (the shared job -> native-id mapping) for
+        every job in the snapshot, deduplicating the result. These are transient
         transport handles for the native renderer: nothing is cached here and no
         queue row or cost data is copied. A runtime with no configuration has no
         harness mapping and emits an empty list (injected no-config tests).
@@ -1237,14 +1405,14 @@ class SessionRuntime:
         Completed jobs are included so the native footer keeps showing the
         session's finished usage, INCLUDING attachment-baseline runs. The
         baseline only suppresses REPORT replay; it must never erase accounting,
-        so a completed Pi job from a prior attach still yields its id. Foreign
-        sessions and non-Pi roles are still excluded (they are not this
-        session's subagent usage).
+        so a completed job from a prior attach still yields its id. Foreign
+        sessions and jobs whose runtime resolves to no discovered plugin are still
+        excluded (they are not this session's subagent usage).
         """
         ids: list[str] = []
         seen: set[str] = set()
         for job in snap.jobs:
-            session_id = self._pi_worker_session_id(job)
+            session_id = self._native_session_id(job)
             if session_id is not None and session_id not in seen:
                 seen.add(session_id)
                 ids.append(session_id)
@@ -1713,14 +1881,19 @@ class SessionRuntime:
                     self._queue.acknowledge_report(self._parent_session, run_ids)
                     self._prepared = None
                     self._delivery_request_id = None
-                    self._delivery_failed = False
+                    self._delivery_failure = None
                 else:
-                    # A rejection is visible and never advances membership. No
-                    # retry loop is introduced; the report stays prepared-but-
-                    # unsent so it remains inspectable and explicit host action
-                    # can recover.
+                    # A rejection is visible and never advances membership. The
+                    # host's real reason and the runs the prepared report covers
+                    # are retained instead of discarded, so status names the
+                    # block. No retry loop is introduced; the report stays
+                    # prepared-but-unsent so it remains inspectable and explicit
+                    # host action can recover.
                     self._delivery_request_id = None
-                    self._delivery_failed = True
+                    self._delivery_failure = ReportDeliveryFailure(
+                        reason=_rejection_reason(message),
+                        run_ids=tuple((self._prepared or {}).get("run_ids", ())),
+                    )
         if acknowledged:
             self.request_evaluation()
 
@@ -1802,16 +1975,19 @@ class SessionRuntime:
                 }
             )
 
-            if self._prepared is None and snap.ready and not self._delivery_failed:
+            if self._prepared is None and snap.ready and self._delivery_failure is None:
                 try:
                     self._prepared = self._assemble(snap.ready_run_ids, snap)
-                except Exception:  # noqa: BLE001 - assembly failure is visible, never a crash
-                    self._delivery_failed = True
+                except Exception as exc:  # noqa: BLE001 - assembly failure is visible, never a crash
+                    self._delivery_failure = ReportDeliveryFailure(
+                        reason=f"report assembly raised {type(exc).__name__}: {exc}",
+                        run_ids=tuple(snap.ready_run_ids),
+                    )
 
             if (
                 self._prepared is not None
                 and self._delivery_request_id is None
-                and not self._delivery_failed
+                and self._delivery_failure is None
                 and self.native_available
             ):
                 self._request_delivery()
@@ -1824,6 +2000,22 @@ class SessionRuntime:
             terminal_actions = self._collect_terminal_actions(snap)
 
         self._settle_terminal_viewers(terminal_actions)
+
+    def _delivery_failure_lines(self) -> list[str]:
+        """Status lines for the current delivery block, empty when none exists.
+
+        The delivery state is session-runtime state, not a queue fact, so it is
+        composed here and appended to the queue-derived status text.
+        """
+        failure = self._delivery_failure
+        if failure is None:
+            return []
+        runs = ", ".join(failure.run_ids) if failure.run_ids else "(none)"
+        return [
+            "Report delivery blocked:",
+            f"  runs: {runs}",
+            f"  reason: {failure.reason}",
+        ]
 
     def _assemble(
         self, run_ids: tuple[str, ...], snap: Any
@@ -1866,7 +2058,7 @@ class SessionRuntime:
         # A prepared-but-failed delivery is not outstanding: it stays for
         # inspection but never becomes a silent retry loop.
         outstanding = snap.active or (
-            self._prepared is not None and not self._delivery_failed
+            self._prepared is not None and self._delivery_failure is None
         )
         if outstanding:
             self._next_due = self._monotonic() + self._interval

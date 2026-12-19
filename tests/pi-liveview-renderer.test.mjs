@@ -27,7 +27,7 @@ import {
   sourceRenderFingerprint,
   toolRenderers,
   UnsupportedToolRendererError,
-} from "../extensions/pi/liveview/viewer.mjs";
+} from "../plugins/pi/liveview/viewer.mjs";
 
 const ANSI = /\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b\]133;[A-C]\x07|\x1b\]8;;[^\x07\x1b]*(\x07|\x1b\\)/g;
 // 24-bit colour set sequences: foreground (text colour) vs background (panel).
@@ -116,7 +116,7 @@ function vtScrollbackTrace(raw, { height = 12 } = {}) {
   return { viewport: screen.join("\n"), scrollback };
 }
 
-const VIEWER = fileURLToPath(new URL("../extensions/pi/liveview/viewer.mjs", import.meta.url));
+const VIEWER = fileURLToPath(new URL("../plugins/pi/liveview/viewer.mjs", import.meta.url));
 
 // --- minimal saved-session line builders (native format v3 entries) ---------
 const hdr = (id) => JSON.stringify({ type: "session", version: 3, id, timestamp: "t", cwd: "/tmp" });

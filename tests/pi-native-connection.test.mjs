@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { mkdtempSync, writeFileSync, readFileSync, rmSync, mkdirSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { createJiti } from 'jiti';
+import { loadOrchestraExtension } from './helpers/orchestra-extension-record.mjs';
 
 // Native-connection ownership regressions for the Pi translator, against a
 // controlled self-contained `__session` core stub (no real core, models, live
@@ -135,8 +135,7 @@ const steers = [];
 let active = [];
 
 try {
-  const jiti = createJiti(import.meta.url);
-  const { default: activate } = await jiti.import('../extensions/pi/orchestra/index.ts');
+  const { activate } = await loadOrchestraExtension({ recordRoot: temp });
   await activate({
     on: (name, handler) => hooks.set(name, handler),
     registerTool: (t) => { tools.set(t.name, t); active.push(t.name); },

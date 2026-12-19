@@ -3,13 +3,14 @@
 from __future__ import annotations
 
 import sqlite3
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from pathlib import Path
 
 import pytest
 
+from orchestra.artifacts import Response, recall
 from orchestra.config import OrchestraConfig, load_orchestra_config
-from orchestra.dispatcher import recorded_reasons, run
+from orchestra.dispatcher import run
 from orchestra.guidance import (
     ALL_SUCCEEDED,
     BUDGET_EXHAUSTED,
@@ -26,8 +27,8 @@ from orchestra.guidance import (
     reports_failure_line,
     return_hint,
 )
+from orchestra.harness import Budgets, CommandJob, Handle, Outcome
 from orchestra.queue import JobQueue
-from orchestra.shell import ShellHarness
 from orchestra.submit import Assignment, submit
 
 PROMPTS = {
@@ -50,7 +51,7 @@ roles:
   builder:
     enabled: manual
     dispatch_hint: Return builder changes.
-    harness_config: shell
+    harness_config: pi
     model: "m1"
     env: {}
     skills: []
@@ -58,7 +59,7 @@ roles:
   verifier:
     enabled: auto
     dispatch_hint: Return verdict and evidence.
-    harness_config: shell
+    harness_config: pi
     model: "m1"
     env: {}
     skills: []
@@ -66,7 +67,7 @@ roles:
   runner:
     enabled: manual
     dispatch_hint: Return runner output.
-    harness_config: shell
+    harness_config: pi
     model: "m1"
     env: {}
     skills: []
@@ -87,9 +88,9 @@ default_mode: 'off'
 """
 
 HARNESSES_YAML = """
-shell:
-  harness: shell
-  command: ["sh", "-c"]
+pi:
+  harness: pi
+  command: ["pi"]
 """
 
 
@@ -316,22 +317,70 @@ def test_acknowledgement_present_and_missing() -> None:
         acknowledgement({})
 
 
-def _dispatch(
-    config: OrchestraConfig,
-    queue: JobQueue,
-    argv: tuple[str, ...],
-) -> str:
+class _ScenarioHandle:
+    """Handle for :class:`_ScenarioHarness`; nothing is ever launched."""
+
+    on_launch: Callable[[int, float | None], None] | None = None
+
+
+class _ScenarioHarness:
+    """Deterministic agent harness reporting one canned outcome per job.
+
+    It stands in for a real agent runtime so the journeys still exercise the
+    supported submission path -- Submit's gate and assembled prompt, the queue,
+    and the dispatcher's recorded outcome -- with no host, no model, and no
+    external command. What varies between scenarios is exactly what a runtime
+    reports: success, a plain failure, or a budget-limited wrap-up.
+    """
+
+    def __init__(self, outcome: Outcome) -> None:
+        self._outcome = outcome
+
+    def new_handle(self) -> Handle:
+        return _ScenarioHandle()
+
+    def execute(
+        self, job: CommandJob, budgets: Budgets, handle: Handle | None = None
+    ) -> Outcome:
+        return self._outcome
+
+    def terminate(self, handle: Handle, reason: str | None = None) -> None:
+        return None
+
+
+def _outcome(
+    *,
+    success: bool,
+    output: str = "",
+    reason: str | None = None,
+    failure_category: str | None = None,
+) -> Outcome:
+    """One canned runtime outcome; a failure names its own recorded cause."""
+    return Outcome(
+        success=success,
+        exit_status=0 if success else 1,
+        output=output,
+        error="",
+        started_at=0.0,
+        finished_at=1.0,
+        reason=reason,
+        failure_category=failure_category,
+    )
+
+
+def _dispatch(config: OrchestraConfig, queue: JobQueue, outcome: Outcome) -> str:
+    """Submit one normal agent assignment and execute it deterministically."""
     submission = submit(
         config.runtime.state_dir,
         queue,
         config,
         "sess-main",
-        [Assignment(goal="run", role="runner", payload=argv)],
+        [Assignment(goal="run", role="runner")],
     )
     run(
         queue,
         config.runtime.state_dir,
-        ShellHarness(),
+        _ScenarioHarness(outcome),
         submission.run_id,
         global_limit=4,
         per_session_limit=4,
@@ -340,14 +389,28 @@ def _dispatch(
     return submission.run_id
 
 
+def _recorded_categories(state_dir: Path, run_id: str) -> dict[str, str]:
+    """The failure categories the dispatcher recorded for this run's jobs.
+
+    Guidance categorizes a run from recorded causes, so the journeys read the
+    same persisted categories Results reads instead of reconstructing them.
+    """
+    categories: dict[str, str] = {}
+    for record in recall(state_dir, run_id):
+        if isinstance(record, Response) and record.failure_category is not None:
+            categories[record.job_id] = record.failure_category
+    return categories
+
+
 def test_integration_success_derives_all_succeeded_hint(
     tmp_path: Path, config: OrchestraConfig
 ) -> None:
     queue = JobQueue(tmp_path / "ok.db")
     try:
-        run_id = _dispatch(config, queue, ("true",))
-        reasons = recorded_reasons(config.runtime.state_dir, run_id)
-        category = derive_return_category(queue, run_id, reasons)
+        run_id = _dispatch(config, queue, _outcome(success=True, output="the work is done"))
+        category = derive_return_category(
+            queue, run_id, _recorded_categories(config.runtime.state_dir, run_id)
+        )
         assert category == ALL_SUCCEEDED
         assert return_hint(PROMPTS, category) == "all good"
     finally:
@@ -359,9 +422,10 @@ def test_integration_failure_derives_hard_failure_hint(
 ) -> None:
     queue = JobQueue(tmp_path / "bad.db")
     try:
-        run_id = _dispatch(config, queue, ("false",))
-        reasons = recorded_reasons(config.runtime.state_dir, run_id)
-        category = derive_return_category(queue, run_id, reasons)
+        run_id = _dispatch(config, queue, _outcome(success=False, output="boom"))
+        category = derive_return_category(
+            queue, run_id, _recorded_categories(config.runtime.state_dir, run_id)
+        )
         assert category == HARD_FAILURE
         assert return_hint(PROMPTS, category) == "hard failed"
     finally:
@@ -373,14 +437,21 @@ def test_integration_budget_wrap_up_reason_derives_budget_exhausted_hint(
 ) -> None:
     queue = JobQueue(tmp_path / "budget.db")
     try:
-        run_id = _dispatch(config, queue, ("false",))
-        job_id = queue.list_jobs(run_id)[0].job_id
-        # Simulate exactly what a budget-limited plugin records: the failed
-        # job's Response records the budget category separately from its text.
-        category = derive_return_category(
+        run_id = _dispatch(
+            config,
             queue,
-            run_id,
-            {job_id: BUDGET_EXHAUSTED},
+            # Exactly what a budget-limited plugin reports: a failed outcome
+            # whose reason marks the wrap-up and whose recorded category is the
+            # budget one, carried separately from the text it returned.
+            _outcome(
+                success=False,
+                output="partial work",
+                reason="budget wrap-up: turn limit reached",
+                failure_category=BUDGET_EXHAUSTED,
+            ),
+        )
+        category = derive_return_category(
+            queue, run_id, _recorded_categories(config.runtime.state_dir, run_id)
         )
         assert category == BUDGET_EXHAUSTED
         assert return_hint(PROMPTS, category) == "budget hit"
@@ -442,9 +513,10 @@ def test_is_semantic_failure_false_on_absent() -> None:
 
 # --- owner-approved broad reported-failure line (shared parser) -------------
 # A single line pairing a verdict mention with a fail* token (case-insensitive)
-# is a reported failure, even in heading/emphasis forms the colon-only parser
-# never matched. Both tokens must fall on the SAME line; a lone 'fail' without a
-# verdict never matches; success/neutral/unknown behaviour is otherwise intact.
+# is a reported-failure candidate, even in heading/emphasis forms the colon-only
+# parser never matched. Both tokens must fall on the SAME line; a lone 'fail'
+# without a verdict never matches. reports_failure_line is the raw matcher;
+# is_semantic_failure lets a verdict value readable on that same line decide it.
 
 
 def test_reports_failure_line_catches_heading_and_mixed_case() -> None:
@@ -483,9 +555,19 @@ def test_is_semantic_failure_true_on_heading_failed_verdict() -> None:
     assert is_semantic_failure("## Verification Verdict: FAILED") is True
 
 
-def test_is_semantic_failure_pass_elsewhere_still_fails_on_broad_line() -> None:
-    # A line pairing verdict + fail wins even if a success word also appears.
-    assert is_semantic_failure("Verdict: PASS overall but the FINAL VERDICT is FAIL") is True
+def test_is_semantic_failure_readable_verdict_decides_its_own_line() -> None:
+    # Precedence decision: a verdict value the colon parser can read ON the
+    # failing line decides that line, so trailing prose that merely mentions
+    # fail no longer overturns it. A line with no readable value is still
+    # decided by the broad pairing (next test).
+    assert is_semantic_failure("Verdict: PASS overall but the FINAL VERDICT is FAIL") is False
+
+
+def test_is_semantic_failure_unreadable_verdict_line_still_fails() -> None:
+    # A clearable line needs a readable value on THAT line: heading forms carry
+    # none, and a readable success never clears a later failing line.
+    assert is_semantic_failure("## Verification Verdict: FAILED") is True
+    assert is_semantic_failure("**Verdict: PASS** (0 failed)\n## Final Verdict: FAILED") is True
 
 
 def test_is_semantic_failure_success_neutral_unknown_preserved() -> None:
@@ -498,8 +580,8 @@ def test_is_semantic_failure_success_neutral_unknown_preserved() -> None:
 
 # --- formatted verdict: trailing explanation / Markdown emphasis -------------
 # The verdict VALUE must be recognized independently of trailing Markdown
-# emphasis closers (``**``) or explanatory prose. The broad failure-line
-# pattern remains unchanged and wins whenever a fail token shares the line.
+# emphasis closers (``**``) or explanatory prose. A recognized success value
+# also decides its own reported-failure line, counts and prose included.
 
 
 def test_extract_verdict_markdown_bold_trailing_explanation() -> None:
@@ -544,10 +626,15 @@ def test_is_semantic_failure_false_on_formatted_pass() -> None:
     assert is_semantic_failure("Verdict: completed successfully") is False
 
 
-def test_is_semantic_failure_formatted_pass_with_broad_fail_wins() -> None:
-    # Even when extract_verdict resolves a success word, a same-line fail token
-    # makes the broad failure line win.
-    assert is_semantic_failure("**Verdict: PASS** \u2014 no failures") is True  # fail on line
+def test_is_semantic_failure_pass_with_test_counts_is_not_a_failure() -> None:
+    # Regression for the reported false disagreement: a readable PASS is not
+    # overturned by same-line test counts or failure prose -- those describe the
+    # suite, not a second verdict.
+    assert is_semantic_failure("**Verdict: PASS** \u2014 no failures") is False
+    assert is_semantic_failure(
+        "**Verdict: PASS** \u2014 the recorded gate (5 passed, 0 failed, 5 collected)"
+    ) is False
+    assert is_semantic_failure("Verdict: PASS \u2014 1 failed") is False
 
 
 # --- reported bug: recognized verdict token must not absorb trailing prose ---
@@ -556,7 +643,8 @@ def test_is_semantic_failure_formatted_pass_with_broad_fail_wins() -> None:
 # still swallowed the following prose word (``pass with``), flipping a clear
 # success into a reported failure. A recognized verdict VALUE is a single token
 # (or the multi-word neutral phrase); trailing explanatory prose is never part
-# of the verdict. The broad same-line fail* matcher is untouched and still wins.
+# of the verdict. The broad same-line matcher is untouched; a readable value on
+# the line decides it.
 
 
 def test_extract_verdict_pass_with_trailing_prose_is_not_a_failure() -> None:

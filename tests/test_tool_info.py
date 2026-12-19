@@ -158,8 +158,9 @@ def test_tool_info_liveview_target_guides_to_job_id_not_parent(
     Behavioral contract (not exact wording): both the status description and the
     ``sessionId`` parameter must instruct that viewing a subagent uses the
     Orchestra job id from the acknowledgement/report, and must distinguish that
-    from the parent session id shown in the report header. Markers keep the
-    editable wording free to reword without breaking the contract.
+    from the parent session id shown in the report header. The job's native
+    session id also identifies that same Orchestra-dispatched job. Markers keep
+    the editable wording free to reword without breaking the contract.
     """
     monkeypatch.setenv("ORCHESTRA_CONFIG", str(_config_dir(tmp_path)))
     assert cli.main(["tool-info"]) == 0
@@ -169,6 +170,9 @@ def test_tool_info_liveview_target_guides_to_job_id_not_parent(
     for text in (status_desc, session_param):
         assert "job id" in text, "live-view guidance must name the Orchestra job id"
         assert "parent" in text, "live-view guidance must exclude the parent session id"
+        assert "native session" in text, (
+            "live-view guidance must accept the job's native session id"
+        )
 
 
 def test_tool_info_dispatch_description_contains_delegation_guidance(
@@ -344,7 +348,6 @@ def test_dispatch_ack_includes_task_label_when_supplied(
         cli_mod, "submit", lambda *a, **kw: fake_sub
     )
     monkeypatch.setattr(cli_mod, "run_dispatcher", lambda *a, **kw: None)
-    monkeypatch.setattr(cli_mod, "_record_notes", lambda *a, **kw: None)
     monkeypatch.setattr(cli_mod, "assemble", lambda *a, **kw: type("A", (), {
         "run_id": "r-lbl",
         "category": "all_succeeded",
@@ -352,9 +355,6 @@ def test_dispatch_ack_includes_task_label_when_supplied(
         "note": "",
         "jobs": (),
     })())
-    monkeypatch.setattr(
-        cli_mod, "_harness_for", lambda *a, **kw: type("H", (), {"note_for": lambda s, j: type("N", (), {"transcript": None})()})()
-    )
     monkeypatch.setattr(
         cli_mod, "_stop_event", lambda *a, **kw: type("E", (), {"is_set": lambda s: False, "stop_requested": False})()
     )
@@ -413,7 +413,6 @@ def test_dispatch_ack_omits_task_label_when_absent(
 
     monkeypatch.setattr(cli_mod, "submit", lambda *a, **kw: fake_sub)
     monkeypatch.setattr(cli_mod, "run_dispatcher", lambda *a, **kw: None)
-    monkeypatch.setattr(cli_mod, "_record_notes", lambda *a, **kw: None)
     monkeypatch.setattr(cli_mod, "assemble", lambda *a, **kw: type("A", (), {
         "run_id": "r-nolbl",
         "category": "all_succeeded",
@@ -421,9 +420,6 @@ def test_dispatch_ack_omits_task_label_when_absent(
         "note": "",
         "jobs": (),
     })())
-    monkeypatch.setattr(
-        cli_mod, "_harness_for", lambda *a, **kw: type("H", (), {"note_for": lambda s, j: type("N", (), {"transcript": None})()})()
-    )
     monkeypatch.setattr(
         cli_mod, "_stop_event", lambda *a, **kw: type("E", (), {"is_set": lambda s: False, "stop_requested": False})()
     )
@@ -477,7 +473,6 @@ def test_dispatch_ack_echoes_empty_task_label_when_supplied(
 
     monkeypatch.setattr(cli_mod, "submit", lambda *a, **kw: fake_sub)
     monkeypatch.setattr(cli_mod, "run_dispatcher", lambda *a, **kw: None)
-    monkeypatch.setattr(cli_mod, "_record_notes", lambda *a, **kw: None)
     monkeypatch.setattr(cli_mod, "assemble", lambda *a, **kw: type("A", (), {
         "run_id": "r-empty",
         "category": "all_succeeded",
@@ -485,9 +480,6 @@ def test_dispatch_ack_echoes_empty_task_label_when_supplied(
         "note": "",
         "jobs": (),
     })())
-    monkeypatch.setattr(
-        cli_mod, "_harness_for", lambda *a, **kw: type("H", (), {"note_for": lambda s, j: type("N", (), {"transcript": None})()})()
-    )
     monkeypatch.setattr(
         cli_mod, "_stop_event", lambda *a, **kw: type("E", (), {"is_set": lambda s: False, "stop_requested": False})()
     )

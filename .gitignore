@@ -1,4 +1,5 @@
 __pycache__/
+.DS_Store
 *.py[cod]
 .pytest_cache/
 .mypy_cache/
@@ -10,8 +11,11 @@ dist/
 *.egg-info/
 node_modules/
 /PLAN.md
+/HANDOFF.md
 state/
 logs/
 .env
 .env.*
 !.env.example
+/docs/research/
+/uv.lock

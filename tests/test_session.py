@@ -9,6 +9,7 @@ native ``accepted`` result. No adapter bookkeeping, no LLM, no network.
 
 from __future__ import annotations
 
+import importlib
 import io
 import json
 import shutil
@@ -25,7 +26,7 @@ import yaml
 from orchestra import cli
 from orchestra.artifacts import Response, append
 from orchestra.config import load_orchestra_config
-from orchestra.pi_harness import worker_session_id
+from orchestra.plugins import discover
 from orchestra.queue import JobQueue
 from orchestra.session import (
     TIMEOUT,
@@ -35,6 +36,10 @@ from orchestra.session import (
     decode_line,
     encode_line,
 )
+
+# The Pi runtime symbol comes from the discovered pi bundle's worker module,
+# retrieved through the same loader production routing uses.
+worker_session_id = importlib.import_module(f"{discover()['pi'].__package__}.worker").worker_session_id
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 SESSION = "pi:LIVE1"
@@ -337,6 +342,100 @@ def test_report_delivered_once_and_acknowledged_after_native_accept(
     # A later evaluation sees the run already reported: no new delivery.
     rt.request_evaluation()
     assert len(send.by_kind("native_request")) == 1
+    queue.close()
+
+
+def _status_text(rt: SessionRuntime) -> str:
+    """The text the existing ``status`` read operation returns for a runtime."""
+    reply = rt.handle({"kind": "request", "id": "st", "operation": "status", "arguments": {}})
+    assert reply is not None
+    return str(reply["result"]["text"])
+
+
+def test_report_assembly_failure_reaches_status_with_reason_and_runs(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A report-assembly exception is reported, not discarded: its real cause and
+    the runs it covered reach the existing status, delivery stays blocked, and the
+    jobs keep their own correct terminal outcomes."""
+    _config_dir(tmp_path)
+    queue = JobQueue(tmp_path / "state" / "queue.db")
+    send = _RecordingSend()
+    rt = _runtime(queue, tmp_path, prompts=REAL_PROMPTS, send=send)
+    _seed_ready_run(queue, tmp_path, "r1")
+
+    def explode(*args: Any, **kwargs: Any) -> dict[str, Any]:
+        raise RuntimeError("results could not be read")
+
+    monkeypatch.setattr(rt, "_assemble", explode)
+    rt.request_evaluation()
+
+    # The failure does not crash the runtime and requests no delivery for the
+    # run whose report could not be assembled.
+    assert send.by_kind("native_request") == []
+    assert rt.prepared_report is None
+    # The report failure leaves the jobs' own outcomes intact.
+    assert {job.job_id: job.status for job in queue.snapshot(SESSION).jobs} == {"r1:1": "succeeded"}
+
+    text = _status_text(rt)
+    assert "Report delivery blocked" in text
+    assert "r1" in text
+    assert "RuntimeError" in text and "results could not be read" in text
+    queue.close()
+
+
+def test_native_rejection_reason_and_runs_reach_status(tmp_path: Path) -> None:
+    """A native rejection keeps the prepared report and surfaces the host's real
+    reason and the affected runs in the existing status."""
+    _config_dir(tmp_path)
+    queue = JobQueue(tmp_path / "state" / "queue.db")
+    send = _RecordingSend()
+    rt = _runtime(queue, tmp_path, prompts=REAL_PROMPTS, send=send)
+    _seed_ready_run(queue, tmp_path, "r1")
+    rt.request_evaluation()
+    req = send.by_kind("native_request")[0]
+
+    rt.handle(
+        {
+            "kind": "native_result",
+            "id": req["id"],
+            "accepted": False,
+            "error": "host rejected the handoff",
+        }
+    )
+
+    # Accepted-only acknowledgement and the prepared report both survive.
+    assert queue.snapshot(SESSION).reported_run_ids == ()
+    assert rt.prepared_report is not None
+    rt.request_evaluation()
+    assert len(send.by_kind("native_request")) == 1
+
+    text = _status_text(rt)
+    assert "Report delivery blocked" in text
+    assert "r1" in text
+    assert "host rejected the handoff" in text
+    queue.close()
+
+
+def test_native_rejection_without_a_reported_reason_still_blocks_visibly(
+    tmp_path: Path,
+) -> None:
+    """A rejection carrying no reason is still a visible block naming the runs,
+    without inventing a cause the host never reported."""
+    _config_dir(tmp_path)
+    queue = JobQueue(tmp_path / "state" / "queue.db")
+    send = _RecordingSend()
+    rt = _runtime(queue, tmp_path, prompts=REAL_PROMPTS, send=send)
+    _seed_ready_run(queue, tmp_path, "r1")
+    rt.request_evaluation()
+    req = send.by_kind("native_request")[0]
+
+    rt.handle({"kind": "native_result", "id": req["id"], "accepted": False})
+
+    text = _status_text(rt)
+    assert "Report delivery blocked" in text
+    assert "r1" in text
+    assert "reason:" in text
     queue.close()
 
 
@@ -960,8 +1059,6 @@ def test_status_frame_carries_native_ids_and_mode_text(tmp_path: Path) -> None:
     """The status frame adds native_session_ids (Pi worker session ids from the
     SAME launcher helper) and a core-formatted mode_text, and the running meter
     text is unchanged."""
-    from orchestra.pi_harness import worker_session_id
-
     _config_dir(tmp_path)
     queue = JobQueue(tmp_path / "state" / "queue.db")
     send = _RecordingSend()

@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
-import { createJiti } from 'jiti';
 import { makeSessionStub, makeCtx } from './helpers/orchestra-session-stub.mjs';
+import { loadOrchestraExtension } from './helpers/orchestra-extension-record.mjs';
 
 // Thin Pi-adapter translator contract over the persistent core `__session`.
 // Raw dispatch-ack JSON (run_id/jobs/role/ack policy) is now produced and
@@ -17,9 +17,11 @@ import { makeSessionStub, makeCtx } from './helpers/orchestra-session-stub.mjs';
 //     omitted;
 //   - the slash parser strips only paired double quotes; a literal trailing
 //     apostrophe (O'Connor') is preserved;
-//   - a core-initiated deliver_report with string text steers the host, while
-//     one WITHOUT a string text is rejected and delivers no steer (a missing
-//     report is a protocol rejection, not a silent success).
+//   - a core-initiated deliver_report with string text steers the host, and
+//     its acceptance is the host's own message_start admission of that exact
+//     report on the owning context; one WITHOUT a string text is rejected and
+//     delivers no steer (a missing report is a protocol rejection, not a
+//     silent success).
 // Controlled core `__session` stub only: no real Python core, models, live Pi,
 // or install.
 const NATIVE = 'adapter-contract';
@@ -49,8 +51,7 @@ const steers = [];
 let ctx;
 
 try {
-  const jiti = createJiti(import.meta.url);
-  const { default: activate } = await jiti.import('../extensions/pi/orchestra/index.ts');
+  const { activate } = await loadOrchestraExtension({ recordRoot: stub.temp });
   await activate({
     on: (name, handler) => hooks.set(name, handler),
     registerTool: (t) => tools.set(t.name, t),
@@ -59,7 +60,20 @@ try {
     appendEntry() {},
     getActiveTools: () => [...tools.keys()],
     setActiveTools() {},
-    sendUserMessage: (m) => steers.push(String(m)),
+    sendUserMessage: (m) => {
+      const body = String(m);
+      steers.push(body);
+      // The fake host admits the message only after the send call returns, and
+      // emits its public message_start event then, on the owning context; the
+      // call itself is not a receipt. Same event shape the adapter's admission
+      // contract consumes (role user + exact text equality).
+      if (hooks.has('message_start')) {
+        setTimeout(() => hooks.get('message_start')(
+          { type: 'message_start', message: { role: 'user', content: [{ type: 'text', text: body }], timestamp: Date.now() } },
+          ctx,
+        ), 0);
+      }
+    },
   });
   const dispatch = tools.get('orch_dispatch');
   const status = tools.get('orch_status');

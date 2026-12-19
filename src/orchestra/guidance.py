@@ -88,13 +88,15 @@ _VERDICT_RE = re.compile(
 
 # Owner-approved broad reported-failure pattern. ANY single line of a final
 # response that mentions a verdict together with a ``fail*`` token (case-
-# insensitive) is treated as a reported failure. This catches heading- and
+# insensitive) is a reported-failure CANDIDATE. This catches heading- and
 # emphasis-styled forms the colon-only ``_VERDICT_RE`` never matched (e.g.
-# ``## Verification Verdict: FAILED``). It is deliberately broad: a line that
-# carries both tokens counts even when the verdict value is a success word or
-# the line reads as a negation, and both tokens must fall on the SAME line (a
-# verdict on one line and an unrelated ``fail`` on another do not match). This
-# is a narrow reported-verdict heuristic for the advisory report and the
+# ``## Verification Verdict: FAILED``). It stays deliberately broad: both
+# tokens must fall on the SAME line (a verdict on one line and an unrelated
+# ``fail`` on another do not match), and fenced or negated wording is not
+# special-cased away. :func:`is_semantic_failure` decides a candidate line by
+# the verdict value written ON THAT LINE when the colon parser can read it, and
+# falls back to this pairing only for lines whose verdict value it cannot read.
+# This is a narrow reported-verdict heuristic for the advisory report and the
 # live-view footer/retention only -- it never changes an authoritative queue
 # status, outcome, dependency release, or any execution/verification semantics.
 _FAILURE_LINE_RE = re.compile(r"^(?=.*verdict)(?=.*fail)", re.IGNORECASE | re.MULTILINE)
@@ -104,14 +106,8 @@ class GuidanceError(ValueError):
     """Raised when guidance content is missing or a category is unknown."""
 
 
-def extract_verdict(text: str) -> str | None:
-    """Extract the reported verdict from a job response text.
-
-    Returns the lowercased verdict value, or None when no Verdict: line is
-    present or the verdict is neutral (n/a, none, etc.).  The returned value
-    is a *reported assessment* label, never an authoritative execution status.
-    """
-    match = _VERDICT_RE.search(text)
+def _verdict_value(match: re.Match[str] | None) -> str | None:
+    """Normalize a ``_VERDICT_RE`` match: lowercased value, None if neutral."""
     if match is None:
         return None
     value = match.group(1).strip().lower()
@@ -120,15 +116,25 @@ def extract_verdict(text: str) -> str | None:
     return value
 
 
+def extract_verdict(text: str) -> str | None:
+    """Extract the reported verdict from a job response text.
+
+    Returns the lowercased verdict value, or None when no Verdict: line is
+    present or the verdict is neutral (n/a, none, etc.).  The returned value
+    is a *reported assessment* label, never an authoritative execution status.
+    """
+    return _verdict_value(_VERDICT_RE.search(text))
+
+
 def reports_failure_line(text: str) -> bool:
     """True when any single line pairs a verdict mention with a ``fail*`` token.
 
     The one shared owner-broad reported-failure matcher (see
     :data:`_FAILURE_LINE_RE`). Both tokens must appear on the same line,
-    case-insensitive; ``fail`` matches FAIL/FAILED/FAILING/FAILURE. A line that
-    also carries a success word still counts -- the broad line wins. This is
-    the single source of the heuristic so live view reuses it instead of
-    carrying its own regex.
+    case-insensitive; ``fail`` matches FAIL/FAILED/FAILING/FAILURE. This is
+    matching only -- it applies no verdict precedence; :func:`is_semantic_failure`
+    owns the reported-failure decision. It is the single source of the heuristic
+    so live view reuses it instead of carrying its own regex.
     """
     return _FAILURE_LINE_RE.search(text) is not None
 
@@ -136,14 +142,23 @@ def reports_failure_line(text: str) -> bool:
 def is_semantic_failure(text: str) -> bool:
     """Return True when a response text reports a non-success verdict.
 
-    A verdict is a semantic failure when the owner-broad failure line matches
-    (:func:`reports_failure_line`) or when a colon verdict is present,
-    non-neutral, and not in the success set. Unknown verdict values are NOT
-    invented as pass, and a verdict line paired with ``fail*`` wins even if a
-    success word also appears -- the documented owner heuristic.
+    Each line that pairs a verdict mention with a ``fail*`` token is a reported
+    failure, EXCEPT where that same line states a verdict value the colon parser
+    can read: the value written on the line decides that line, so a readable
+    success verdict is not overturned by ``fail*`` prose or test counts sharing
+    the line (``**Verdict: PASS** -- 5 passed, 0 failed``). Clearing one line
+    never clears another, so a genuine failing line the parser cannot read
+    (``## Verification Verdict: FAILED``) still reports a failure after an
+    earlier success. With no failing line left, the first colon verdict decides:
+    non-neutral and outside the success set is a failure, unknown values are NOT
+    invented as pass, and an absent or neutral verdict reports no failure.
     """
-    if reports_failure_line(text):
-        return True
+    for line in text.splitlines():
+        if _FAILURE_LINE_RE.match(line) is None:
+            continue
+        verdict = _verdict_value(_VERDICT_RE.match(line))
+        if verdict is None or verdict not in SUCCESS_VERDICTS:
+            return True
     verdict = extract_verdict(text)
     if verdict is None:
         return False

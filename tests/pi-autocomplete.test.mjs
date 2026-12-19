@@ -2,9 +2,9 @@ import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { createJiti } from 'jiti';
 import { CombinedAutocompleteProvider } from '@earendil-works/pi-tui';
 import { createLiveCoreHost } from './helpers/pi-live-core-host.mjs';
+import { loadOrchestraExtension } from './helpers/orchestra-extension-record.mjs';
 
 // Behavioral autocomplete coverage for the /orch slash command, driven through
 // the REAL pi-tui CombinedAutocompleteProvider and the command definition the
@@ -43,8 +43,7 @@ try {
 
   // 2. Activate the real extension against the real core metadata and capture
   //    the command it ACTUALLY registers.
-  const jiti = createJiti(import.meta.url);
-  const { default: activate } = await jiti.import('../extensions/pi/orchestra/index.ts');
+  const { activate } = await loadOrchestraExtension({ recordRoot: repoRoot });
   const commands = new Map();
   await activate({
     on: () => {},

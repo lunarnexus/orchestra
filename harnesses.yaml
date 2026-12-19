@@ -8,9 +8,10 @@ pi:
     - rpc
 hermes:
   harness: hermes
+  # Hermes's own name, and nothing else: the Hermes harness resolves the
+  # installed runtime's interpreter from Hermes's install record under
+  # ~/.hermes/installs at launch, then appends its own worker entrypoint. No
+  # machine path belongs here, and no runner prepares an environment ahead of
+  # the job.
   command:
     - hermes
-    - --profile
-    - '{profile}'
-    - -z
-    - '{prompt}'

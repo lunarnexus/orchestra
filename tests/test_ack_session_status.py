@@ -80,16 +80,10 @@ def _stub_run(monkeypatch: pytest.MonkeyPatch) -> None:
     from orchestra.lifetime import DispatcherLifetimeLock
 
     monkeypatch.setattr(cli_mod, "run_dispatcher", lambda *a, **kw: None)
-    monkeypatch.setattr(cli_mod, "_record_notes", lambda *a, **kw: None)
     monkeypatch.setattr(
         cli_mod,
         "assemble",
         lambda *a, **kw: type("A", (), {"run_id": "r", "category": "all_succeeded", "hint": "ok", "note": "", "jobs": ()})(),
-    )
-    monkeypatch.setattr(
-        cli_mod,
-        "_harness_for",
-        lambda *a, **kw: type("H", (), {"note_for": lambda s, j: type("N", (), {"transcript": None})()})(),
     )
     monkeypatch.setattr(
         cli_mod, "_stop_event", lambda *a, **kw: type("E", (), {"is_set": lambda s: False, "stop_requested": False})()
@@ -132,6 +126,24 @@ def test_ack_session_status_reflects_queue_not_global_slots(
     # OTHER had 1 running + 0 pending seeded; dispatch added 1 pending. SESSION's
     # active jobs must NOT be counted here.
     assert ack["session_status"] == "Session jobs: 1 dispatched, 1 pending."
+
+
+def test_ack_jobs_carry_job_ids_without_pi_worker_session(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """The standalone ack advertises orchestration job ids, not a Pi-shaped worker session id."""
+    monkeypatch.setenv("ORCHESTRA_CONFIG", str(_config_dir(tmp_path)))
+    _stub_run(monkeypatch)
+
+    assert cli.main(["dispatch", "--session-id", SESSION, "--goal", "Build widget"]) == 0
+    ack = json.loads(next(line for line in capsys.readouterr().out.strip().split("\n") if line.strip()))
+
+    job = ack["jobs"][0]
+    # Orchestration job identity is preserved on every acked job.
+    assert job["job_id"]
+    assert "sequence" in job
+    # The Pi-specific worker-session id is no longer advertised on the ack.
+    assert "worker_session_id" not in job
 
 
 def test_render_session_counts_formatting(tmp_path: Path) -> None:

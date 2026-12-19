@@ -2,10 +2,10 @@
 
 The single submission entry point for every job. Validates the assignment,
 resolves the role (explicit or the catalog default), rejects disabled and
-auto-only roles as directly callable, resolves model and runtime budgets,
-and queues the submission's jobs — including automatic ``auto_verify``
-follow-ups — in one queue transaction, appending one Task artifact record
-per job.
+auto-only roles as directly callable and agent roles whose harness runtime
+Orchestra does not implement, resolves model and runtime budgets, and queues
+the submission's jobs — including automatic ``auto_verify`` follow-ups — in
+one queue transaction, appending one Task artifact record per job.
 
 Every job is prepared by the same path: directly submitted assignments and
 follow-ups Submit queues for itself share role access checks, model and
@@ -35,6 +35,7 @@ from typing import Final
 from orchestra.artifacts import Task, append, render_reference, scoped_path
 from orchestra.config import AgentCatalog, OrchestraConfig, RoleConfig
 from orchestra.dispatch_guard import orchestra_can_dispatch
+from orchestra.plugins import discover
 from orchestra.queue import Job, JobQueue, JobSpec, QueueError, run_id_of
 from orchestra.task_status import TASK_STATUS_PROMPT
 
@@ -54,16 +55,15 @@ class SubmitError(ValueError):
 class Assignment:
     """One unit of submitted work.
 
-    ``goal`` is the assignment text sent to the agent. ``payload`` carries
-    the execution argv for external-command (shell) jobs; agent jobs leave
-    it empty and their harness plugin builds the payload later.
+    ``goal`` is the assignment text sent to the agent. Every assignment is an
+    agent assignment: its harness plugin builds the runtime payload from the
+    assembled prompt.
     """
 
     goal: str
     role: str | None = None
     inputs: tuple[dict[str, str], ...] = ()
     prerequisites: tuple[str, ...] = ()
-    payload: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -96,7 +96,7 @@ def _assemble_prompt(
     role header, assignment goal, parent-context artifact reference, upstream
     handoff artifact references, role skills, and the role's
     ``dispatch_hint`` (its capabilities, boundaries, and response
-    expectations). Shell jobs (explicit argv payload) never reach assembly.
+    expectations).
     """
     sections = [f"Role: {role_name}", goal]
     if parent_context is not None:
@@ -174,9 +174,35 @@ def submit(
         if name is None or (name == "default" and "default" not in config.catalog.roles):
             name = config.catalog.default_role
         role = _callable_role(config.catalog, name, f"assignment {index}")
+        _require_supported_agent_runtime(config, name, role, f"assignment {index}")
         resolved.append((name, role, assignment))
 
     run_id = uuid.uuid4().hex
+
+    # Automatic verification is Submit's own follow-up: one verifier covering
+    # every auto-verified job of THIS submission, queued as an ordinary job in
+    # the same batch and dependent on all of them. Resolve and validate it
+    # first, because capturing a parent context already writes an artifact:
+    # a submission whose verifier cannot run must fail with nothing captured
+    # and nothing queued.
+    verifier: tuple[str, RoleConfig, Assignment] | None = None
+    covered = tuple(
+        f"{run_id}:{index}"
+        for index, (_name, role, _assignment) in enumerate(resolved, start=1)
+        if role.auto_verify
+    )
+    if covered:
+        verifier_name, verifier_role = _verifier_role(
+            config.catalog, "auto_verify in this submission"
+        )
+        _require_supported_agent_runtime(
+            config, verifier_name, verifier_role, "auto_verify verifier"
+        )
+        verifier = (
+            verifier_name,
+            verifier_role,
+            Assignment(goal=VERIFY_GOAL, prerequisites=covered),
+        )
 
     # Pre-compute everything that can fail before touching the queue; job
     # ids of a fresh run are deterministic: sequence == insert order.
@@ -196,20 +222,14 @@ def submit(
             )
         )
 
-    # Automatic verification is Submit's own follow-up: one verifier covering
-    # every auto-verified job of THIS submission, queued as an ordinary job in
-    # the same batch and dependent on all of them.
-    covered = tuple(item.job_id for item in pending if item.role.auto_verify)
-    if covered:
-        verifier_name, verifier_role = _verifier_role(
-            config.catalog, "auto_verify in this submission"
-        )
+    if verifier is not None:
+        name, role, assignment = verifier
         pending.append(
             _Pending(
                 job_id=f"{run_id}:{len(pending) + 1}",
-                name=verifier_name,
-                role=verifier_role,
-                assignment=Assignment(goal=VERIFY_GOAL, prerequisites=covered),
+                name=name,
+                role=role,
+                assignment=assignment,
             )
         )
 
@@ -242,17 +262,13 @@ def submit(
             (_upstream_records(state_dir, prerequisite_id), prerequisite_id)
             for prerequisite_id in item.assignment.prerequisites
         ]
-        prompt = (
-            item.assignment.goal
-            if item.assignment.payload
-            else _assemble_prompt(
-                item.name,
-                item.assignment.goal,
-                item.parent_context,
-                item.role.skills,
-                item.role.dispatch_hint,
-                [path for path, _ in handoffs],
-            )
+        prompt = _assemble_prompt(
+            item.name,
+            item.assignment.goal,
+            item.parent_context,
+            item.role.skills,
+            item.role.dispatch_hint,
+            [path for path, _ in handoffs],
         )
         specs.append(
             JobSpec(
@@ -280,10 +296,7 @@ def submit(
                 ),
             )
         )
-        if item.assignment.payload:
-            payloads[item.job_id] = tuple(item.assignment.payload)
-        else:
-            payloads[item.job_id] = (prompt,)
+        payloads[item.job_id] = (prompt,)
         skills[item.job_id] = item.role.skills
 
     jobs = queue.add_jobs(specs)
@@ -337,6 +350,31 @@ def _verifier_role(catalog: AgentCatalog, context: str) -> tuple[str, RoleConfig
             f"verifier role, found {len(auto)}"
         )
     return auto[0]
+
+
+def _require_supported_agent_runtime(
+    config: OrchestraConfig, role_name: str, role: RoleConfig, context: str
+) -> None:
+    """Reject an agent role whose harness runtime no discovered plugin implements.
+
+    An agent job's payload is its assembled prompt — a single token the
+    harness plugin feeds to the runtime. A harness config whose runtime has
+    no plugin would degrade that job to the shell runner and hand
+    the prompt to the shell as argv, so fail before anything is queued,
+    naming the runtime and the discovered alternatives.
+    """
+    registry = discover()
+    harness_config = config.harnesses.get(role.harness_config)
+    if harness_config is None or harness_config.harness not in registry:
+        runtime = (
+            harness_config.harness if harness_config is not None else role.harness_config
+        )
+        supported = ", ".join(sorted(registry))
+        raise SubmitError(
+            f"{context}: role {role_name!r} selects harness config "
+            f"{role.harness_config!r} with unsupported agent runtime {runtime!r}; "
+            f"supported agent runtimes: {supported}"
+        )
 
 
 def _capture_parent_context(

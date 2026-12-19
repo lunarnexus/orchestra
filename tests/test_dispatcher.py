@@ -6,7 +6,7 @@ import json
 import os
 import threading
 import time
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from datetime import datetime
 from pathlib import Path
 
@@ -14,7 +14,8 @@ import pytest
 
 from orchestra.artifacts import Response, recall
 from orchestra.dispatcher import JobEvent, run
-from orchestra.harness import Budgets, CommandJob, Handle, Outcome
+from orchestra.guidance import CANCEL_REASON_MARK
+from orchestra.harness import Budgets, CommandJob, Handle, Harness, Outcome
 from orchestra.queue import Job, JobQueue
 from orchestra.shell import ShellHarness
 
@@ -51,11 +52,12 @@ def _run(
     payloads: dict[str, list[str]],
     stop_event: threading.Event | None = None,
     on_event: object = None,
+    harness: Harness | None = None,
 ) -> None:
     run(
         queue,
         tmp_path / "state",
-        ShellHarness(),
+        harness if harness is not None else ShellHarness(),
         run_id,
         global_limit=4,
         per_session_limit=4,
@@ -564,3 +566,303 @@ def test_raising_event_callback_never_fails_a_successful_job(
 
     assert queue.get_job(job.job_id).status == "succeeded"
     assert _responses(tmp_path, "r1") == {job.job_id: "ok"}
+
+
+class _StubHandle:
+    """Handle for :class:`_StubHarness`; the dispatcher only assigns callbacks."""
+
+    on_launch: Callable[[int, float | None], None] | None = None
+
+
+class _StubHarness:
+    """Harness returning one canned Outcome for every job it executes."""
+
+    def __init__(self, outcome: Outcome) -> None:
+        self._outcome = outcome
+        self.executed: list[str] = []
+
+    def new_handle(self) -> Handle:
+        return _StubHandle()
+
+    def execute(
+        self, job: CommandJob, budgets: Budgets, handle: Handle | None = None
+    ) -> Outcome:
+        self.executed.append(job.job_id)
+        return self._outcome
+
+    def terminate(self, handle: Handle, reason: str | None = None) -> None:
+        return None
+
+
+def _outcome(*, success: bool, output: str, transcript: str | None) -> Outcome:
+    return Outcome(
+        success=success,
+        exit_status=0 if success else 3,
+        output=output,
+        error="",
+        started_at=0.0,
+        finished_at=1.0,
+        transcript=transcript,
+    )
+
+
+def test_successful_job_links_the_native_transcript_it_reported(
+    queue: JobQueue, tmp_path: Path
+) -> None:
+    """A worker's native transcript is the evidence link from its first record.
+
+    The link is recorded once, in the response the dispatcher writes when the
+    job finishes: no later patch-up record, no copied transcript data. The
+    captured output stays on disk as the answer capture it already was.
+    """
+    job = _add(queue, "r1")
+    native = tmp_path / "native" / f"{job.job_id}.jsonl"
+    native.parent.mkdir(parents=True)
+    native.write_text('{"role":"assistant"}\n', encoding="utf-8")
+    harness = _StubHarness(
+        _outcome(success=True, output="the answer\n", transcript=str(native))
+    )
+
+    _run(queue, tmp_path, "r1", {job.job_id: ["true"]}, harness=harness)
+
+    assert queue.get_job(job.job_id).status == "succeeded"
+    records = [
+        record
+        for record in recall(tmp_path / "state", "r1")
+        if isinstance(record, Response) and record.job_id == job.job_id
+    ]
+    assert len(records) == 1  # one response, never a second patched-up record
+    assert records[0].transcript == str(native)
+    assert records[0].response == "the answer"
+    # The answer capture is unchanged: the native link replaced no captured text.
+    out = tmp_path / "state" / "artifacts" / "r1" / f"{job.job_id}.output"
+    assert out.read_text() == "the answer\n"
+    # Nothing is copied: the native transcript is referenced where it lives.
+    assert native.read_text() == '{"role":"assistant"}\n'
+
+
+def test_failure_still_records_its_reason_and_native_transcript(
+    queue: JobQueue, tmp_path: Path
+) -> None:
+    """A failed job keeps its diagnostic reason and links the native transcript.
+
+    The native link is the same rule on both paths: a failure records its
+    reason first, and its evidence points at the worker's own transcript.
+    """
+    job = _add(queue, "r1")
+    native = tmp_path / "native" / f"{job.job_id}.jsonl"
+    native.parent.mkdir(parents=True)
+    native.write_text('{"role":"assistant"}\n', encoding="utf-8")
+    harness = _StubHarness(
+        _outcome(success=False, output="boom\n", transcript=str(native))
+    )
+
+    _run(queue, tmp_path, "r1", {job.job_id: ["true"]}, harness=harness)
+
+    assert queue.get_job(job.job_id).status == "failed"
+    records = [
+        record
+        for record in recall(tmp_path / "state", "r1")
+        if isinstance(record, Response) and record.job_id == job.job_id
+    ]
+    assert len(records) == 1
+    assert records[0].response == "failed: exit status 3\n\nboom"
+    assert records[0].transcript == str(native)
+
+
+class _RecordingHarness:
+    """Adapter stub recording its jobs, created handles, and terminations.
+
+    Returns one canned outcome for every job it executes; the output names the
+    adapter so a recorded response shows which adapter actually ran the job.
+    """
+
+    def __init__(self, name: str, outcome: Outcome | None = None) -> None:
+        self.name = name
+        self._outcome = outcome or _outcome(
+            success=True, output=f"{name} answer\n", transcript=None
+        )
+        self.handles: list[Handle] = []
+        self.executed: list[tuple[str, Handle | None]] = []
+        self.terminated: list[tuple[Handle, str | None]] = []
+
+    def new_handle(self) -> Handle:
+        handle = _StubHandle()
+        self.handles.append(handle)
+        return handle
+
+    def execute(
+        self, job: CommandJob, budgets: Budgets, handle: Handle | None = None
+    ) -> Outcome:
+        self.executed.append((job.job_id, handle))
+        return self._outcome
+
+    def terminate(self, handle: Handle, reason: str | None = None) -> None:
+        self.terminated.append((handle, reason))
+
+
+class _BlockingHarness(_RecordingHarness):
+    """Adapter whose execute blocks until its own terminate releases it.
+
+    Mirrors a real worker: the handle it created is the one the dispatcher
+    hands to ``terminate`` while the job runs, and like a real harness it
+    persists the dispatcher-recorded reason as the outcome's own reason.
+    """
+
+    def __init__(self, name: str) -> None:
+        super().__init__(name)
+        self.started = threading.Event()
+        self._release = threading.Event()
+        self._reason: str | None = None
+
+    def execute(
+        self, job: CommandJob, budgets: Budgets, handle: Handle | None = None
+    ) -> Outcome:
+        self.executed.append((job.job_id, handle))
+        self.started.set()
+        self._release.wait(timeout=10)
+        return Outcome(
+            success=False,
+            exit_status=None,
+            output="",
+            error="",
+            started_at=0.0,
+            finished_at=1.0,
+            terminated=True,
+            reason=self._reason,
+        )
+
+    def terminate(self, handle: Handle, reason: str | None = None) -> None:
+        super().terminate(handle, reason)
+        self._reason = reason
+        self._release.set()
+
+
+def test_job_harnesses_routes_each_job_to_its_mapped_adapter(
+    queue: JobQueue, tmp_path: Path
+) -> None:
+    """A mapped job runs on its own adapter; unmapped jobs keep the default.
+
+    The dispatcher selects the mapped adapter before the job's handle is
+    created: the handle each adapter receives in ``execute`` is one it made
+    itself, and only its own adapter runs its job.
+    """
+    mapped = _add(queue, "r1")
+    also_mapped = _add(queue, "r1")
+    unmapped = _add(queue, "r1")
+    alpha = _RecordingHarness("alpha")
+    beta = _RecordingHarness("beta")
+    default = _RecordingHarness("default")
+
+    run(
+        queue,
+        tmp_path / "state",
+        default,
+        "r1",
+        global_limit=4,
+        per_session_limit=4,
+        payloads={job.job_id: ["true"] for job in (mapped, also_mapped, unmapped)},
+        job_harnesses={mapped.job_id: alpha, also_mapped.job_id: beta},
+    )
+
+    assert all(
+        queue.get_job(job.job_id).status == "succeeded"
+        for job in (mapped, also_mapped, unmapped)
+    )
+    assert [(job_id, handle) for job_id, handle in alpha.executed] == [
+        (mapped.job_id, alpha.handles[0])
+    ]
+    assert [(job_id, handle) for job_id, handle in beta.executed] == [
+        (also_mapped.job_id, beta.handles[0])
+    ]
+    assert [(job_id, handle) for job_id, handle in default.executed] == [
+        (unmapped.job_id, default.handles[0])
+    ]
+    # Each job's recorded response is the answer its own adapter returned.
+    assert _responses(tmp_path, "r1") == {
+        mapped.job_id: "alpha answer",
+        also_mapped.job_id: "beta answer",
+        unmapped.job_id: "default answer",
+    }
+
+
+def test_stop_terminates_each_job_through_its_own_adapter(
+    queue: JobQueue, tmp_path: Path
+) -> None:
+    """Cancellation terminates every running job on the adapter that owns it.
+
+    The mapped job is terminated through its mapped adapter with the exact
+    handle that adapter created; the unmapped job is terminated through the
+    default harness. Each failed job records the dispatcher's stop reason.
+    """
+    mapped = _add(queue, "r1")
+    unmapped = _add(queue, "r1")
+    alpha = _BlockingHarness("alpha")
+    stop_event = threading.Event()
+    worker = threading.Thread(
+        target=run,
+        args=(queue, tmp_path / "state", ShellHarness(), "r1"),
+        kwargs={
+            "global_limit": 2,
+            "per_session_limit": 2,
+            "payloads": {
+                mapped.job_id: ["true"],
+                unmapped.job_id: ["sleep", "10"],
+            },
+            "stop_event": stop_event,
+            "job_harnesses": {mapped.job_id: alpha},
+        },
+    )
+    worker.start()
+    assert alpha.started.wait(timeout=10), "mapped job never started"
+    # The default-harness job must have launched and registered its handle
+    # (visible as its child group id) before the stop reads live handles.
+    for _ in range(500):
+        if queue.get_job(unmapped.job_id).child_pgid is not None:
+            break
+        time.sleep(0.01)
+    else:
+        pytest.fail("unmapped job never registered its execution identity")
+    stop_event.set()
+    worker.join(timeout=15)
+
+    assert not worker.is_alive()
+    assert queue.get_job(mapped.job_id).status == "failed"
+    assert queue.get_job(unmapped.job_id).status == "failed"
+    # The owning adapter got its own handle and the dispatcher's stop reason.
+    assert alpha.terminated == [(alpha.handles[0], CANCEL_REASON_MARK)]
+    assert alpha.executed == [(mapped.job_id, alpha.handles[0])]
+    responses = _responses(tmp_path, "r1")
+    assert responses == {
+        mapped.job_id: "failed: cancelled by request",
+        unmapped.job_id: "failed: cancelled by request",
+    }
+
+
+def test_hard_timeout_terminates_through_the_jobs_mapped_adapter(
+    queue: JobQueue, tmp_path: Path
+) -> None:
+    """The dispatcher-owned hard timeout fires on the job's mapped adapter.
+
+    A mapped job that never returns is terminated through that same adapter
+    and the handle it created; the default harness is never involved.
+    """
+    stuck = _add(queue, "r1", hard_timeout=1)
+    alpha = _BlockingHarness("alpha")
+
+    run(
+        queue,
+        tmp_path / "state",
+        ShellHarness(),
+        "r1",
+        global_limit=1,
+        per_session_limit=1,
+        payloads={stuck.job_id: ["true"]},
+        job_harnesses={stuck.job_id: alpha},
+    )
+
+    assert queue.get_job(stuck.job_id).status == "failed"
+    assert alpha.terminated == [(alpha.handles[0], "hard timeout")]
+    assert _responses(tmp_path, "r1") == {
+        stuck.job_id: "failed: hard timeout"
+    }

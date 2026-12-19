@@ -53,14 +53,6 @@ roles:
     env: {}
     skills: []
     auto_verify: false
-  runner:
-    enabled: manual
-    dispatch_hint: Return runner output.
-    harness_config: shell
-    model: "m1"
-    env: {}
-    skills: []
-    auto_verify: true
   locked:
     enabled: disabled
     dispatch_hint: Return locked result.
@@ -96,9 +88,58 @@ HARNESSES_YAML = """
 pi:
   harness: pi
   command: ["pi"]
-shell:
-  harness: shell
-  command: ["sh", "-c"]
+"""
+
+# A harness config for a runtime no discovered plugin bundle implements. It is
+# named for an identifier that is deliberately never a plugin directory, so the
+# runtime stays unsupported even once a real bundle and PATH executable exist
+# for some other name: discovery keys on plugin bundle directory names.
+NOSUCHRUNTIME_HARNESS_ENTRY = """
+nosuchruntime:
+  harness: nosuchruntime
+  command: ["nosuchruntime"]
+"""
+
+NOSUCHRUNTIME_AGENT_ROLES_YAML = """
+default_role: nosuchruntime_agent
+model_limits:
+  "m1":
+    concurrency: 3
+roles:
+  nosuchruntime_agent:
+    enabled: manual
+    dispatch_hint: Return nosuchruntime result.
+    harness_config: nosuchruntime
+    model: "m1"
+    env: {}
+    skills: []
+    parent_context: true
+    auto_verify: false
+"""
+
+NOSUCHRUNTIME_VERIFIER_ROLES_YAML = """
+default_role: builder
+model_limits:
+  "m1":
+    concurrency: 3
+roles:
+  builder:
+    enabled: manual
+    dispatch_hint: Return builder changes.
+    harness_config: pi
+    model: "m1"
+    env: {}
+    skills: []
+    auto_verify: true
+    parent_context: true
+  verifier:
+    enabled: auto
+    dispatch_hint: Return verdict and evidence.
+    harness_config: nosuchruntime
+    model: "m1"
+    env: {}
+    skills: []
+    auto_verify: false
 """
 
 PROMPTS_YAML = """
@@ -120,17 +161,23 @@ def queue(tmp_path: Path) -> Iterator[JobQueue]:
     q.close()
 
 
-@pytest.fixture()
-def config(tmp_path: Path) -> OrchestraConfig:
+def _load_config(
+    tmp_path: Path, roles_yaml: str, harnesses_yaml: str = HARNESSES_YAML
+) -> OrchestraConfig:
     directory = tmp_path / "config"
     directory.mkdir()
-    (directory / "agent-catalog.yaml").write_text(ROLES_YAML, encoding="utf-8")
+    (directory / "agent-catalog.yaml").write_text(roles_yaml, encoding="utf-8")
     (directory / "config.yaml").write_text(
         CONFIG_YAML.format(state_dir=tmp_path / "state"), encoding="utf-8"
     )
-    (directory / "harnesses.yaml").write_text(HARNESSES_YAML, encoding="utf-8")
+    (directory / "harnesses.yaml").write_text(harnesses_yaml, encoding="utf-8")
     (directory / "prompts.yaml").write_text(PROMPTS_YAML, encoding="utf-8")
     return load_orchestra_config(directory)
+
+
+@pytest.fixture()
+def config(tmp_path: Path) -> OrchestraConfig:
+    return _load_config(tmp_path, ROLES_YAML)
 
 
 def _submit(
@@ -261,11 +308,71 @@ def test_unknown_role_error_lists_callable_roles(
         _submit(queue, config, Assignment(goal="x", role="ghost"))
     msg = str(exc_info.value)
     # Callable (manual) roles must appear in the error.
-    for name in ("builder", "plain", "runner", "skilled"):
+    for name in ("builder", "plain", "skilled"):
         assert name in msg, f"callable role {name!r} missing from error"
     # Disabled and automation-only roles must NOT appear.
     for name in ("locked", "verifier"):
         assert name not in msg, f"non-callable role {name!r} leaked into error"
+
+
+def test_unsupported_agent_runtime_rejected_before_queueing(
+    queue: JobQueue, tmp_path: Path
+) -> None:
+    # A role whose harness config names a runtime Orchestra does not implement
+    # is rejected at submission even when that runtime's executable is on PATH:
+    # the agent prompt must never degrade into shell argv.
+    config = _load_config(
+        tmp_path,
+        NOSUCHRUNTIME_AGENT_ROLES_YAML,
+        HARNESSES_YAML + NOSUCHRUNTIME_HARNESS_ENTRY,
+    )
+    with pytest.raises(SubmitError) as exc_info:
+        _submit(
+            queue,
+            config,
+            Assignment(goal="do the work", role="nosuchruntime_agent"),
+            context_provider=lambda: "PARENT CONTEXT",
+        )
+    msg = str(exc_info.value)
+    assert "nosuchruntime" in msg, f"error must name the unsupported runtime: {msg}"
+    assert "nosuchruntime_agent" in msg
+    # Rejected before queueing: nothing queued and no side-effect records,
+    # not even the parent-context capture the role opted into.
+    assert queue.list_jobs() == ()
+    assert not (config.runtime.state_dir / "artifacts").exists()
+
+
+def test_unsupported_runtime_verifier_rejected_before_queueing(
+    queue: JobQueue, tmp_path: Path
+) -> None:
+    # The auto_verify follow-up resolves on the same pre-queue path: an
+    # unsupported verifier runtime rejects the whole submission. This builder
+    # opts into parent context, so the rejection must also precede the capture
+    # the directly submitted job would have made: no provider call and no
+    # capture artifact left behind by a submission that queued nothing.
+    config = _load_config(
+        tmp_path,
+        NOSUCHRUNTIME_VERIFIER_ROLES_YAML,
+        HARNESSES_YAML + NOSUCHRUNTIME_HARNESS_ENTRY,
+    )
+    captures: list[str] = []
+
+    def provide_parent_context() -> str:
+        captures.append("PARENT CONTEXT")
+        return "PARENT CONTEXT"
+
+    with pytest.raises(SubmitError) as exc_info:
+        _submit(
+            queue,
+            config,
+            Assignment(goal="build the thing", role="builder"),
+            context_provider=provide_parent_context,
+        )
+    msg = str(exc_info.value)
+    assert "nosuchruntime" in msg, f"error must name the unsupported runtime: {msg}"
+    assert captures == [], f"rejected submission captured parent context: {captures}"
+    assert not (config.runtime.state_dir / "artifacts").exists()
+    assert queue.list_jobs() == ()
 
 
 def test_auto_verify_creates_verifier_follow_up(
@@ -564,28 +671,22 @@ def test_chained_assignment_claims_in_order(
     assert queue.get_job(second_job.job_id).status == "succeeded"
 
 
-def test_end_to_end_dispatcher_shell_with_auto_verify(
+def test_end_to_end_dispatcher_with_auto_verify(
     queue: JobQueue, config: OrchestraConfig, tmp_path: Path
 ) -> None:
-    submission = _submit(
-        queue,
-        config,
-        Assignment(goal="run the command", role="runner", payload=("echo", "hello")),
-    )
+    submission = _submit(queue, config, Assignment(goal="build the thing"))
     run_id = submission.run_id
     jobs = queue.list_jobs(run_id)
-    assert len(jobs) == 2  # runner + auto verifier
-    payloads = dict(submission.payloads)
-    payloads[jobs[1].job_id] = ("echo", "verified")
+    assert len(jobs) == 2  # builder + auto verifier
     run(
         queue,
         config.runtime.state_dir,
-        ShellHarness(),
+        _OrderHarness({}),
         run_id,
         global_limit=config.runtime.concurrency.global_limit,
         per_session_limit=config.runtime.concurrency.per_session_limit,
         model_limits={name: ml.concurrency for name, ml in config.catalog.model_limits.items()},
-        payloads=payloads,
+        payloads=dict(submission.payloads),
     )
     statuses = [job.status for job in queue.list_jobs(run_id)]
     assert statuses == ["succeeded", "succeeded"]
@@ -618,16 +719,15 @@ def test_skills_survive_alongside_existing_submission_data(
         queue,
         config,
         Assignment(goal="build", role="skilled"),
-        Assignment(goal="run", role="runner", payload=("echo", "hello")),
+        Assignment(goal="ship it", role="builder"),
     )
     jobs = queue.list_jobs(submission.run_id)
-    assert jobs[0].role == "skilled"
-    assert jobs[1].role == "runner"
-    # Agent job payload is its assembled prompt; shell job keeps argv.
-    assert submission.payloads[jobs[1].job_id] == ("echo", "hello")
+    assert [job.role for job in jobs] == ["skilled", "builder", "verifier"]
+    # Every job's payload is its own assembled agent prompt.
     assert submission.payloads[jobs[0].job_id][0].startswith("Role: skilled")
+    assert submission.payloads[jobs[1].job_id][0].startswith("Role: builder")
     assert submission.payloads[jobs[2].job_id][0].startswith("Role: verifier")
-    # jobs: skilled builder, runner, auto verifier (empty verifier skills).
+    # jobs: skilled builder, plain builder, auto verifier (empty verifier skills).
     assert submission.skills == {
         jobs[0].job_id: ("orch-builder", "builder"),
         jobs[1].job_id: (),
@@ -798,22 +898,25 @@ def test_verifier_reference_excludes_parent_context_leak(
     assert verifier_task.inputs[0]["path"] == str(handoff)
 
 
-def test_shell_job_keeps_argv_payload_and_bare_goal_record(
+def test_raw_argv_is_not_a_submission_channel(
     queue: JobQueue, config: OrchestraConfig
 ) -> None:
-    submission = _submit(
-        queue,
-        config,
-        Assignment(goal="run it", role="runner", payload=("echo", "hello")),
-    )
-    (job, _verifier) = queue.list_jobs(submission.run_id)  # runner auto-verifies
-    assert submission.payloads[job.job_id] == ("echo", "hello")
-    (task,) = [
-        r
-        for r in recall(config.runtime.state_dir, submission.run_id, job.job_id)
-        if isinstance(r, Task)
-    ]
-    assert task.prompt == "run it"
+    """Every assignment is an agent assignment: raw argv cannot be submitted.
+
+    Standalone command jobs are retired. Execution argv is not a submission
+    input, so the only payload Submit produces is each job's own assembled
+    agent prompt — for the directly submitted job and for the follow-up it
+    queues for itself alike.
+    """
+    with pytest.raises(TypeError, match="payload"):
+        Assignment(goal="run it", role="plain", payload=("echo", "hello"))
+
+    submission = _submit(queue, config, Assignment(goal="build it"))
+    builder_job, verifier_job = queue.list_jobs(submission.run_id)
+    assert [builder_job.role, verifier_job.role] == ["builder", "verifier"]
+    for job, header in ((builder_job, "Role: builder"), (verifier_job, "Role: verifier")):
+        (prompt,) = submission.payloads[job.job_id]
+        assert prompt.startswith(header + "\n\n")
 
 
 def test_invalid_submissions_are_loud(queue: JobQueue, config: OrchestraConfig) -> None:

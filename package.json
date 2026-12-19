@@ -3,7 +3,7 @@
   "private": true,
   "scripts": {
     "test": "python3 -m pytest && node --test --test-concurrency=1 tests/pi-*.test.mjs",
-    "typecheck": "tsc -p extensions/pi/orchestra/tsconfig.json"
+    "typecheck": "tsc -p plugins/pi/orchestra/tsconfig.json"
   },
   "devDependencies": {
     "@earendil-works/pi-ai": "1.5.0",

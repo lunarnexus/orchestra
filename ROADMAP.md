@@ -24,8 +24,7 @@ Future work only. Completed items belong in `CHANGELOG.md`.
 
 - [ ] Rename catalog role-state values `manual` → `true` and `disabled` → `false`; choose a precise replacement for `auto` with the owner before implementation. Preserve the distinction between directly dispatchable, disabled, and automation-only roles. Defer naming and configuration/parser/test updates until dispatch-control fixes are verified, committed, and pushed for test-server validation.
 
-- [ ] Evaluate discrepancy-driven verification: confirm verifiers inspect scoped changes and reuse builder evidence, run targeted checks only for identified discrepancies, and report actual commands, results, and counts without requiring Git metadata.
-
+- [ ] Skill enhancement workflow: verifier decided (no skill, hint-only); appsec alignment next, then SDD/TDD builder trials, planner, reviewer, researcher methodology. See `docs/skill_workflow.md`.
 - [ ] Measure unnecessary post-dispatch `orch_status` calls in live benchmarks using session-workload acknowledgements; use the evidence to decide whether further changes are warranted.
 
 ### Wishlist
@@ -55,3 +54,12 @@ Future work only. Completed items belong in `CHANGELOG.md`.
 
 - [ ] Named operations: named configuration entries that resolve to `submit()` calls (e.g. `auto_verify` submitting a verify operation). Deferred; revisit when a second operation is actually needed.
 - [ ] Retry tracking: track failure-category recurrence per session in guidance; when the same category repeats, escalate the return hint from tactical (e.g. "decompose and redispatch") to evaluative ("step back, analyze against original goals, propose a new approach"). New failure handling distinct from single failures, so it qualifies as a spec addition; wording TBD.
+
+- [ ] Investigate support for Deepseek Harness
+- [ ] Investigate support for mini-swe-agent
+- [ ] Investigate support for Opencode
+- [ ] Investigate support for Openhands
+- [ ] Investigate support for Goose 
+- [ ] Investigate support for Qwen Code
+- [ ] Investigate support for Cline
+

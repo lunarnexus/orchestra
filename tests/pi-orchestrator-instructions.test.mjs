@@ -2,9 +2,9 @@ import assert from 'node:assert/strict';
 import { mkdirSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { createJiti } from 'jiti';
 import { makeSessionStub, makeCtx } from './helpers/orchestra-session-stub.mjs';
 import { createLiveCoreHost, makeContext } from './helpers/pi-live-core-host.mjs';
+import { loadOrchestraExtension } from './helpers/orchestra-extension-record.mjs';
 
 const repoRoot = join(dirname(fileURLToPath(import.meta.url)), '..');
 
@@ -86,8 +86,7 @@ async function connectedCoreJourney() {
       setActiveTools: (list) => { active = [...list]; },
       sendUserMessage() {},
     };
-    const jiti = createJiti(import.meta.url);
-    const { default: activate } = await jiti.import('../extensions/pi/orchestra/index.ts');
+    const { activate } = await loadOrchestraExtension({ recordRoot: repoRoot });
     await activate(pi);
     assert.ok(hooks.has('before_agent_start'), 'before_agent_start registered against the live core');
 
@@ -166,8 +165,7 @@ function beforeAgent(hooks, ctx, systemPrompt) {
 const countOccurrences = (haystack, needle) => haystack.split(needle).length - 1;
 
 try {
-  const jiti = createJiti(import.meta.url);
-  const { default: activate } = await jiti.import('../extensions/pi/orchestra/index.ts');
+  const { activate } = await loadOrchestraExtension({ recordRoot: stub.temp });
   const { hooks, pi } = makeHarness();
   await activate(pi);
   assert.ok(hooks.has('before_agent_start'), 'before_agent_start handler registered');
@@ -260,8 +258,7 @@ try {
   // -- 6. flagged child: no before_agent_start hook (no injection) ------------
   process.env.ORCHESTRA_DISPATCH_BUDGET = '1';
   try {
-    const jiti = createJiti(import.meta.url);
-    const { default: activate } = await jiti.import('../extensions/pi/orchestra/index.ts');
+    const { activate } = await loadOrchestraExtension({ recordRoot: stub.temp });
     const { hooks: childHooks, pi } = makeHarness();
     await activate(pi);
     assert.equal(childHooks.size, 0,
