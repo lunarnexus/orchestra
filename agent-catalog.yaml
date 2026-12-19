@@ -102,12 +102,12 @@ roles:
     dispatch_hint: >-
       Return a concrete plan of ordered steps, files, and per-step
       verification; do not implement.
-    harness_config: pi
-    model: "openai-codex/gpt-5.5"
+    harness_config: hermes
+    model: "LOADED"
     env:
-      HINDSIGHT4PI_AUTO_RETAIN: '0'
-      HINDSIGHT4PI_AUTO_RECALL: '0'
+      HERMES_HOME: '~/.hermes/profiles/tori'
     skills: []
+    parent_context: false
     auto_verify: false
   researcher:
     enabled: manual
@@ -121,16 +121,4 @@ roles:
       HINDSIGHT4PI_AUTO_RECALL: '0'
     parent_context: true
     skills: []
-    auto_verify: false
-  hermes-tori:
-    enabled: manual
-    dispatch_hint: >-
-      Answer the assignment directly and concisely. Return only the requested
-      result, with no extra commentary or unrequested detail.
-    harness_config: hermes
-    model: "LOADED"
-    env:
-      HERMES_HOME: '~/.hermes/profiles/tori'
-    skills: []
-    parent_context: false
     auto_verify: false
