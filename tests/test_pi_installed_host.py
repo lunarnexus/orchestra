@@ -74,11 +74,17 @@ _spec.loader.exec_module(install)
 # The report header core renders into every delivered report, naming the parent
 # session it was produced for.
 REPORT_HEADER = "Orchestra report ("
-# The role the journey dispatches, and the configured orchestrator skill whose
+# The roles the journey dispatches, and the configured orchestrator skill whose
 # SKILL.md text must show up in the system prompt of the model request.
-ROLE = "pi_probe"
+ROLE = "builder"
+VERIFIER_ROLE = "verifier"
+PLAIN_ROLE = "plain"
 SKILL_NAME = "pi-installed-orchestrator"
 SKILL_MARKER = "ORCH-PI-INSTALLED-ORCHESTRATOR-SKILL-MARKER"
+BUILDER_CHILD_MARKER = "PI-INSTALLED-BUILDER-CHILD"
+VERIFIER_CHILD_MARKER = "PI-INSTALLED-VERIFIER-CHILD"
+MARKED_CHILD_TURN = "PI-INSTALLED-MARKED-CHILD-TURN"
+NESTED_GOAL = "PI-INSTALLED-NESTED-DISPATCH-MUST-BE-REJECTED"
 # Distinctive text per parent turn, so each assertion binds to the request the
 # host actually sent for that turn.
 TURN_ON = "Reply with one short line. PI-INSTALLED-TURN-MODE-ON"
@@ -145,6 +151,22 @@ def _config_dir(tmp_path: Path) -> Path:
         "  orchestrator:\n"
         f"    skills: [{SKILL_NAME}]\n"
         f"  {ROLE}:\n"
+        "    enabled: manual\n"
+        "    harness_config: pi\n"
+        f'    model: "loop/{MOCK_MODEL}"\n'
+        "    env: {}\n"
+        "    skills: []\n"
+        "    auto_verify: true\n"
+        f"    dispatch_hint: Build the assignment. {BUILDER_CHILD_MARKER}\n"
+        f"  {VERIFIER_ROLE}:\n"
+        "    enabled: auto\n"
+        "    harness_config: pi\n"
+        f'    model: "loop/{MOCK_MODEL}"\n'
+        "    env: {}\n"
+        "    skills: []\n"
+        "    auto_verify: false\n"
+        f"    dispatch_hint: Verify the upstream work. {VERIFIER_CHILD_MARKER}\n"
+        f"  {PLAIN_ROLE}:\n"
         "    enabled: manual\n"
         "    harness_config: pi\n"
         f'    model: "loop/{MOCK_MODEL}"\n'
@@ -223,6 +245,23 @@ def _job_rows(state_dir: Path, parent_session: str) -> list[tuple[str, str, str,
             (parent_session,),
         )
     ]
+
+
+def _artifact_entries(state_dir: Path) -> list[str]:
+    """Every persisted artifact entry, so a rejected dispatch must add none."""
+    root = state_dir / "artifacts"
+    if not root.exists():
+        return []
+    return sorted(str(path.relative_to(root)) for path in root.rglob("*"))
+
+
+def _worker_session_ids(sessions_dir: Path) -> set[str]:
+    """Native session ids of the real Pi workers launched by this journey."""
+    return {
+        session_id
+        for path in sessions_dir.rglob("*.jsonl")
+        if (session_id := path.stem.rsplit("_", 1)[-1]).startswith("orchestra-worker-")
+    }
 
 
 def _job_artifact_tail(state_dir: Path, run_id: str) -> str:
@@ -519,28 +558,57 @@ def test_installed_pi_host_dispatches_and_admits_one_report(
                 command_family=True,
             )
             rows = _wait(
-                "the dispatched job to be persisted in the core's queue",
+                "the dispatched builder job to be persisted in the core's queue",
                 lambda: [row for row in _job_rows(state_dir, parent_session) if row[2] == ROLE],
                 timeout=JOB_TIMEOUT_S,
             )
             run_first = rows[0][0]
-            status_first = _wait(
-                f"job {rows[0][1]} of run {run_first} to reach a terminal status; artifact: "
-                f"{_job_artifact_tail(state_dir, run_first)}",
-                lambda: next(
-                    (
-                        row[3]
-                        for row in _job_rows(state_dir, parent_session)
-                        if row[1] == rows[0][1] and row[3] in TERMINAL
-                    ),
-                    None,
-                ),
+
+            def first_run_terminal() -> list[tuple[str, str, str, str]] | None:
+                current = [row for row in _job_rows(state_dir, parent_session) if row[0] == run_first]
+                if len(current) == 2 and all(row[3] in TERMINAL for row in current):
+                    return current
+                return None
+
+            terminal_first = _wait(
+                f"builder and automatic verifier of run {run_first} to reach terminal statuses; "
+                f"artifact: {_job_artifact_tail(state_dir, run_first)}",
+                first_run_terminal,
                 timeout=JOB_TIMEOUT_S,
             )
-            assert status_first == "succeeded", (
-                f"the dispatched job must persist 'succeeded'; got {status_first!r}; "
+            assert {row[2]: row[3] for row in terminal_first} == {
+                ROLE: "succeeded",
+                VERIFIER_ROLE: "succeeded",
+            }, (
+                f"builder and verifier must both persist 'succeeded'; got {terminal_first!r}; "
                 f"persisted artifact: {_job_artifact_tail(state_dir, run_first)}"
             )
+
+            # Both real children must have the marked-child model surface. The
+            # role-specific hints identify their requests without inspecting Pi internals.
+            for marker in (BUILDER_CHILD_MARKER, VERIFIER_CHILD_MARKER):
+                child_request = _wait(
+                    f"the real child request carrying {marker}",
+                    lambda marker=marker: _request_containing(mock, marker),
+                    timeout=TURN_TIMEOUT_S,
+                )
+                assert not any(tool in child_request["tools"] for tool in ORCHESTRA_TOOLS), (
+                    f"marked child must not expose Orchestra tools; got {child_request['tools']}"
+                )
+
+            def child_sessions() -> set[str] | None:
+                ids = _worker_session_ids(sessions_dir)
+                return ids if len(ids) >= 2 else None
+
+            child_ids = _wait(
+                "builder and verifier native child sessions",
+                child_sessions,
+                timeout=TURN_TIMEOUT_S,
+            )
+            for child_id in child_ids:
+                assert not _core_children(f"pi:{child_id}"), (
+                    f"marked child {child_id} must not start a parent core connection"
+                )
 
             # -- the automatic return: admitted once into the originating session
             admitted = _wait(
@@ -552,6 +620,8 @@ def test_installed_pi_host_dispatches_and_admits_one_report(
             assert parent_session in admitted[0] and run_first in admitted[0], (
                 f"the report must name its originating session and run; got {admitted[0]!r}"
             )
+            assert f"#1 {ROLE} [succeeded]" in admitted[0], admitted[0]
+            assert f"#2 {VERIFIER_ROLE} [succeeded]" in admitted[0], admitted[0]
             time.sleep(BACKSTOP_WINDOW_S)
             assert len(rpc.report_messages()) == 1, (
                 "the report must be admitted once: a repeat inside one backstop cycle means "
@@ -562,7 +632,7 @@ def test_installed_pi_host_dispatches_and_admits_one_report(
             mock.arm_tool_call(
                 marker=NATIVE_MARKER,
                 tool="orch_dispatch",
-                arguments={"goal": f"{NATIVE_MARKER} native dispatch proof", "role": ROLE},
+                arguments={"goal": f"{NATIVE_MARKER} native dispatch proof", "role": PLAIN_ROLE},
             )
             rpc.prompt(f"Dispatch this assignment with your orch_dispatch tool. {NATIVE_MARKER}")
             ack = _wait(
@@ -626,6 +696,18 @@ def test_installed_pi_host_dispatches_and_admits_one_report(
                 f"no core process may outlive the session; still live: "
                 f"{_core_children(parent_session)}"
             )
+
+            # The worker applies this same marker to every dispatched child.
+            # Drive a marked native host as well so its command surface and the
+            # independent core rejection are directly observable.
+            _exercise_marked_child(
+                env,
+                pi_env,
+                agent_dir=agent_dir,
+                workdir=workdir,
+                state_dir=state_dir,
+                mock=mock,
+            )
         finally:
             # What the host actually sent to the model is the evidence for the
             # mode/skill and model-native-dispatch claims; keep it on disk so a
@@ -684,3 +766,125 @@ def _tool_result_ack(mock: MockModelServer) -> str | None:
             if RUN_ID.search(text) and message.get("role") != "user":
                 return text
     return None
+
+
+# -- marked-child isolation and independent core rejection -------------------
+
+
+def _exercise_marked_child(
+    env: PiEnvironment,
+    pi_env: dict[str, str],
+    *,
+    agent_dir: Path,
+    workdir: Path,
+    state_dir: Path,
+    mock: MockModelServer,
+) -> None:
+    """Exercise the installed extension with the worker's reserved child marker.
+
+    The real dispatched children above prove marker propagation at the model
+    and process boundaries. This native host makes the command surface directly
+    observable, then invokes the real core dispatch entry with the same marker
+    to prove that nested submission fails closed without persistent work.
+    """
+    marked_env = dict(pi_env)
+    marked_env["ORCHESTRA_DISPATCH_BUDGET"] = "1"
+    stderr_log = (workdir / "marked-pi-stderr.log").open("w", encoding="utf-8")
+    rpc_log = (workdir / "marked-rpc.jsonl").open("w", encoding="utf-8")
+    proc = subprocess.Popen(
+        [
+            str(env.pi_bin),
+            "--agent-dir",
+            str(agent_dir),
+            "--model",
+            f"loop/{MOCK_MODEL}",
+            "--mode",
+            "rpc",
+        ],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=stderr_log,
+        text=True,
+        env=marked_env,
+        cwd=str(workdir),
+        start_new_session=True,
+    )
+    marked_rpc = _Rpc(proc, rpc_log)
+    try:
+        native_id = str(
+            (marked_rpc.command("get_state").get("data") or {}).get("sessionId")
+        )
+        assert native_id, "the marked host must report its native session id"
+        marked_parent = f"pi:{native_id}"
+
+        # An unregistered /orch is model input, not a handled Orchestra command.
+        reply = marked_rpc.prompt(
+            f"/orch do --role {ROLE} --task-label nested {NESTED_GOAL} {MARKED_CHILD_TURN}"
+        )
+        assert (reply.get("data") or {}).get("disposition") != "handled", (
+            f"the marked child must not handle /orch: {reply!r}"
+        )
+        child_request = _wait(
+            "the marked child model request",
+            lambda: _request_containing(mock, MARKED_CHILD_TURN),
+            timeout=TURN_TIMEOUT_S,
+        )
+        assert not any(tool in child_request["tools"] for tool in ORCHESTRA_TOOLS), (
+            f"the marked child must not expose Orchestra tools; got {child_request['tools']}"
+        )
+        commands = (
+            (marked_rpc.command("get_commands").get("data") or {}).get("commands")
+        ) or []
+        assert not any(command.get("name") == "orch" for command in commands), (
+            f"the marked child must not expose /orch; got {commands!r}"
+        )
+        time.sleep(CLEANUP_GRACE_S)
+        assert not _core_children(marked_parent), (
+            f"the marked child must not start a parent core connection: "
+            f"{_core_children(marked_parent)!r}"
+        )
+
+        before_artifacts = _artifact_entries(state_dir)
+        core_env = dict(marked_env)
+        core_env["PYTHONPATH"] = str(REPO_ROOT / "src")
+        rejected = subprocess.run(
+            [
+                str(env.python),
+                "-m",
+                "orchestra",
+                "dispatch",
+                "--session-id",
+                marked_parent,
+                "--goal",
+                NESTED_GOAL,
+                "--role",
+                ROLE,
+            ],
+            input="",
+            capture_output=True,
+            text=True,
+            env=core_env,
+            cwd=str(workdir),
+            timeout=RPC_TIMEOUT_S,
+            check=False,
+        )
+        assert rejected.returncode != 0, rejected
+        assert "ORCHESTRA_DISPATCH_BUDGET" in rejected.stderr, rejected.stderr
+        assert "nested dispatch is disabled" in rejected.stderr, rejected.stderr
+        assert "run_id" not in rejected.stdout, rejected.stdout
+        assert _job_rows(state_dir, marked_parent) == [], (
+            "the rejected nested dispatch persisted a job"
+        )
+        assert _artifact_entries(state_dir) == before_artifacts, (
+            "the rejected nested dispatch persisted an artifact"
+        )
+    finally:
+        if proc.poll() is None:
+            proc.terminate()
+            try:
+                proc.wait(timeout=CLEANUP_GRACE_S + 1.0)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait(timeout=CLEANUP_GRACE_S + 1.0)
+        stderr_log.close()
+        rpc_log.close()
