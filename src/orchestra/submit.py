@@ -25,6 +25,7 @@ separate submissions by the orchestrator.
 
 from __future__ import annotations
 
+import logging
 import uuid
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
@@ -36,6 +37,7 @@ from orchestra.artifacts import Task, append, render_reference, scoped_path
 from orchestra.config import AgentCatalog, OrchestraConfig, RoleConfig
 from orchestra.dispatch_guard import orchestra_can_dispatch
 from orchestra.plugins import discover
+from orchestra.prune import Prune
 from orchestra.queue import Job, JobQueue, JobSpec, QueueError, run_id_of
 from orchestra.task_status import TASK_STATUS_PROMPT
 
@@ -302,6 +304,15 @@ def submit(
     jobs = queue.add_jobs(specs)
     for task in tasks:
         append(state_dir, run_id, task)
+    try:
+        Prune(
+            queue=queue,
+            state_dir=state_dir,
+            retention_days=runtime.retention_days,
+            project_root=config.config_dir,
+        ).run(mode="delete")
+    except Exception as exc:  # noqa: BLE001 - maintenance must not fail a saved submission
+        logging.getLogger(__name__).error("Orchestra prune failed: %s", exc)
     return Submission(run_id=run_id, jobs=jobs, payloads=payloads, skills=skills)
 
 
