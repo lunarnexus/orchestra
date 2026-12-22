@@ -103,6 +103,7 @@ the tool handlers independently check mode before forwarding to core.
 
 from __future__ import annotations
 
+import importlib.util
 import json
 import logging
 import os
@@ -194,37 +195,22 @@ def _core_src() -> Path:
 
 
 def _core_dispatch_guard() -> Any:
-    """The core-owned no-nesting rule module, read only from the core this
-    bundle resolves (:func:`_core_src`).
-
-    The resolved source tree leads ``sys.path``, the same precedence
-    :func:`bridge.default_env` gives it in the core process's ``PYTHONPATH``, so
-    the guard and the launched core are the same checkout. The module that
-    answers is then checked against that tree: an ``orchestra.dispatch_guard``
-    that came from anywhere else raises with both paths in the cause, so a core
-    another checkout supplied is never the one that governs this host.
-    """
+    """Load the pinned core's no-nesting rule without a process-wide import."""
     src = _core_src()
-    entry = str(src)
-    if entry not in sys.path:
-        sys.path.insert(0, entry)
+    path = src / "orchestra" / "dispatch_guard.py"
     try:
-        from orchestra import dispatch_guard
-    except ImportError as exc:
-        raise BridgeError(
-            f"orchestra.dispatch_guard is not importable from {src}: {exc}"
-        ) from exc
-    loaded = getattr(dispatch_guard, "__file__", None)
-    resolved = (
-        Path(loaded).resolve() if isinstance(loaded, (str, os.PathLike)) else None
-    )
-    if resolved is None or not resolved.is_relative_to(src.resolve()):
-        raise BridgeError(
-            f"orchestra.dispatch_guard resolves to {loaded or 'an unknown location'}, "
-            f"not to the core at {src}: this host reads the no-nesting rule only "
-            "from the Orchestra checkout its install record pins"
-        )
-    return dispatch_guard
+        if not path.resolve().is_relative_to(src.resolve()):
+            raise ImportError("guard points outside the pinned source tree")
+        spec = importlib.util.spec_from_file_location(f"{__name__}._dispatch_guard", path)
+        if spec is None or spec.loader is None:
+            raise ImportError("no Python loader for dispatch guard")
+        guard = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(guard)
+        if not callable(getattr(guard, "orchestra_can_dispatch", None)):
+            raise ImportError("guard does not define orchestra_can_dispatch")
+    except Exception as exc:
+        raise BridgeError(f"cannot load Orchestra dispatch guard at {path}: {exc}") from exc
+    return guard
 
 
 def _may_attach() -> bool:
