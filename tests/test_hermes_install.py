@@ -198,6 +198,7 @@ def test_handler_enables_the_plugin_through_hermes_itself(
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
+    monkeypatch.setattr(install, "ROOT", scratch_checkout)
     calls = enable_spy(monkeypatch, stdout="\u2713 Plugin orchestra-hermes enabled.\n")
 
     target = install.install_host(parse(["-p", "work"]))
@@ -224,6 +225,7 @@ def test_handler_fails_loudly_when_hermes_refuses_to_enable(
     hermes_home: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    monkeypatch.setattr(install, "ROOT", scratch_checkout)
     # An installed-but-inert bundle is the failure this handler exists to
     # prevent, so Hermes' own refusal (with its own words) fails the command;
     # the copied files stay for a retry.
@@ -244,6 +246,7 @@ def test_handler_reports_the_manual_command_when_hermes_is_absent(
     def missing(command, **kwargs):
         raise FileNotFoundError(command)
 
+    monkeypatch.setattr(install, "ROOT", scratch_checkout)
     monkeypatch.setattr(install, "subprocess", types.SimpleNamespace(run=missing))
 
     with pytest.raises(install.InstallError, match="command was not found") as raised:
@@ -259,6 +262,7 @@ def test_handler_reports_a_manual_grant_edit_without_failing_the_install(
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
+    monkeypatch.setattr(install, "ROOT", scratch_checkout)
     # A config shape this edit cannot prove safe leaves the file untouched;
     # install and activation have already succeeded, so this is guidance.
     hermes_home.mkdir()
