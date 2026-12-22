@@ -207,6 +207,7 @@ class SessionBridge:
         context_reader: Callable[[], str],
         argv: Sequence[str] | None = None,
         env: Mapping[str, str] | None = None,
+        on_status: Callable[[dict[str, Any]], None] | None = None,
     ) -> None:
         """Bind *parent_session* (host-supplied trusted identity), the
         session-bound native *injector* (a callable taking the report text and
@@ -233,6 +234,7 @@ class SessionBridge:
         self._parent_session = parent_session
         self._injector = injector
         self._context_reader = context_reader
+        self._on_status = on_status
         self._argv = list(argv) if argv is not None else default_argv(parent_session)
         if not self._argv or not all(isinstance(token, str) for token in self._argv):
             raise ValueError("argv must be a non-empty sequence of strings")
@@ -386,9 +388,8 @@ class SessionBridge:
             self._resolve_reply(frame)
         elif kind == "native_request":
             self._handle_native_request(frame)
-        # ``status`` frames (footer text, mode, running roles) are
-        # presentation for the host slice; this client acts on none of them
-        # yet. Unknown frame kinds cannot be acted on and are ignored.
+        elif kind == "status" and not self._closed and self._on_status is not None:
+            self._on_status(frame)
 
     def _resolve_reply(self, frame: dict) -> None:
         req_id = frame.get("id")

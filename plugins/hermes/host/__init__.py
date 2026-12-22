@@ -109,7 +109,8 @@ import os
 import subprocess
 import sys
 import threading
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
+from contextvars import copy_context
 from pathlib import Path
 from typing import Any
 
@@ -476,6 +477,42 @@ def _append_system_instructions(
     return None
 
 
+def _dispatch_status_notice(ctx: Any) -> Callable[[dict[str, Any]], None]:
+    """Bind one editable notice to the session opening this bridge."""
+    session_context = copy_context()
+    notice = None
+    displayed = None
+
+    def on_status(frame: dict[str, Any]) -> None:
+        nonlocal notice, displayed
+        limit = frame.get("concurrency_limit")
+        roles = frame.get("running_roles")
+        if type(limit) is not int or limit <= 0 or not isinstance(roles, dict):
+            return
+        if any(type(count) is not int or count <= 0 for count in roles.values()):
+            return
+        running = sum(roles.values())
+        if running == 0 and notice is None:
+            return
+        text = f"{running}/{limit} dispatches running"
+        if text == displayed:
+            return
+        try:
+            if notice is None:
+                # The bridge reader thread does not inherit the native binding.
+                handle = session_context.run(ctx.post_message, text)
+                if not (handle.ok or handle.pending):
+                    return
+                notice = handle
+            elif not notice.edit(text).get("ok"):
+                return
+            displayed = text
+        except Exception:  # A display failure must not interrupt report delivery.
+            logger.warning("Could not display Orchestra dispatch status", exc_info=True)
+
+    return on_status
+
+
 class SessionAttacher:
     """One plugin registration's attachments: native session id to bridge,
     with each bridge's report delivery keyed on that session's bound route,
@@ -625,6 +662,7 @@ class SessionAttacher:
                         native_context_text(_sid, _home)
                     ),
                     env=session_env(hermes_home),
+                    on_status=_dispatch_status_notice(ctx),
                 )
                 bridge.start()
             except BridgeError as exc:

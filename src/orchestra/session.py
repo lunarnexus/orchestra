@@ -1964,16 +1964,17 @@ class SessionRuntime:
             # snapshot: pass it to status so the meter is the same consistent read
             # that chose the ready runs, and on to assembly for the idle check.
             data = status_query(self._queue, self._parent_session, snapshot=snap)
-            self._emit(
-                {
-                    "kind": KIND_STATUS,
-                    "text": render_running_meter(data),
-                    "native_session_ids": self._native_session_ids(snap),
-                    "mode_text": f"(Orchestra: {self._mode})",
-                    "mode": self._mode,
-                    "running_roles": running_role_counts(data),
-                }
-            )
+            frame = {
+                "kind": KIND_STATUS,
+                "text": render_running_meter(data),
+                "native_session_ids": self._native_session_ids(snap),
+                "mode_text": f"(Orchestra: {self._mode})",
+                "mode": self._mode,
+                "running_roles": running_role_counts(data),
+            }
+            if self._config is not None:
+                frame["concurrency_limit"] = self._config.runtime.concurrency.per_session_limit
+            self._emit(frame)
 
             if self._prepared is None and snap.ready and self._delivery_failure is None:
                 try:

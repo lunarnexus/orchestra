@@ -1076,6 +1076,8 @@ def test_status_frame_carries_native_ids_and_mode_text(tmp_path: Path) -> None:
     assert frame["native_session_ids"] == [worker_session_id(job.job_id)]
     assert worker_session_id(job.job_id) == "orchestra-worker-r1-1"
     assert frame["mode_text"] == "(Orchestra: on)"
+    config = load_orchestra_config(tmp_path / "config")
+    assert frame["concurrency_limit"] == config.runtime.concurrency.per_session_limit
     rt.close()
     queue.close()
 

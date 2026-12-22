@@ -124,6 +124,10 @@ note({"kind": "argv", "argv": sys.argv[1:],
       "hermes_home": os.environ.get("HERMES_HOME", "")})
 mode = "off"
 
+if os.environ.get("HOST_STUB_RUNNING_STATUS"):
+    for roles in ({}, {"builder": 1, "verifier": 1}, {"builder": 2}, {"builder": 1}, {}):
+        send({"kind": "status", "running_roles": roles, "concurrency_limit": 3})
+
 send({"kind": "native_request", "id": "ctx-1",
       "operation": "get_parent_context", "arguments": {}})
 send({"kind": "native_request", "id": "deliver-1", "operation": "deliver_report",
@@ -271,7 +275,7 @@ def install_stub_factory(
     real_bridge = _host.SessionBridge
 
     def factory(
-        session_id: str, *, injector: Any, context_reader: Any,
+        session_id: str, *, injector: Any, context_reader: Any, on_status: Any,
         env: dict[str, str] | None = None,
     ) -> _host.SessionBridge:
         # The environment the host pinned for this session is honored as given
@@ -289,6 +293,7 @@ def install_stub_factory(
             injector=injector,
             context_reader=context_reader,
             env=session,
+            on_status=on_status,
         )
         made.append((session_id, bridge))
         return bridge
@@ -542,6 +547,50 @@ def test_open_attaches_one_bridge_bound_to_the_native_session(
         # The trusted native identity is bound from the host-supplied hook
         # payload, never prompt text: it lands verbatim in the core launch.
         assert argv == ["__session", "--parent-session", "native-session-42"]
+    finally:
+        _close_all(made)
+
+
+def test_status_updates_one_notice_in_the_originating_session(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    from contextvars import ContextVar
+
+    route: ContextVar[str] = ContextVar("route", default="")
+    notices = []
+
+    class Notice:
+        ok = True
+
+        def edit(self, text: str) -> dict[str, bool]:
+            notices.append(("edit", text))
+            return {"ok": True}
+
+    class StatusCtx(FakeCtx):
+        def post_message(self, text: str) -> Notice:
+            notices.append((route.get(), text))
+            return Notice()
+
+    made: list[tuple[str, _host.SessionBridge]] = []
+    receipt_for = install_stub_factory(
+        monkeypatch, tmp_path, made, extra_env={"HOST_STUB_RUNNING_STATUS": "1"},
+    )
+    install_bound_route(monkeypatch, route.get)
+    ctx = StatusCtx()
+    _host.register(ctx)
+    token = route.set("agent:main:local:dm:chat-status")
+    try:
+        ctx.fire("on_session_open", session_id="status-session")
+    finally:
+        route.reset(token)
+    try:
+        # The same reader handles this request after all status frames.
+        _wait_native_result(receipt_for("status-session"), "ctx-1")
+        assert notices == [
+            ("agent:main:local:dm:chat-status", "2/3 dispatches running"),
+            ("edit", "1/3 dispatches running"),
+            ("edit", "0/3 dispatches running"),
+        ]
     finally:
         _close_all(made)
 

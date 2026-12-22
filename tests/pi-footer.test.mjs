@@ -120,7 +120,7 @@ try {
   // --- the widget is gated on the semantic mode ------------------------------
   const wA = [];
   const ctx1b = makeCtx('display-b', { widgets: wA });
-  stub.setScenario(scen({ mode: 'on', statusFrame: { running_roles: { builder: 2 } } }));
+  stub.setScenario(scen({ mode: 'on', statusFrame: { running_roles: { builder: 2 }, concurrency_limit: 3 } }));
   await hooks.get('session_start')({}, ctx1b);
   assert.equal(footerOf(wA), `${ZU} (Orchestra:on) ${roleSuffix({ builder: 2 })}`,
     'the footer shows the genuine zero-usage segment, the mode chip, and the active-role suffix derived from running_roles counts');
