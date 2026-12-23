@@ -11,6 +11,16 @@ platforms: [linux, macos, windows]
 
 Always prioritize minimal, simple and reusable code.  Do not add complexity unless it's necessary to meet a requirement or when a concrete benefit clearly outweighs the cost of building and maintaining it. 
 
+## Reuse before adding
+
+Trace the existing code path from the caller to the result. Find the function or module that already owns the behavior.
+
+Use it as-is if it fits. If one piece is missing, extend the existing owner. If existing functions already do the pieces, call them together. Add a new path only when you can name the requirement those options cannot satisfy cleanly.
+
+Reuse the existing behavior, not just the code. Don’t force reuse by stuffing caller-specific flags into a shared function. Don’t add wrappers, hooks, settings, or abstractions for hypothetical callers. If the code already has two paths implementing the same rule, fix the rule in one place when that fits the approved scope.
+
+Before finishing, read the diff and ask: **What did I add that the existing code could already do?** Remove it. If the change is a bug fix, check sibling callers of the same code and preserve intentional behavior.
+
 ## Work within the assignment
 
 Read the assignment, success criteria, and relevant code and tests. Follow the approved plan when one is supplied; otherwise, break the assignment into small, testable behavior changes. Use the project's existing conventions and test tools.
