@@ -166,7 +166,7 @@ def _write_config(
     autoclose_error: bool,
     delay: float,
 ) -> Path:
-    """Config with an auto-verified builder + a single auto-enabled verifier.
+    """Config with an auto-verified builder + a single internal verifier.
 
     Submit turns a builder dispatch into builder(seq 1) + verifier(seq 2,
     dependent on builder) in ONE run — the genuine automatic-verifier workflow.
@@ -193,10 +193,10 @@ def _write_config(
     )
     (d / "agent-catalog.yaml").write_text(
         "default_role: builder\nmodel_limits: {}\nroles:\n"
-        "  builder:\n    enabled: manual\n    harness_config: pi\n"
+        "  builder:\n    enabled: true\n    harness_config: pi\n"
         '    model: "m1"\n    env: {}\n    skills: []\n'
         "    dispatch_hint: Build.\n    auto_verify: true\n"
-        "  verifier:\n    enabled: auto\n    harness_config: pi\n"
+        "  verifier:\n    enabled: internal\n    harness_config: pi\n"
         '    model: "m1"\n    env: {}\n    skills: []\n'
         "    dispatch_hint: Verify.\n    auto_verify: false\n",
         encoding="utf-8",

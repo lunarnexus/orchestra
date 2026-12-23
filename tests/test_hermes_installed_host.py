@@ -164,7 +164,7 @@ def _config_dir(tmp_path: Path) -> Path:
         f"default_role: {ROLE}\nmodel_limits: {{}}\nroles:\n"
         "  orchestrator:\n    skills: [host-probe]\n"
         f"  {ROLE}:\n"
-        "    enabled: manual\n"
+        "    enabled: true\n"
         f"    harness_config: {ROLE}\n"
         f'    model: "{MOCK_MODEL}"\n'
         "    env: {}\n"

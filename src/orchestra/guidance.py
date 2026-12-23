@@ -44,7 +44,7 @@ HARD_FAILURE = "hard_failure"
 CANCELLED_BY_REQUEST = "cancelled_by_request"
 
 # Role names classifying prerequisite/follow-up pairs. The catalog convention
-# defines exactly one auto-enabled verifier role; its name is "verifier", and
+# defines exactly one internal verifier role; its name is "verifier", and
 # builder-style work roles are named "builder".
 VERIFIER_ROLE = "verifier"
 BUILDER_ROLE = "builder"

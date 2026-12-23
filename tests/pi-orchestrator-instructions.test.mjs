@@ -56,7 +56,7 @@ async function connectedCoreJourney() {
     '  orchestrator:',
     '    skills: [controlledskill]',
     '  builder:',
-    '    enabled: manual',
+    '    enabled: true',
     '    harness_config: pi',
     '    model: "m1"',
     '    env: {}',

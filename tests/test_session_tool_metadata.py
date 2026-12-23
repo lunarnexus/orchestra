@@ -61,7 +61,7 @@ def _config_dir(tmp_path: Path, *, liveview_enabled: bool = True) -> Path:
     )
     (d / "agent-catalog.yaml").write_text(
         "default_role: builder\nmodel_limits: {}\nroles:\n"
-        "  builder:\n    enabled: manual\n    harness_config: pi\n"
+        "  builder:\n    enabled: true\n    harness_config: pi\n"
         '    model: "m1"\n    env: {}\n    skills: []\n'
         "    dispatch_hint: Build.\n    auto_verify: false\n",
         encoding="utf-8",

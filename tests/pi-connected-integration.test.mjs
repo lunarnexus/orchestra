@@ -49,7 +49,7 @@ model_limits:
     concurrency: 3
 roles:
   builder:
-    enabled: manual
+    enabled: true
     harness_config: pi
     model: "m1"
     env: {}
@@ -57,7 +57,7 @@ roles:
     dispatch_hint: Build the requested change and return the concrete edits and checks.
     auto_verify: true
   plain:
-    enabled: manual
+    enabled: true
     harness_config: pi
     model: "m1"
     env: {}
@@ -65,7 +65,7 @@ roles:
     dispatch_hint: Do the assigned work and return a concise result.
     auto_verify: false
   ctx:
-    enabled: manual
+    enabled: true
     harness_config: pi
     model: "m1"
     env: {}
@@ -74,7 +74,7 @@ roles:
     dispatch_hint: Do the assigned work and return a concise result.
     auto_verify: false
   badskill:
-    enabled: manual
+    enabled: true
     harness_config: pi
     model: "m1"
     env: {}

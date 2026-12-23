@@ -90,18 +90,18 @@ def _config_dir(tmp_path: Path) -> Path:
     # cancel together.
     (d / "agent-catalog.yaml").write_text(
         "default_role: builder\nmodel_limits: {}\nroles:\n"
-        "  builder:\n    enabled: manual\n    harness_config: pi\n"
+        "  builder:\n    enabled: true\n    harness_config: pi\n"
         '    model: "m1"\n    env: {}\n    skills: []\n'
         "    dispatch_hint: Build.\n    auto_verify: true\n"
         "    parent_context: false\n"
-        "  verifier:\n    enabled: auto\n    harness_config: pi\n"
+        "  verifier:\n    enabled: internal\n    harness_config: pi\n"
         '    model: "m1"\n    env: {}\n    skills: []\n'
         "    dispatch_hint: Verify.\n    auto_verify: false\n"
         "    parent_context: false\n"
         # The only role that opts into native parent context: dispatching it
         # parks an admission on a blocking ``get_parent_context`` capture the
         # host owes.
-        "  contextual:\n    enabled: manual\n    harness_config: pi\n"
+        "  contextual:\n    enabled: true\n    harness_config: pi\n"
         '    model: "m1"\n    env: {}\n    skills: []\n'
         "    dispatch_hint: Build with context.\n    auto_verify: false\n"
         "    parent_context: true\n",

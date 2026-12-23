@@ -49,7 +49,7 @@ model_limits:
     concurrency: 3
 roles:
   builder:
-    enabled: manual
+    enabled: true
     dispatch_hint: Return builder changes.
     harness_config: pi
     model: "m1"
@@ -57,7 +57,7 @@ roles:
     skills: []
     auto_verify: false
   verifier:
-    enabled: auto
+    enabled: internal
     dispatch_hint: Return verdict and evidence.
     harness_config: pi
     model: "m1"
@@ -65,7 +65,7 @@ roles:
     skills: []
     auto_verify: false
   runner:
-    enabled: manual
+    enabled: true
     dispatch_hint: Return runner output.
     harness_config: pi
     model: "m1"

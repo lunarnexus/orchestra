@@ -202,7 +202,7 @@ def test_stop_racing_full_completion_preserves_the_return(
     )
     (d / "agent-catalog.yaml").write_text(
         "default_role: builder\nmodel_limits: {}\nroles:\n"
-        "  builder:\n    enabled: manual\n    harness_config: shell\n"
+        "  builder:\n    enabled: true\n    harness_config: shell\n"
         '    model: "sh"\n    env: {}\n    skills: []\n'
         "    dispatch_hint: Build.\n    auto_verify: false\n",
         encoding="utf-8",

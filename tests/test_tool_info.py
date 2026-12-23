@@ -43,7 +43,7 @@ def _config_dir(tmp_path: Path, *, prompts_yaml: str | None = None) -> Path:
     )
     (d / "agent-catalog.yaml").write_text(
         "default_role: builder\nmodel_limits: {}\nroles:\n"
-        "  builder:\n    enabled: manual\n    harness_config: pi\n"
+        "  builder:\n    enabled: true\n    harness_config: pi\n"
         '    model: "m1"\n    env: {}\n    skills: []\n'
         "    dispatch_hint: Build.\n    auto_verify: false\n",
         encoding="utf-8",
@@ -202,10 +202,10 @@ def test_tool_info_role_description_lists_callable_roles_and_default(
     catalog = config_dir / "agent-catalog.yaml"
     catalog.write_text(
         catalog.read_text(encoding="utf-8").replace("builder", "local_builder")
-        + "  hidden_verifier:\n    enabled: auto\n    harness_config: pi\n"
+        + "  hidden_verifier:\n    enabled: internal\n    harness_config: pi\n"
         '    model: "m1"\n    env: {}\n    skills: []\n'
         "    dispatch_hint: Verify.\n    auto_verify: false\n"
-        "  disabled_role:\n    enabled: disabled\n    harness_config: pi\n"
+        "  disabled_role:\n    enabled: false\n    harness_config: pi\n"
         '    model: "m1"\n    env: {}\n    skills: []\n'
         "    dispatch_hint: Disabled.\n    auto_verify: false\n",
         encoding="utf-8",

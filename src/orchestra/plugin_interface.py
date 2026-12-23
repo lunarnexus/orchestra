@@ -1052,7 +1052,7 @@ def project_tool_metadata(config: OrchestraConfig, *, liveview_available: bool) 
     delegation = config.prompts["delegation_guidance"]
     role_names = sorted(
         {"default"}
-        | {name for name, role in config.catalog.roles.items() if role.enabled == "manual"}
+        | {name for name, role in config.catalog.roles.items() if role.enabled is True}
     )
     role_description = (
         f"Select a role: {', '.join(role_names)}. "

@@ -37,7 +37,7 @@ def _config_dir(tmp_path: Path) -> Path:
         "model_limits: {}\n"
         "roles:\n"
         "  builder:\n"
-        "    enabled: manual\n"
+        "    enabled: true\n"
         "    harness_config: pi\n"
         '    model: "m1"\n'
         "    env: {}\n"

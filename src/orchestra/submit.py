@@ -2,7 +2,7 @@
 
 The single submission entry point for every job. Validates the assignment,
 resolves the role (explicit or the catalog default), rejects disabled and
-auto-only roles as directly callable and agent roles whose harness runtime
+internal-only roles as directly callable and agent roles whose harness runtime
 Orchestra does not implement, resolves model and runtime budgets, and queues
 the submission's jobs — including automatic ``auto_verify`` follow-ups — in
 one queue transaction, appending one Task artifact record per job.
@@ -335,17 +335,17 @@ def _now() -> str:
 
 
 def _callable_role(catalog: AgentCatalog, name: str, context: str) -> RoleConfig:
-    """Resolve a directly callable role: known, and not disabled or auto."""
+    """Resolve a directly callable role: known, and enabled is True."""
     role = catalog.roles.get(name)
     if role is None:
         callable_names = sorted(
-            n for n, r in catalog.roles.items() if r.enabled == "manual"
+            n for n, r in catalog.roles.items() if r.enabled is True
         )
         detail = f"; available roles: {', '.join(callable_names)}" if callable_names else ""
         raise SubmitError(f"{context}: unknown role {name!r}{detail}")
-    if role.enabled == "disabled":
+    if role.enabled is False:
         raise SubmitError(f"{context}: role {name!r} is disabled")
-    if role.enabled == "auto":
+    if role.enabled == "internal":
         raise SubmitError(
             f"{context}: role {name!r} is automation-only and cannot be submitted directly"
         )
@@ -353,14 +353,14 @@ def _callable_role(catalog: AgentCatalog, name: str, context: str) -> RoleConfig
 
 
 def _verifier_role(catalog: AgentCatalog, context: str) -> tuple[str, RoleConfig]:
-    """Find the catalog's single auto-enabled verifier role."""
-    auto = [(name, role) for name, role in catalog.roles.items() if role.enabled == "auto"]
-    if len(auto) != 1:
+    """Find the catalog's single internal verifier role."""
+    internal = [(name, role) for name, role in catalog.roles.items() if role.enabled == "internal"]
+    if len(internal) != 1:
         raise SubmitError(
-            f"{context}: the catalog must define exactly one auto-enabled "
-            f"verifier role, found {len(auto)}"
+            f"{context}: the catalog must define exactly one internal "
+            f"verifier role, found {len(internal)}"
         )
-    return auto[0]
+    return internal[0]
 
 
 def _require_supported_agent_runtime(

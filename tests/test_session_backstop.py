@@ -130,7 +130,7 @@ def _write_config(tmp_path: Path) -> Path:
     # native request; auto_verify off so no follow-up job is queued.
     (d / "agent-catalog.yaml").write_text(
         "default_role: builder\nmodel_limits: {}\nroles:\n"
-        "  builder:\n    enabled: manual\n    harness_config: pi\n"
+        "  builder:\n    enabled: true\n    harness_config: pi\n"
         '    model: "m1"\n    env: {}\n    skills: []\n'
         "    dispatch_hint: Build.\n    auto_verify: false\n"
         "    parent_context: false\n",

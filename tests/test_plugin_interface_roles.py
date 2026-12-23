@@ -38,7 +38,7 @@ def _config_dir(tmp_path: Path) -> Path:
         "model_limits: {}\n"
         "roles:\n"
         "  builder:\n"
-        "    enabled: manual\n"
+        "    enabled: true\n"
         "    harness_config: pi\n"
         '    model: "m1"\n'
         "    env: {}\n"
@@ -46,7 +46,7 @@ def _config_dir(tmp_path: Path) -> Path:
         "    dispatch_hint: Build and report.\n"
         "    auto_verify: false\n"
         "  verifier:\n"
-        "    enabled: auto\n"
+        "    enabled: internal\n"
         "    harness_config: pi\n"
         '    model: "m1"\n'
         "    env: {}\n"
@@ -71,10 +71,10 @@ def test_roles_lists_catalog_read_only(tmp_path: Path, monkeypatch: pytest.Monke
     assert payload["default_role"] == "builder"
     by_name = {role["name"]: role for role in payload["roles"]}
     assert set(by_name) == {"builder", "verifier"}
-    assert by_name["builder"]["enabled"] == "manual"
+    assert by_name["builder"]["enabled"] is True
     assert by_name["builder"]["model"] == "m1"
     assert by_name["builder"]["skills"] == ["orch-builder"]
     assert by_name["builder"]["dispatch_hint"] == "Build and report."
-    assert by_name["verifier"]["enabled"] == "auto"
+    assert by_name["verifier"]["enabled"] == "internal"
     # Read-only: the operation reports the catalog and changes nothing.
     assert (directory / "agent-catalog.yaml").read_text(encoding="utf-8") == catalog_before

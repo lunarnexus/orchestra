@@ -151,7 +151,7 @@ def _config_dir(tmp_path: Path) -> Path:
         "  orchestrator:\n"
         f"    skills: [{SKILL_NAME}]\n"
         f"  {ROLE}:\n"
-        "    enabled: manual\n"
+        "    enabled: true\n"
         "    harness_config: pi\n"
         f'    model: "loop/{MOCK_MODEL}"\n'
         "    env: {}\n"
@@ -159,7 +159,7 @@ def _config_dir(tmp_path: Path) -> Path:
         "    auto_verify: true\n"
         f"    dispatch_hint: Build the assignment. {BUILDER_CHILD_MARKER}\n"
         f"  {VERIFIER_ROLE}:\n"
-        "    enabled: auto\n"
+        "    enabled: internal\n"
         "    harness_config: pi\n"
         f'    model: "loop/{MOCK_MODEL}"\n'
         "    env: {}\n"
@@ -167,7 +167,7 @@ def _config_dir(tmp_path: Path) -> Path:
         "    auto_verify: false\n"
         f"    dispatch_hint: Verify the upstream work. {VERIFIER_CHILD_MARKER}\n"
         f"  {PLAIN_ROLE}:\n"
-        "    enabled: manual\n"
+        "    enabled: true\n"
         "    harness_config: pi\n"
         f'    model: "loop/{MOCK_MODEL}"\n'
         "    env: {}\n"
