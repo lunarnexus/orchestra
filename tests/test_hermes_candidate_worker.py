@@ -22,8 +22,9 @@ import json
 import sys
 import time
 import types
+from collections.abc import Callable
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any
 
 import pytest
 
@@ -405,7 +406,7 @@ def test_usage_frames_come_from_the_native_step_hook() -> None:
     # Every native provider tick becomes exactly one usage frame, in the native
     # order: identity first, then one frame per tick, then one terminal frame.
     class Ticking(ScriptedAgent):
-        def bind(self, on_step: Callable[[int], None]) -> "Ticking":
+        def bind(self, on_step: Callable[[int], None]) -> Ticking:
             self._on_step = on_step
             return self
 

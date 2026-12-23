@@ -416,10 +416,10 @@ def install_bound_route(
     read."""
     pkg = types.ModuleType("gateway")
     mod = types.ModuleType("gateway.session_context")
-    setattr(mod, "bound_session_key", route)
+    setattr(mod, "bound_session_key", route)  # noqa: B010  # ModuleType has no declared attributes
     if session_env is not None:
-        setattr(mod, "bound_session_env", session_env)
-    setattr(pkg, "session_context", mod)
+        setattr(mod, "bound_session_env", session_env)  # noqa: B010  # ModuleType has no declared attributes
+    setattr(pkg, "session_context", mod)  # noqa: B010  # ModuleType has no declared attributes
     monkeypatch.setitem(sys.modules, "gateway", pkg)
     monkeypatch.setitem(sys.modules, "gateway.session_context", mod)
 
@@ -436,7 +436,7 @@ def install_profile_scope(
     (``_profile_runtime_scope(<profile home>)`` in ``gateway/session_open.py``),
     so every delivery this plugin's hooks see is scoped that way."""
     mod = types.ModuleType("hermes_constants")
-    setattr(mod, "get_hermes_home_override", home)
+    setattr(mod, "get_hermes_home_override", home)  # noqa: B010  # ModuleType has no declared attributes
     monkeypatch.setitem(sys.modules, "hermes_constants", mod)
 
 
@@ -820,10 +820,8 @@ def test_parent_context_capture_reads_the_bound_session_natively(
         yield _Store()
 
     fake = types.ModuleType("persistence_assembly")
-    setattr(fake, "open_persistence_reader", _open_persistence_reader)
-    setattr(fake, "profile_scope", lambda profile=None, **kwargs: types.SimpleNamespace(
-        profile_dir=str(launch_home)
-    ))
+    setattr(fake, "open_persistence_reader", _open_persistence_reader)  # noqa: B010  # ModuleType has no declared attributes
+    setattr(fake, "profile_scope", lambda profile=None, **kwargs: types.SimpleNamespace(profile_dir=str(launch_home)))  # noqa: B010
     monkeypatch.setitem(sys.modules, "persistence_assembly", fake)
 
     made: list[tuple[str, Any]] = []
@@ -962,8 +960,8 @@ def test_profile_comes_from_the_bound_scope_and_never_a_session_var(
     decoy.mkdir()
     hermes_cli = types.ModuleType("hermes_cli")
     profiles = types.ModuleType("hermes_cli.profiles")
-    setattr(profiles, "get_profile_dir", lambda name: decoy)
-    setattr(hermes_cli, "profiles", profiles)
+    setattr(profiles, "get_profile_dir", lambda name: decoy)  # noqa: B010  # ModuleType has no declared attributes
+    setattr(hermes_cli, "profiles", profiles)  # noqa: B010  # ModuleType has no declared attributes
     monkeypatch.setitem(sys.modules, "hermes_cli", hermes_cli)
     monkeypatch.setitem(sys.modules, "hermes_cli.profiles", profiles)
     made: list[tuple[str, Any]] = []
@@ -1009,10 +1007,8 @@ def test_report_delivery_targets_the_bound_route_not_the_session_id(
         yield _Store()
 
     fake = types.ModuleType("persistence_assembly")
-    setattr(fake, "open_persistence_reader", _open_persistence_reader)
-    setattr(fake, "profile_scope", lambda profile=None, **kwargs: types.SimpleNamespace(
-        profile_dir="/fake/home"
-    ))
+    setattr(fake, "open_persistence_reader", _open_persistence_reader)  # noqa: B010  # ModuleType has no declared attributes
+    setattr(fake, "profile_scope", lambda profile=None, **kwargs: types.SimpleNamespace(profile_dir="/fake/home"))  # noqa: B010
     monkeypatch.setitem(sys.modules, "persistence_assembly", fake)
 
     made: list[tuple[str, Any]] = []

@@ -160,7 +160,7 @@ def test_installed_extension_record_resolves_liveview_renderer(
     resolve = (
         "import importlib; "
         "from orchestra.plugins import discover; "
-        f"worker = importlib.import_module(f\"{{discover()['pi'].__package__}}.worker\"); "
+        "worker = importlib.import_module(f\"{discover()['pi'].__package__}.worker\"); "
         "p = worker._default_viewer_path(); "
         "assert p.is_file(), 'viewer file not found at ' + str(p); "
         "print('VIEWER', p)"

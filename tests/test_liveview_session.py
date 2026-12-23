@@ -38,8 +38,7 @@ from typing import Any, Literal, cast
 
 import pytest
 
-from orchestra import plugins
-from orchestra import results
+from orchestra import plugins, results
 from orchestra import session as session_mod
 from orchestra.config import load_orchestra_config
 from orchestra.dispatcher import record_response

@@ -25,8 +25,9 @@ import sqlite3
 import subprocess
 import sys
 import time
+from collections.abc import Callable
 from pathlib import Path
-from typing import Any, Callable, cast
+from typing import Any, cast
 
 import pytest
 
@@ -363,7 +364,7 @@ def test_shutdown_cancels_only_the_requesting_session(tmp_path: Path) -> None:
         started.append(session_b)
 
         run_a = _dispatch(session_a, 1, "long builder for A")
-        run_b = _dispatch(session_b, 1, "long builder for B")
+        _dispatch(session_b, 1, "long builder for B")
 
         # Both sessions own one running builder and one pending verifier.
         assert _wait_for(lambda: _statuses(db, SESSION_A) == {"running": 1, "pending": 1}), (

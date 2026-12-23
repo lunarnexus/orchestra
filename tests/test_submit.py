@@ -13,9 +13,9 @@ from orchestra.artifacts import Response, Task, recall, render_reference, scoped
 from orchestra.config import OrchestraConfig, load_orchestra_config
 from orchestra.dispatcher import recorded_reasons, run
 from orchestra.guidance import BUDGET_EXHAUSTED
-from orchestra.results import assemble
 from orchestra.harness import CommandJob, Handle, Outcome
 from orchestra.queue import JobQueue, JobSpec, QueueError
+from orchestra.results import assemble
 from orchestra.shell import ShellHarness
 from orchestra.submit import Assignment, Submission, SubmitError, submit
 

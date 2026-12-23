@@ -643,11 +643,14 @@ def test_installed_host_admits_one_report_into_its_originating_session(
                             timeout=TURN_TIMEOUT_S, since=mark)
                 turn = f"Give a short answer after mode {mode}."
                 chat.send(turn)
+                def turn_finished(turn: str = turn) -> bool:
+                    return native_id in _sessions_with_turn(
+                        db, since=started_at, turn=turn, answer=MOCK_ANSWER,
+                    )
+
                 chat.wait(
                     f"the same native session to finish the {mode} turn",
-                    lambda: native_id in _sessions_with_turn(
-                        db, since=started_at, turn=turn, answer=MOCK_ANSWER,
-                    ),
+                    turn_finished,
                     timeout=TURN_TIMEOUT_S,
                 )
                 assert_guidance(turn, count)

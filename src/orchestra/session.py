@@ -1022,9 +1022,8 @@ class SessionRuntime:
                 with suppress(Exception):  # a verdict read never fails settlement
                     if results.reports_failure(self._state_dir, run_id, job):
                         return True
-            elif job.status == "failed":
-                if not self._job_budget_exhausted(job):
-                    return True
+            elif job.status == "failed" and not self._job_budget_exhausted(job):
+                return True
         return False
 
     def _job_budget_exhausted(self, job: Any) -> bool:
