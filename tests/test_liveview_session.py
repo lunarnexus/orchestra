@@ -34,7 +34,7 @@ import shutil
 import threading
 import time
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any, Literal, cast
 
 import pytest
 
@@ -922,7 +922,7 @@ def test_on_demand_completed_reported_failure_shows_footer_and_never_closes(
 def _child_id(job_id: str) -> str:
     from orchestra.plugins import discover
 
-    return importlib.import_module(f"{discover()['pi'].__package__}.worker").worker_session_id(job_id)
+    return cast(str, importlib.import_module(f"{discover()['pi'].__package__}.worker").worker_session_id(job_id))
 
 
 def _open(h: Harness, target: str) -> dict[str, Any]:
@@ -1347,7 +1347,7 @@ def test_pi_viewer_command_appends_wait_only_when_requested() -> None:
 def _default_viewer() -> Path:
     from orchestra.plugins import discover
 
-    return importlib.import_module(f"{discover()['pi'].__package__}.worker")._default_viewer_path()
+    return cast(Path, importlib.import_module(f"{discover()['pi'].__package__}.worker")._default_viewer_path())
 
 
 @pytest.mark.parametrize("outcome", ["succeeded", "failed", "cancelled"])

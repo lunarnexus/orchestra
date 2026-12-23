@@ -132,5 +132,6 @@ def test_default_viewer_path_matches_bundled_script() -> None:
     # The derived path must point at the actual bundled viewer that ships in
     # this checkout (plugins/pi/liveview/viewer.mjs beside the bundle).
     derived = _default_viewer_path()
+    assert _pi_worker.__file__ is not None
     repo_root = Path(_pi_worker.__file__).resolve().parents[2]
     assert derived == repo_root / "plugins" / "pi" / "liveview" / "viewer.mjs"

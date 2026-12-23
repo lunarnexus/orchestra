@@ -22,6 +22,7 @@ import sys
 import time
 from collections.abc import Callable
 from pathlib import Path
+from typing import Any, cast
 
 import pytest
 
@@ -34,7 +35,10 @@ _spec = importlib.util.spec_from_file_location("hermes_host_bridge_under_test", 
 assert _spec is not None and _spec.loader is not None
 _bridge = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(_bridge)
-SessionBridge = _bridge.SessionBridge
+# The bridge module is loaded by path, so mypy sees ``_bridge`` as a plain
+# module and its class as an opaque value, not a type. Cast it once here so
+# annotations below name the real class instead of inventing a shape.
+SessionBridge = cast(type, _bridge.SessionBridge)
 BridgeError = _bridge.BridgeError
 default_argv = _bridge.default_argv
 
@@ -124,7 +128,7 @@ def start_stub(
     injector: Callable[[str], bool] = lambda text: True,
     context_reader: Callable[[], str] = lambda: "",
     **extra: str,
-) -> SessionBridge:
+) -> Any:
     bridge = SessionBridge(
         "native-session-42",
         injector=injector,
@@ -136,11 +140,11 @@ def start_stub(
     return bridge
 
 
-def _frames(receipt: Path) -> list[dict]:
+def _frames(receipt: Path) -> list[dict[str, Any]]:
     return [json.loads(line) for line in receipt.read_text(encoding="utf-8").splitlines() if line.strip()]
 
 
-def _native_results(receipt: Path, req_id: str) -> list[dict]:
+def _native_results(receipt: Path, req_id: str) -> list[dict[str, Any]]:
     if not receipt.exists():
         return []
     return [
@@ -160,7 +164,7 @@ def _wait_until(predicate: Callable[[], bool], what: str, timeout: float = 5.0) 
     pytest.fail(f"timed out waiting for {what}")
 
 
-def _wait_native_result(receipt: Path, req_id: str, timeout: float = 5.0) -> dict:
+def _wait_native_result(receipt: Path, req_id: str, timeout: float = 5.0) -> dict[str, Any]:
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
         if receipt.exists():
@@ -322,9 +326,12 @@ def test_mismatched_observation_never_confirms_a_report(receipt: Path) -> None:
     # Wrong session or wrong text confirms nothing and changes nothing; the
     # armed receipt stays honest for a later matching observation or its bound.
     delivered: list[str] = []
-    bridge = start_stub(
-        receipt, mode="deliver", injector=lambda text: delivered.append(text) or True
-    )
+
+    def injector(text: str) -> bool:
+        delivered.append(text)
+        return True
+
+    bridge = start_stub(receipt, mode="deliver", injector=injector)
     try:
         bridge.request("status")
         _wait_until(lambda: bool(delivered), "the injector to schedule the report")
@@ -354,7 +361,7 @@ def test_observation_during_scheduling_confirms_the_armed_receipt(
 ) -> None:
     # The receipt must be armed BEFORE the injector runs: the native session
     # can admit the message while inject_message is still executing.
-    bridge_ref: list[SessionBridge] = []
+    bridge_ref: list[Any] = []
     confirmed: list[bool] = []
 
     def injector(text: str) -> bool:
@@ -385,9 +392,12 @@ def test_close_retires_an_unconfirmed_report_receipt(receipt: Path) -> None:
     # Closing the connection retires the armed receipt: no reply is squeezed
     # out, and a later observation confirms nothing.
     delivered: list[str] = []
-    bridge = start_stub(
-        receipt, mode="deliver", injector=lambda text: delivered.append(text) or True
-    )
+
+    def injector(text: str) -> bool:
+        delivered.append(text)
+        return True
+
+    bridge = start_stub(receipt, mode="deliver", injector=injector)
     bridge.request("status")
     _wait_until(lambda: bool(delivered), "the injector to schedule the report")
     bridge.close()
@@ -513,7 +523,7 @@ def test_parent_context_read_failure_is_relayed_as_refusal(receipt: Path) -> Non
 
 
 def test_non_text_parent_context_is_refused_with_the_protocol_reason(receipt: Path) -> None:
-    bridge = start_stub(receipt, mode="context", context_reader=lambda: None)
+    bridge = start_stub(receipt, mode="context", context_reader=cast(Callable[[], str], lambda: None))
     try:
         bridge.request("status")
         frame = _wait_native_result(receipt, "ctx-1")

@@ -589,7 +589,7 @@ def test_installed_pi_host_dispatches_and_admits_one_report(
             for marker in (BUILDER_CHILD_MARKER, VERIFIER_CHILD_MARKER):
                 child_request = _wait(
                     f"the real child request carrying {marker}",
-                    lambda marker=marker: _request_containing(mock, marker),
+                    lambda marker=marker: _request_containing(mock, marker),  # type: ignore[misc]
                     timeout=TURN_TIMEOUT_S,
                 )
                 assert not any(tool in child_request["tools"] for tool in ORCHESTRA_TOOLS), (

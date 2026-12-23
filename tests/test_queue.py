@@ -184,7 +184,7 @@ def test_thinking_levels_share_model_limit(tmp_path: Path, first_model: str, sec
         other = add(queue, model="vllm/LOADED:custom")
         limits = {"vllm/LOADED": 1}
 
-        def claim():
+        def claim() -> Any:
             return queue.claim_next(global_limit=5, per_session_limit=5, model_limits=limits)
 
         assert claim().job_id == first.job_id

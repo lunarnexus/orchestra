@@ -12,7 +12,7 @@ from __future__ import annotations
 import json
 import shutil
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 import pytest
 
@@ -244,7 +244,8 @@ def _load(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Any:
 def test_projection_available_advertises_liveview_action_and_target_help(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    info = plugin_interface.project_tool_metadata(_load(tmp_path, monkeypatch), liveview_available=True)
+    info = cast(dict[str, Any], plugin_interface.project_tool_metadata(
+        _load(tmp_path, monkeypatch), liveview_available=True))
     assert "liveview" in info["actions"]
     assert "sessionId" in info["status"]["params"]
     assert "live view" in info["status"]["description"].lower()
@@ -253,7 +254,8 @@ def test_projection_available_advertises_liveview_action_and_target_help(
 def test_projection_unavailable_hides_only_liveview_from_agent_surface(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    info = plugin_interface.project_tool_metadata(_load(tmp_path, monkeypatch), liveview_available=False)
+    info = cast(dict[str, Any], plugin_interface.project_tool_metadata(
+        _load(tmp_path, monkeypatch), liveview_available=False))
     # The live-view action disappears from the agent-facing enum and its help text.
     assert "liveview" not in info["actions"]
     assert "sessionId" not in info["status"]["params"]
@@ -270,7 +272,8 @@ def test_projection_unavailable_keeps_management_help(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     # Hiding liveview must not strip the general orch_status usage guidance.
-    info = plugin_interface.project_tool_metadata(_load(tmp_path, monkeypatch), liveview_available=False)
+    info = cast(dict[str, Any], plugin_interface.project_tool_metadata(
+        _load(tmp_path, monkeypatch), liveview_available=False))
     desc = info["status"]["description"].lower()
     assert "explicit" in desc and "poll" in desc and "automatic" in desc
     # The remaining management parameter help stays present.
@@ -281,8 +284,8 @@ def test_projection_dispatch_unchanged_by_capability(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     config = _load(tmp_path, monkeypatch)
-    on = plugin_interface.project_tool_metadata(config, liveview_available=True)
-    off = plugin_interface.project_tool_metadata(config, liveview_available=False)
+    on = cast(dict[str, Any], plugin_interface.project_tool_metadata(config, liveview_available=True))
+    off = cast(dict[str, Any], plugin_interface.project_tool_metadata(config, liveview_available=False))
     assert on["dispatch"] == off["dispatch"]
     assert on["command"] == off["command"]
 

@@ -1388,7 +1388,9 @@ class SessionRuntime:
         if runtime is None or runtime not in discover():
             return None
         entry = discover()[runtime]
-        native_session_id = getattr(entry, "native_session_id", None)
+        native_session_id: Callable[[str], str] | None = getattr(
+            entry, "native_session_id", None
+        )
         if native_session_id is None:
             return None
         return native_session_id(job.job_id)
@@ -1964,7 +1966,7 @@ class SessionRuntime:
             # snapshot: pass it to status so the meter is the same consistent read
             # that chose the ready runs, and on to assembly for the idle check.
             data = status_query(self._queue, self._parent_session, snapshot=snap)
-            frame = {
+            frame: dict[str, Any] = {
                 "kind": KIND_STATUS,
                 "text": render_running_meter(data),
                 "native_session_ids": self._native_session_ids(snap),

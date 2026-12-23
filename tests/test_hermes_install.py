@@ -183,7 +183,7 @@ def enable_spy(
     """Replace the installer's ``subprocess`` with a recorded success/verdict."""
     calls: list[list[str]] = []
 
-    def fake_run(command, **kwargs):
+    def fake_run(command: list[str], **kwargs: Any) -> Any:
         assert kwargs.get("capture_output") is True and kwargs.get("text") is True
         calls.append(list(command))
         return types.SimpleNamespace(returncode=returncode, stdout=stdout, stderr=stderr)
@@ -243,7 +243,7 @@ def test_handler_reports_the_manual_command_when_hermes_is_absent(
     hermes_home: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    def missing(command, **kwargs):
+    def missing(command: list[str], **kwargs: Any) -> Any:
         raise FileNotFoundError(command)
 
     monkeypatch.setattr(install, "ROOT", scratch_checkout)

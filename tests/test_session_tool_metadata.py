@@ -26,13 +26,13 @@ from __future__ import annotations
 
 import shutil
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 import pytest
 
 from orchestra import session as session_mod
 from orchestra.config import load_orchestra_config
-from orchestra.liveview import CallerContext, LiveView, LiveViewSettings
+from orchestra.liveview import CallerContext, LiveView, LiveViewSettings, ViewerHandle
 from orchestra.queue import JobQueue
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -75,7 +75,7 @@ class FakeRenderer:
     def resolve_source(self, session_id: str) -> tuple[Path | None, str]:
         return (None, f"no saved source for {session_id!r}")
 
-    def viewer_command(self, source: Path, *, wait: bool = False, status_file: Any = None):
+    def viewer_command(self, source: Path, *, wait: bool = False, status_file: Path | None = None) -> tuple[str, ...]:
         argv = ("node", "viewer.mjs", str(source))
         return argv + ("--wait",) if wait else argv
 
@@ -91,10 +91,10 @@ class CountingPresentation:
         self.probe_calls += 1
         return (self.probe_ok, "pane-uuid" if self.probe_ok else "cmux control unavailable")
 
-    def open(self, pane, command, follow_focus, title=""):  # pragma: no cover - not opened here
+    def open(self, pane: str, command: tuple[str, ...], follow_focus: bool, title: str = "") -> tuple[ViewerHandle | None, str]:  # pragma: no cover - not opened here
         return (None, "not exercised")
 
-    def close(self, handle):  # pragma: no cover - not exercised
+    def close(self, handle: ViewerHandle) -> tuple[bool, str]:  # pragma: no cover - not exercised
         return (True, "")
 
 
@@ -108,7 +108,7 @@ class RaisingAvailability:
         raise RuntimeError("probe exploded")
 
 
-def _runtime(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, view: Any, liveview_enabled: bool = True):
+def _runtime(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, view: Any, liveview_enabled: bool = True) -> session_mod.SessionRuntime:
     monkeypatch.setenv("ORCHESTRA_CONFIG", str(_config_dir(tmp_path, liveview_enabled=liveview_enabled)))
     config = load_orchestra_config()
     queue = JobQueue(Path(config.runtime.state_dir) / "queue.db")
@@ -138,7 +138,7 @@ def _real_view(*, probe_ok: bool, enabled: bool = True) -> tuple[LiveView, Count
 def _initial_mode(runtime: session_mod.SessionRuntime) -> dict[str, Any]:
     reply = runtime._handle_control("r1", "initial-mode", {})
     assert reply is not None and reply["kind"] == "reply"
-    return reply["result"]
+    return cast(dict[str, Any], reply["result"])
 
 
 # --- availability drives the agent-facing projection ------------------------

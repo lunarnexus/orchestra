@@ -909,7 +909,7 @@ def test_raw_argv_is_not_a_submission_channel(
     queues for itself alike.
     """
     with pytest.raises(TypeError, match="payload"):
-        Assignment(goal="run it", role="plain", payload=("echo", "hello"))
+        Assignment(goal="run it", role="plain", payload=("echo", "hello"))  # type: ignore[call-arg]
 
     submission = _submit(queue, config, Assignment(goal="build it"))
     builder_job, verifier_job = queue.list_jobs(submission.run_id)

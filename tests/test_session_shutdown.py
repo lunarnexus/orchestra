@@ -26,7 +26,7 @@ import subprocess
 import sys
 import time
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any, Callable, cast
 
 import pytest
 
@@ -133,7 +133,7 @@ def _read_frame(
     predicate: Callable[[dict[str, Any]], bool],
     timeout: float,
     description: str,
-) -> dict:
+) -> dict[str, Any]:
     """Read frames until ``predicate`` accepts one; return that frame."""
     assert proc.stdout is not None
     deadline = time.monotonic() + timeout
@@ -146,11 +146,11 @@ def _read_frame(
         except (json.JSONDecodeError, ValueError):
             continue
         if predicate(frame):
-            return frame
+            return cast(dict[str, Any], frame)
     raise AssertionError(f"no {description} within {timeout}s")
 
 
-def _read_reply(proc: subprocess.Popen[bytes], req_id: Any, timeout: float = 90.0) -> dict:
+def _read_reply(proc: subprocess.Popen[bytes], req_id: Any, timeout: float = 90.0) -> dict[str, Any]:
     """Read frames until the reply for ``req_id`` arrives; return that frame."""
     return _read_frame(
         proc,
@@ -160,7 +160,7 @@ def _read_reply(proc: subprocess.Popen[bytes], req_id: Any, timeout: float = 90.
     )
 
 
-def _read_native_context(proc: subprocess.Popen[bytes], timeout: float = 90.0) -> dict:
+def _read_native_context(proc: subprocess.Popen[bytes], timeout: float = 90.0) -> dict[str, Any]:
     """Read frames until core asks the host for parent context; return that frame."""
     return _read_frame(
         proc,
@@ -215,7 +215,7 @@ def _dispatch(proc: subprocess.Popen[bytes], req_id: int, goal: str) -> str:
     return str(reply["result"]["run_id"])
 
 
-def _shutdown(proc: subprocess.Popen[bytes], req_id: int, timeout: float = 120.0) -> dict:
+def _shutdown(proc: subprocess.Popen[bytes], req_id: int, timeout: float = 120.0) -> dict[str, Any]:
     _send(proc, {"kind": "request", "id": req_id, "operation": "shutdown", "arguments": {}})
     return _read_reply(proc, req_id, timeout=timeout)
 

@@ -42,13 +42,13 @@ PAYLOAD = {"session_id": "orchestra-worker-j1", "model": "planned-model",
 WAIT_S = 5.0
 
 
-def emit_into(seen: list[dict]) -> Callable[[dict], None]:
-    def emit(frame: dict) -> None:
+def emit_into(seen: list[dict[str, Any]]) -> Callable[[dict[str, Any]], None]:
+    def emit(frame: dict[str, Any]) -> None:
         seen.append(frame)
     return emit
 
 
-def events(seen: list[dict]) -> list[str | None]:
+def events(seen: list[dict[str, Any]]) -> list[str | None]:
     return [frame.get("event") for frame in seen]
 
 
@@ -83,7 +83,7 @@ class ScriptedAgent:
     """
 
     def __init__(self, *, session_id: Any = "native-confirmed",
-                 result: dict | None = None, steer_queues: bool = True,
+                 result: dict[str, Any] | None = None, steer_queues: bool = True,
                  steer_raises: bool = False, raises: bool = False) -> None:
         self.session_id = session_id
         self.result = {"completed": True, "interrupted": False, "api_calls": 1,
@@ -105,7 +105,7 @@ class ScriptedAgent:
         self.interrupts.append((message, kwargs))
         return True
 
-    def run_conversation(self, user_message: str, **kwargs: Any) -> dict:
+    def run_conversation(self, user_message: str, **kwargs: Any) -> dict[str, Any]:
         self.prompt = user_message
         if self._raises:
             raise RuntimeError("native loop died")
@@ -115,9 +115,9 @@ class ScriptedAgent:
 def run(agent: Any, *, control: str = "", store: RecordingStore | None = None,
         open_store: Callable[[], Any] | None = None,
         agent_factory: Callable[..., Any] | None = None,
-) -> tuple[list[dict], RecordingStore, bool]:
+) -> tuple[list[dict[str, Any]], RecordingStore, bool]:
     """Run one job through the entrypoint against scripted native seams."""
-    seen: list[dict] = []
+    seen: list[dict[str, Any]] = []
     handle = store if store is not None else RecordingStore()
     factory = agent_factory if agent_factory is not None else (
         lambda payload, on_step, persistence: agent
@@ -125,12 +125,12 @@ def run(agent: Any, *, control: str = "", store: RecordingStore | None = None,
     saved = _agent_worker.open_store
     # The worker opens its own store, so this is the seam that hands it the
     # recording handle (or refuses, for a store test).
-    _agent_worker.open_store = open_store if open_store is not None else (lambda: handle)
+    _agent_worker.open_store = open_store if open_store is not None else (lambda: handle)  # type: ignore[attr-defined]
     try:
         ok = _agent_worker.run_job(dict(PAYLOAD), io.StringIO(control),
                                    emit_into(seen), agent_factory=factory)
     finally:
-        _agent_worker.open_store = saved
+        _agent_worker.open_store = saved  # type: ignore[attr-defined]
     return seen, handle, ok
 
 
@@ -235,7 +235,7 @@ def test_run_job_reports_a_store_it_cannot_open_and_runs_no_turn() -> None:
     seen, _store, ok = run(
         None,
         open_store=refuse,
-        agent_factory=lambda *args: built.append("agent") or None,
+        agent_factory=lambda *args: built.append("agent") or None,  # type: ignore[func-returns-value]
     )
     assert ok is False
     assert built == []  # no agent, so no turn, so no session that cannot exist
@@ -249,7 +249,7 @@ def test_run_job_reports_an_agent_that_cannot_be_built_and_releases_the_store() 
     # The store WAS acquired here, so it is released even though no turn ran.
     store = RecordingStore()
 
-    def boom(payload: dict, on_step: Any, persistence: Any) -> Any:
+    def boom(payload: dict[str, Any], on_step: Any, persistence: Any) -> Any:
         raise RuntimeError("stub provider unavailable")
 
     seen, _handle, ok = run(
@@ -385,7 +385,7 @@ def test_stop_prefers_the_hermes_stop_producer_then_the_plain_abis(
             return True
 
     class KeywordRefuser(Legacy):
-        def interrupt(self, message: Any = None, **kwargs: Any) -> bool:  # type: ignore[override]
+        def interrupt(self, message: Any = None, **kwargs: Any) -> bool:
             if kwargs:
                 raise TypeError("unexpected keyword argument 'hard_cancel'")
             self.calls.append(message)
@@ -409,12 +409,12 @@ def test_usage_frames_come_from_the_native_step_hook() -> None:
             self._on_step = on_step
             return self
 
-        def run_conversation(self, user_message: str, **kwargs: Any) -> dict:
+        def run_conversation(self, user_message: str, **kwargs: Any) -> dict[str, Any]:
             for calls in (1, 2, 3):
                 self._on_step(calls)
             return super().run_conversation(user_message, **kwargs)
 
-    def factory(payload: dict, on_step: Callable[[int], None], persistence: Any) -> Any:
+    def factory(payload: dict[str, Any], on_step: Callable[[int], None], persistence: Any) -> Any:
         return Ticking().bind(on_step)
 
     frames, _store, ok = run(None, agent_factory=factory)

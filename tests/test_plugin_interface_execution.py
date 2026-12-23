@@ -14,7 +14,9 @@ import importlib
 import io
 import json
 import shutil
+from collections.abc import Iterable
 from pathlib import Path
+from typing import cast
 
 import pytest
 
@@ -233,4 +235,4 @@ def test_run_execution_maps_every_agent_job_to_its_runtime_adapter(
         plugin_interface._run_execution(config, queue, submission.run_id, jobs, dict(submission.payloads))
     agent_ids = {f"{submission.run_id}:1", f"{submission.run_id}:2"}
     assert captured["agent_job_ids"] == frozenset(agent_ids)
-    assert set(captured["job_harnesses"]) == agent_ids
+    assert set(cast(Iterable[str], captured["job_harnesses"])) == agent_ids

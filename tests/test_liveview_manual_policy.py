@@ -18,7 +18,7 @@ import importlib
 import json
 import shutil
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any, Literal, cast
 
 import pytest
 
@@ -318,7 +318,7 @@ def test_auto_viewer_autocloses_on_failure_with_error_flag(
 def _child_id(job_id: str) -> str:
     from orchestra.plugins import discover
 
-    return importlib.import_module(f"{discover()['pi'].__package__}.worker").worker_session_id(job_id)
+    return cast(str, importlib.import_module(f"{discover()['pi'].__package__}.worker").worker_session_id(job_id))
 
 
 @pytest.mark.parametrize("outcome", ["succeeded", "failed", "cancelled"])
