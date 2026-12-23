@@ -30,11 +30,11 @@ import {
 } from "../plugins/pi/liveview/viewer.mjs";
 
 const ANSI = /\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b\]133;[A-C]\x07|\x1b\]8;;[^\x07\x1b]*(\x07|\x1b\\)/g;
-// 24-bit colour set sequences: foreground (text colour) vs background (panel).
+// Truecolour and 256-colour set sequences: foreground vs background.
 // A native tool body line carries a foreground run (the toolOutput colour); the
 // generic fallback body line carries only the panel background, no foreground.
-const FG = /\x1b\[38;2;\d+;\d+;\d+m/;
-const BG = /\x1b\[48;2;\d+;\d+;\d+m/;
+const FG = /\x1b\[38;(?:2;\d+;\d+;\d+|5;\d+)m/;
+const BG = /\x1b\[48;(?:2;\d+;\d+;\d+|5;\d+)m/;
 // The viewer's one clear: erase scrollback (CSI 3J), erase the viewport
 // (CSI 2J), home the cursor (CSI H). Kept in sync with the CLEAR constant in
 // viewer.mjs; the ordering is load-bearing — scrollback must be erased before
@@ -887,7 +887,10 @@ test("foreground renders an actionable inline renderer error and keeps running (
     // A missing renderer for one tool must NOT abort the follower: it stays
     // foreground with the diagnostic visible, and the rest of the session
     // (later supported tools + the terminal footer) still renders.
-    await new Promise((r) => setTimeout(r, 1500));
+    assert.ok(await waitFor(() => {
+      const screen = lastPaintFrame(getOut());
+      return /renderer error/i.test(screen) && screen.includes("Completed successfully");
+    }), "viewer paints the inline error and completion footer");
     assert.equal(alive(child), true, "an unknown tool no longer aborts the viewer (stays alive) ");
     assert.equal(child.exitCode, null, "the viewer process did not exit on the unknown tool");
     const screen = lastPaintFrame(getOut());
