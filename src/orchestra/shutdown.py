@@ -9,7 +9,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from orchestra.dispatcher import record_response
-from orchestra.guidance import CANCELLED_BY_REQUEST, CANCEL_REASON_MARK
+from orchestra.guidance import CANCEL_REASON_MARK, CANCELLED_BY_REQUEST
 from orchestra.queue import JobQueue
 from orchestra.reconcile import reconcile_abandoned
 from orchestra.terminate import Termination, terminate_group
@@ -30,7 +30,7 @@ def shutdown_session(
     workers: Sequence[OwnedWorker],
 ) -> None:
     """Stop the dispatchers this connection launched and cancel their jobs."""
-    from orchestra.cli import stop_sentinel
+    from orchestra.plugin_interface import stop_sentinel
 
     reason = f"failed: {CANCEL_REASON_MARK}"
     runs = {worker.run_id for worker in workers}

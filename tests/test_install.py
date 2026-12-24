@@ -433,9 +433,11 @@ def test_subprocess_resolves_the_pinned_checkout_when_the_caller_routes_elsewher
         [
             str(checkout / ".venv" / "bin" / "python"),
             "-c",
-            "import os; import orchestra; print(orchestra.__file__); "
-            "print(os.environ.get('ORCHESTRA_CONFIG', '')); "
-            "print(os.environ.get('ORCHESTRA_DISPATCH_BUDGET', ''))",
+            (
+                "import os; import orchestra; print(orchestra.__file__); "
+                "print(os.environ.get('ORCHESTRA_CONFIG', '')); "
+                "print(os.environ.get('ORCHESTRA_DISPATCH_BUDGET', ''))"
+            ),
         ],
         cwd=tmp_path,
     )

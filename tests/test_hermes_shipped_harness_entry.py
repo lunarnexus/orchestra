@@ -31,10 +31,11 @@ from __future__ import annotations
 
 import subprocess
 from pathlib import Path
+from typing import Any
 
 import pytest
 
-from orchestra.config import load_harnesses
+from orchestra.config import HarnessConfig, load_harnesses
 from orchestra.harness import AgentPlan, Budgets, CommandJob, HarnessError
 from tests import test_hermes_worker as hermes_worker_fixtures
 from tests.test_hermes_worker import (
@@ -62,7 +63,7 @@ MODEL = "shipped-entry-model"
 SKILL = "SHIPPED ENTRY SKILL TEXT"
 
 
-def _shipped_hermes_entry():
+def _shipped_hermes_entry() -> HarnessConfig:
     """The hermes harness config, resolved from the shipped harnesses.yaml."""
     harnesses = load_harnesses(_REPO_ROOT / "harnesses.yaml")
     matches = [cfg for cfg in harnesses.values() if cfg.harness == "hermes"]
@@ -112,7 +113,7 @@ def test_shipped_entry_is_the_portable_token_the_worker_resolves(
     class Guard:
         PIPE = subprocess.PIPE
 
-        def Popen(self, argv, **kwargs):  # stand-in for subprocess.Popen
+        def Popen(self, argv: list[str], **kwargs: Any) -> Any:  # stand-in for subprocess.Popen
             attempts.append(list(argv))
             raise OSError("guarded launch")
 

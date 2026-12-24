@@ -4,7 +4,9 @@ One thin, generic entry point covering the operations every host plugin
 needs: dispatch (submit + run + assemble, printing one JSON acknowledgement
 line, then one JSON return line), status, history, stop, help, doctor, and
 the configured initial session mode. All wording here is host-neutral; the
-host adapters add no wording of their own.
+host adapters add no wording of their own. Discovering and installing the
+bundles themselves is :mod:`orchestra.plugins`; this module is only the
+command surface they invoke.
 
 Line protocol for ``dispatch`` (JSONL on stdout):
   {"type": "ack", "run_id": ..., "role": ..., "ack": ..., "jobs": [...], "session_status": ...}
@@ -67,7 +69,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     }[args.command]
     try:
         handler(args)
-    except Exception as exc:  # noqa: BLE001 - the CLI boundary reports loudly
+    except Exception as exc:  # noqa: BLE001 - the command boundary reports loudly
         print(f"orchestra error: {exc}", file=sys.stderr)
         return 1
     return 0
@@ -724,7 +726,7 @@ def history_runs(
 ) -> tuple[list[dict[str, object]], list[dict[str, str]]]:
     """Return the session's completed runs (newest first, capped) + unresolved.
 
-    Reused by the CLI ``history`` command and the core session runtime so the
+    Reused by the ``history`` command and the core session runtime so the
     run tally, terminal classification, and reconcile-before-read behavior
     live in one place. Terminality comes from the queue-owned
     :attr:`Job.is_terminal`, never a copied status set.
@@ -902,7 +904,7 @@ def _cmd_initial_mode(args: argparse.Namespace) -> None:
 def doctor_report(config: OrchestraConfig) -> tuple[list[str], list[str]]:
     """Run the doctor checks and return (report lines, problems).
 
-    The same checks back the CLI ``doctor`` command and the core session
+    The same checks back the ``doctor`` command and the core session
     runtime's ``doctor`` operation, so diagnostics stay core-owned in one
     place. Pure reporting: the caller decides whether to exit nonzero.
     """
@@ -965,9 +967,9 @@ def _cmd_doctor(args: argparse.Namespace) -> None:
 # ---------------------------------------------------------------------------
 
 
-# Model-callable management operations: the CLI subcommands hosts expose as
-# tools. One mapping reused for CLI routing (see ``main``) and the tool-info
-# actions projection; not a copy of every CLI command.
+# Model-callable management operations: the subcommands hosts expose as
+# tools. One mapping reused for command routing (see ``main``) and the
+# tool-info actions projection; not a copy of every command.
 MANAGEMENT_HANDLERS: dict[str, Callable[[argparse.Namespace], None]] = {
     "status": _cmd_status,
     "history": _cmd_history,
@@ -1038,7 +1040,7 @@ def _cmd_tool_info(args: argparse.Namespace) -> None:
 def project_tool_metadata(config: OrchestraConfig, *, liveview_available: bool) -> dict[str, object]:
     """Compose the host-registration tool metadata from core config, capability-gated.
 
-    One reusable projection, shared by the load-time ``tool-info`` CLI and the
+    One reusable projection, shared by the load-time ``tool-info`` command and the
     session-initialization reply so a host never derives a second copy. When
     ``liveview_available`` is False, the live-view action is hidden from the
     agent-facing management tool's action enum, description, and target help so
@@ -1050,7 +1052,7 @@ def project_tool_metadata(config: OrchestraConfig, *, liveview_available: bool) 
     delegation = config.prompts["delegation_guidance"]
     role_names = sorted(
         {"default"}
-        | {name for name, role in config.catalog.roles.items() if role.enabled == "manual"}
+        | {name for name, role in config.catalog.roles.items() if role.enabled is True}
     )
     role_description = (
         f"Select a role: {', '.join(role_names)}. "

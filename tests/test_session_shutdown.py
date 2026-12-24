@@ -25,8 +25,9 @@ import sqlite3
 import subprocess
 import sys
 import time
+from collections.abc import Callable
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any, cast
 
 import pytest
 
@@ -90,18 +91,18 @@ def _config_dir(tmp_path: Path) -> Path:
     # cancel together.
     (d / "agent-catalog.yaml").write_text(
         "default_role: builder\nmodel_limits: {}\nroles:\n"
-        "  builder:\n    enabled: manual\n    harness_config: pi\n"
+        "  builder:\n    enabled: true\n    harness_config: pi\n"
         '    model: "m1"\n    env: {}\n    skills: []\n'
         "    dispatch_hint: Build.\n    auto_verify: true\n"
         "    parent_context: false\n"
-        "  verifier:\n    enabled: auto\n    harness_config: pi\n"
+        "  verifier:\n    enabled: internal\n    harness_config: pi\n"
         '    model: "m1"\n    env: {}\n    skills: []\n'
         "    dispatch_hint: Verify.\n    auto_verify: false\n"
         "    parent_context: false\n"
         # The only role that opts into native parent context: dispatching it
         # parks an admission on a blocking ``get_parent_context`` capture the
         # host owes.
-        "  contextual:\n    enabled: manual\n    harness_config: pi\n"
+        "  contextual:\n    enabled: true\n    harness_config: pi\n"
         '    model: "m1"\n    env: {}\n    skills: []\n'
         "    dispatch_hint: Build with context.\n    auto_verify: false\n"
         "    parent_context: true\n",
@@ -133,7 +134,7 @@ def _read_frame(
     predicate: Callable[[dict[str, Any]], bool],
     timeout: float,
     description: str,
-) -> dict:
+) -> dict[str, Any]:
     """Read frames until ``predicate`` accepts one; return that frame."""
     assert proc.stdout is not None
     deadline = time.monotonic() + timeout
@@ -146,11 +147,11 @@ def _read_frame(
         except (json.JSONDecodeError, ValueError):
             continue
         if predicate(frame):
-            return frame
+            return cast(dict[str, Any], frame)
     raise AssertionError(f"no {description} within {timeout}s")
 
 
-def _read_reply(proc: subprocess.Popen[bytes], req_id: Any, timeout: float = 90.0) -> dict:
+def _read_reply(proc: subprocess.Popen[bytes], req_id: Any, timeout: float = 90.0) -> dict[str, Any]:
     """Read frames until the reply for ``req_id`` arrives; return that frame."""
     return _read_frame(
         proc,
@@ -160,7 +161,7 @@ def _read_reply(proc: subprocess.Popen[bytes], req_id: Any, timeout: float = 90.
     )
 
 
-def _read_native_context(proc: subprocess.Popen[bytes], timeout: float = 90.0) -> dict:
+def _read_native_context(proc: subprocess.Popen[bytes], timeout: float = 90.0) -> dict[str, Any]:
     """Read frames until core asks the host for parent context; return that frame."""
     return _read_frame(
         proc,
@@ -215,7 +216,7 @@ def _dispatch(proc: subprocess.Popen[bytes], req_id: int, goal: str) -> str:
     return str(reply["result"]["run_id"])
 
 
-def _shutdown(proc: subprocess.Popen[bytes], req_id: int, timeout: float = 120.0) -> dict:
+def _shutdown(proc: subprocess.Popen[bytes], req_id: int, timeout: float = 120.0) -> dict[str, Any]:
     _send(proc, {"kind": "request", "id": req_id, "operation": "shutdown", "arguments": {}})
     return _read_reply(proc, req_id, timeout=timeout)
 
@@ -363,7 +364,7 @@ def test_shutdown_cancels_only_the_requesting_session(tmp_path: Path) -> None:
         started.append(session_b)
 
         run_a = _dispatch(session_a, 1, "long builder for A")
-        run_b = _dispatch(session_b, 1, "long builder for B")
+        _dispatch(session_b, 1, "long builder for B")
 
         # Both sessions own one running builder and one pending verifier.
         assert _wait_for(lambda: _statuses(db, SESSION_A) == {"running": 1, "pending": 1}), (

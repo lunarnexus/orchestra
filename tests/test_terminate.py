@@ -14,7 +14,6 @@ import time
 from collections.abc import Callable
 
 import psutil
-
 import pytest
 
 from orchestra.terminate import Termination, terminate_group

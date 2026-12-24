@@ -162,7 +162,7 @@ def _config_dir(tmp_path: Path, command: list[str]) -> Path:
     (config_dir / "agent-catalog.yaml").write_text(
         "default_role: hermes_worker\nmodel_limits: {}\nroles:\n"
         "  hermes_worker:\n"
-        "    enabled: manual\n"
+        "    enabled: true\n"
         "    harness_config: hermes\n"
         f'    model: "{MOCK_MODEL}"\n'
         "    env: {}\n"

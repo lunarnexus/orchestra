@@ -31,7 +31,7 @@ from typing import Any
 
 import pytest
 
-import orchestra.cli as cli_mod
+from orchestra import plugin_interface
 from orchestra.dispatcher import JobEvent, run
 from orchestra.harness import AgentPlan, Budgets, CommandJob, Outcome
 from orchestra.plugins import discover
@@ -368,14 +368,14 @@ def _read_with_writer(
 
 
 def test_notifier_lifecycle_and_identity_frames(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(cli_mod, "load_orchestra_config", lambda *a, **k: _FakeConfig(True))
+    monkeypatch.setattr(plugin_interface, "load_orchestra_config", lambda *a, **k: _FakeConfig(True))
     events = [
         JobEvent("j1", "r1", SESSION, "running"),
         JobEvent("j1", "r1", SESSION, "running", native_session_id=NATIVE_ID,
                  native_session_file=NATIVE_FILE),
         JobEvent("j1", "r1", SESSION, "succeeded"),
     ]
-    frames = _read_with_writer(cli_mod._worker_notifier, events)
+    frames = _read_with_writer(plugin_interface._worker_notifier, events)
     # Lifecycle frames keep the exact prior wake-trigger shape.
     assert frames[0] == {"run_id": "r1", "job_id": "j1", "status": "running"}
     assert frames[2] == {"run_id": "r1", "job_id": "j1", "status": "succeeded"}
@@ -398,11 +398,11 @@ def test_notifier_opts_in_regardless_of_liveview_enabled(
     for enabled in (True, False):
         read_fd, write_fd = os.pipe()
         monkeypatch.setattr(
-            cli_mod,
+            plugin_interface,
             "load_orchestra_config",
             lambda *a, _enabled=enabled, **k: _FakeConfig(_enabled),
         )
-        notify = cli_mod._worker_notifier(write_fd)
+        notify = plugin_interface._worker_notifier(write_fd)
         assert getattr(notify, "wants_session_identity", None) is True
         os.close(read_fd)  # write_fd is owned by the notifier's channel
 
@@ -414,8 +414,8 @@ def test_notifier_opts_in_without_reading_config(monkeypatch: pytest.MonkeyPatch
         raise RuntimeError("no config")
 
     read_fd, write_fd = os.pipe()
-    monkeypatch.setattr(cli_mod, "load_orchestra_config", _boom)
-    notify = cli_mod._worker_notifier(write_fd)
+    monkeypatch.setattr(plugin_interface, "load_orchestra_config", _boom)
+    notify = plugin_interface._worker_notifier(write_fd)
     assert getattr(notify, "wants_session_identity", None) is True
     os.close(read_fd)
 
@@ -453,10 +453,10 @@ def test_real_channel_requests_identity_with_liveview_off(
     read_fd, write_fd = os.pipe()
     try:
         monkeypatch.setattr(
-            cli_mod, "load_orchestra_config", lambda *a, **k: _FakeConfig(False)
+            plugin_interface, "load_orchestra_config", lambda *a, **k: _FakeConfig(False)
         )
         job = _add(q, "r1")
-        notify = cli_mod._worker_notifier(write_fd)
+        notify = plugin_interface._worker_notifier(write_fd)
         assert notify is not None
         harness = PiHarness(
             {job.job_id: _plan(stub_script, tmp_path, STUB_STATE="answer")}, "b"

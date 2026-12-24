@@ -23,7 +23,7 @@ PROMPTS_FILENAME = "prompts.yaml"
 CONFIG_DIR_ENV = "ORCHESTRA_CONFIG"
 RESERVED_ENV_PREFIXES = ("ORCHESTRA_",)
 
-RoleMode = Literal["manual", "disabled", "auto"]
+RoleMode = bool | Literal["internal"]
 MODES: tuple[str, ...] = ("on", "off")
 RESERVED_ORCHESTRATOR_ROLE = "orchestrator"
 
@@ -279,9 +279,9 @@ def load_agent_catalog(
         if not isinstance(dispatch_hint, str) or not dispatch_hint.strip():
             raise ConfigError(f"role '{role_name}' requires a non-empty 'dispatch_hint'")
         enabled = _require(role_raw, "enabled", f"role '{role_name}'")
-        if enabled not in ("manual", "disabled", "auto"):
+        if not isinstance(enabled, bool) and enabled != "internal":
             raise ConfigError(
-                f"role '{role_name}' 'enabled' must be one of: manual, disabled, auto"
+                f"role '{role_name}' 'enabled' must be one of: true, false, internal"
             )
         auto_verify = _require(role_raw, "auto_verify", f"role '{role_name}'")
         if not isinstance(auto_verify, bool):
@@ -304,10 +304,10 @@ def load_agent_catalog(
 
     if default_role not in roles:
         raise ConfigError(f"default_role must name a configured role: {default_role}")
-    if roles[default_role].enabled == "disabled":
+    if roles[default_role].enabled is False:
         raise ConfigError(f"default_role must not be disabled: {default_role}")
-    if roles[default_role].enabled == "auto":
-        raise ConfigError(f"default_role must not be auto-only: {default_role}")
+    if roles[default_role].enabled == "internal":
+        raise ConfigError(f"default_role must not be internal-only: {default_role}")
 
     model_limits_raw = _require(raw, "model_limits", str(catalog_path))
     if not isinstance(model_limits_raw, dict):

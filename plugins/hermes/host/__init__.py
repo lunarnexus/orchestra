@@ -14,7 +14,8 @@ actually admitted:
   delivers through Hermes ``ctx.inject_message`` keyed
   on the delivery route the gateway bound around this hook delivery (read
   inside the hook via ``gateway.session_context.bound_session_key()``) — the
-  stable routing key the host's injector admits, not the CLI session id —
+  stable routing key the host's injector admits, not the native terminal
+  session id —
   while the hook's ``session_id`` stays the bridge's scope label and the
   history read's session id. The core it launches also runs as the Hermes
   profile the bound session belongs to (the session's profile name, resolved
@@ -27,7 +28,7 @@ actually admitted:
   real cause goes to the log and the hook returns, so a broken install never
   raises into the host's hook dispatch.
 * ``on_session_finalize`` — close that session's bridge. This is the
-  supported session-teardown event (CLI/TUI teardown, gateway reset and
+  supported session-teardown event (terminal/TUI teardown, gateway reset and
   shutdown). ``on_session_end`` is NOT the shutdown event: it fires at every
   turn finalization, and closing there would detach the session between turns.
 * ``pre_llm_call`` — the native message observer. Hermes fires it per turn
@@ -102,13 +103,15 @@ the tool handlers independently check mode before forwarding to core.
 
 from __future__ import annotations
 
+import importlib.util
 import json
 import logging
 import os
 import subprocess
 import sys
 import threading
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
+from contextvars import copy_context
 from pathlib import Path
 from typing import Any
 
@@ -192,37 +195,22 @@ def _core_src() -> Path:
 
 
 def _core_dispatch_guard() -> Any:
-    """The core-owned no-nesting rule module, read only from the core this
-    bundle resolves (:func:`_core_src`).
-
-    The resolved source tree leads ``sys.path``, the same precedence
-    :func:`bridge.default_env` gives it in the core process's ``PYTHONPATH``, so
-    the guard and the launched core are the same checkout. The module that
-    answers is then checked against that tree: an ``orchestra.dispatch_guard``
-    that came from anywhere else raises with both paths in the cause, so a core
-    another checkout supplied is never the one that governs this host.
-    """
+    """Load the pinned core's no-nesting rule without a process-wide import."""
     src = _core_src()
-    entry = str(src)
-    if entry not in sys.path:
-        sys.path.insert(0, entry)
+    path = src / "orchestra" / "dispatch_guard.py"
     try:
-        from orchestra import dispatch_guard
-    except ImportError as exc:
-        raise BridgeError(
-            f"orchestra.dispatch_guard is not importable from {src}: {exc}"
-        ) from exc
-    loaded = getattr(dispatch_guard, "__file__", None)
-    resolved = (
-        Path(loaded).resolve() if isinstance(loaded, (str, os.PathLike)) else None
-    )
-    if resolved is None or not resolved.is_relative_to(src.resolve()):
-        raise BridgeError(
-            f"orchestra.dispatch_guard resolves to {loaded or 'an unknown location'}, "
-            f"not to the core at {src}: this host reads the no-nesting rule only "
-            "from the Orchestra checkout its install record pins"
-        )
-    return dispatch_guard
+        if not path.resolve().is_relative_to(src.resolve()):
+            raise ImportError("guard points outside the pinned source tree")
+        spec = importlib.util.spec_from_file_location(f"{__name__}._dispatch_guard", path)
+        if spec is None or spec.loader is None:
+            raise ImportError("no Python loader for dispatch guard")
+        guard = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(guard)
+        if not callable(getattr(guard, "orchestra_can_dispatch", None)):
+            raise ImportError("guard does not define orchestra_can_dispatch")
+    except Exception as exc:
+        raise BridgeError(f"cannot load Orchestra dispatch guard at {path}: {exc}") from exc
+    return guard
 
 
 def _may_attach() -> bool:
@@ -354,9 +342,9 @@ _SUBCOMMAND_OPERATIONS = {"do": "dispatch", "on": "mode", "off": "mode"}
 _TOOL_NAMES = {"dispatch": "orch_dispatch", "status": "orch_status"}
 
 # The core's optional dispatch fields the native dispatch command exposes as
-# options. The option names are the repository's existing ones (the core CLI's
-# dispatch options); the payload keys are the ones the core's dispatch
-# operation reads.
+# options. The option names are the repository's existing ones (the core
+# command entry's dispatch options); the payload keys are the ones the core's
+# dispatch operation reads.
 _DISPATCH_OPTIONS = {"--role": "role", "--task-label": "taskLabel"}
 
 
@@ -473,6 +461,42 @@ def _append_system_instructions(
                 *messages[:index], {**message, "content": content}, *messages[index + 1:],
             ]}
     return None
+
+
+def _dispatch_status_notice(ctx: Any) -> Callable[[dict[str, Any]], None]:
+    """Bind one editable notice to the session opening this bridge."""
+    session_context = copy_context()
+    notice = None
+    displayed = None
+
+    def on_status(frame: dict[str, Any]) -> None:
+        nonlocal notice, displayed
+        limit = frame.get("concurrency_limit")
+        roles = frame.get("running_roles")
+        if type(limit) is not int or limit <= 0 or not isinstance(roles, dict):
+            return
+        if any(type(count) is not int or count <= 0 for count in roles.values()):
+            return
+        running = sum(roles.values())
+        if running == 0 and notice is None:
+            return
+        text = f"{running}/{limit} dispatches running"
+        if text == displayed:
+            return
+        try:
+            if notice is None:
+                # The bridge reader thread does not inherit the native binding.
+                handle = session_context.run(ctx.post_message, text)
+                if not (handle.ok or handle.pending):
+                    return
+                notice = handle
+            elif not notice.edit(text).get("ok"):
+                return
+            displayed = text
+        except Exception:  # A display failure must not interrupt report delivery.
+            logger.warning("Could not display Orchestra dispatch status", exc_info=True)
+
+    return on_status
 
 
 class SessionAttacher:
@@ -624,6 +648,7 @@ class SessionAttacher:
                         native_context_text(_sid, _home)
                     ),
                     env=session_env(hermes_home),
+                    on_status=_dispatch_status_notice(ctx),
                 )
                 bridge.start()
             except BridgeError as exc:

@@ -40,7 +40,7 @@ model_limits:
     concurrency: 3
 roles:
   builder:
-    enabled: manual
+    enabled: true
     harness_config: pi
     model: "m1"
     env: {}
@@ -48,7 +48,7 @@ roles:
     dispatch_hint: Build the requested change and return the concrete edits and checks.
     auto_verify: true
   verifier:
-    enabled: auto
+    enabled: internal
     harness_config: pi
     model: "m1"
     env: {}
@@ -56,7 +56,7 @@ roles:
     dispatch_hint: Verify the assigned work and return your verdict with supporting evidence.
     auto_verify: false
   plain:
-    enabled: manual
+    enabled: true
     harness_config: pi
     model: "m1"
     env: {}

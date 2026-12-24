@@ -37,7 +37,7 @@ from typing import Any
 
 import pytest
 
-from orchestra import cli
+from orchestra import plugin_interface
 from orchestra.config import OrchestraConfig, load_orchestra_config
 from orchestra.dispatch_guard import (
     ORCHESTRA_DISPATCH_BUDGET_ENV,
@@ -61,7 +61,7 @@ default_role: builder
 model_limits: {}
 roles:
   builder:
-    enabled: manual
+    enabled: true
     dispatch_hint: Return builder changes.
     harness_config: pi
     model: "m1"
@@ -69,7 +69,7 @@ roles:
     skills: []
     auto_verify: true
   verifier:
-    enabled: auto
+    enabled: internal
     dispatch_hint: Return verdict and evidence.
     harness_config: pi
     model: "m1"
@@ -193,7 +193,7 @@ def _cli_config_dir(tmp_path: Path) -> Path:
     (d / "harnesses.yaml").write_text('pi:\n  harness: pi\n  command: ["pi"]\n', encoding="utf-8")
     (d / "agent-catalog.yaml").write_text(
         "default_role: builder\nmodel_limits: {}\nroles:\n"
-        "  builder:\n    enabled: manual\n    harness_config: pi\n"
+        "  builder:\n    enabled: true\n    harness_config: pi\n"
         '    model: "m1"\n    env: {}\n    skills: []\n'
         "    dispatch_hint: Build.\n    auto_verify: false\n",
         encoding="utf-8",
@@ -213,7 +213,7 @@ def test_cli_dispatch_rejects_marked_child(
     # The direct dispatch entry reads the parent context from stdin; supply an
     # empty stream so the guard is the only thing under test.
     monkeypatch.setattr(sys, "stdin", io.StringIO(""))
-    code = cli.main(["dispatch", "--session-id", SESSION, "--goal", "nested"])
+    code = plugin_interface.main(["dispatch", "--session-id", SESSION, "--goal", "nested"])
     captured = capsys.readouterr()
     assert code != 0
     assert "ORCHESTRA_DISPATCH_BUDGET" in captured.err

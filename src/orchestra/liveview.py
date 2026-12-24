@@ -451,7 +451,7 @@ class LiveView:
         for session_id, handle in list(self._handles.items()):
             try:
                 ok, _ = self._presentation.close(handle)
-            except Exception:
+            except Exception:  # noqa: BLE001, S112  # best-effort: close the rest
                 continue
             if ok:
                 self._handles.pop(session_id, None)

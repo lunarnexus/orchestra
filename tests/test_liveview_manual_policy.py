@@ -18,7 +18,7 @@ import importlib
 import json
 import shutil
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any, Literal, cast
 
 import pytest
 
@@ -107,7 +107,7 @@ def _config_dir(tmp_path: Path) -> Path:
     )
     (d / "agent-catalog.yaml").write_text(
         "default_role: builder\nmodel_limits: {}\nroles:\n"
-        "  builder:\n    enabled: manual\n    harness_config: pi\n"
+        "  builder:\n    enabled: true\n    harness_config: pi\n"
         '    model: "m1"\n    env: {}\n    skills: []\n'
         "    dispatch_hint: Build.\n    auto_verify: false\n",
         encoding="utf-8",
@@ -318,7 +318,7 @@ def test_auto_viewer_autocloses_on_failure_with_error_flag(
 def _child_id(job_id: str) -> str:
     from orchestra.plugins import discover
 
-    return importlib.import_module(f"{discover()['pi'].__package__}.worker").worker_session_id(job_id)
+    return cast(str, importlib.import_module(f"{discover()['pi'].__package__}.worker").worker_session_id(job_id))
 
 
 @pytest.mark.parametrize("outcome", ["succeeded", "failed", "cancelled"])

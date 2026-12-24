@@ -119,7 +119,7 @@ default_role: {ROLE_GONE}
 model_limits: {{}}
 roles:
   {ROLE_GONE}:
-    enabled: manual
+    enabled: true
     harness_config: {RUNTIME_GONE}
     model: "fixture-model"
     env: {{}}
@@ -128,7 +128,7 @@ roles:
     auto_verify: false
     parent_context: false
   {ROLE_PRESENT}:
-    enabled: manual
+    enabled: true
     harness_config: {RUNTIME_PRESENT}
     model: "fixture-model"
     env: {{}}

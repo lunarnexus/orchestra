@@ -38,7 +38,7 @@ import time
 import types
 from collections.abc import Callable, Iterator
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 import pytest
 
@@ -56,6 +56,11 @@ _host = importlib.util.module_from_spec(_spec)
 sys.modules["hermes_host_under_test"] = _host
 _spec.loader.exec_module(_host)
 BridgeError = importlib.import_module("hermes_host_under_test.bridge").BridgeError
+# The host module is loaded by path, so ``_host`` is a plain module to mypy
+# and ``SessionBridge`` is not a type. Name the class once, from the
+# bridge module that defines it, so annotations use the real type.
+SessionBridge = cast(type, importlib.import_module(
+    "hermes_host_under_test.bridge").SessionBridge)
 
 # The unpatched metadata read, kept for the one test that drives core's real
 # ``tool-info`` entry (the autouse seam below replaces the module attribute).
@@ -123,6 +128,10 @@ def send(obj):
 note({"kind": "argv", "argv": sys.argv[1:],
       "hermes_home": os.environ.get("HERMES_HOME", "")})
 mode = "off"
+
+if os.environ.get("HOST_STUB_RUNNING_STATUS"):
+    for roles in ({}, {"builder": 1, "verifier": 1}, {"builder": 2}, {"builder": 1}, {}):
+        send({"kind": "status", "running_roles": roles, "concurrency_limit": 3})
 
 send({"kind": "native_request", "id": "ctx-1",
       "operation": "get_parent_context", "arguments": {}})
@@ -258,7 +267,7 @@ class FakeCtx:
 
 def install_stub_factory(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
-    made: list[tuple[str, _host.SessionBridge]],
+    made: list[tuple[str, Any]],
     *, extra_env: dict[str, str] | None = None,
 ) -> Callable[[str], Path]:
     """Point the host's bridge construction at a stub core: a fake orchestra
@@ -268,12 +277,12 @@ def install_stub_factory(
     pkg.mkdir()
     (pkg / "__init__.py").write_text("", encoding="utf-8")
     (pkg / "__main__.py").write_text(HOST_STUB_CORE, encoding="utf-8")
-    real_bridge = _host.SessionBridge
+    real_bridge = SessionBridge
 
     def factory(
-        session_id: str, *, injector: Any, context_reader: Any,
+        session_id: str, *, injector: Any, context_reader: Any, on_status: Any,
         env: dict[str, str] | None = None,
-    ) -> _host.SessionBridge:
+    ) -> Any:
         # The environment the host pinned for this session is honored as given
         # (it carries the session's Hermes profile home), so a test can read
         # what the launched core really runs with. Only the stub core's own
@@ -289,6 +298,7 @@ def install_stub_factory(
             injector=injector,
             context_reader=context_reader,
             env=session,
+            on_status=on_status,
         )
         made.append((session_id, bridge))
         return bridge
@@ -301,12 +311,12 @@ def install_stub_factory(
     return receipt_for
 
 
-def _close_all(made: list[tuple[str, _host.SessionBridge]]) -> None:
+def _close_all(made: list[tuple[str, Any]]) -> None:
     for _, bridge in made:
         bridge.close()
 
 
-def _frames(receipt: Path) -> list[dict]:
+def _frames(receipt: Path) -> list[dict[str, Any]]:
     if not receipt.exists():
         return []
     return [
@@ -316,7 +326,7 @@ def _frames(receipt: Path) -> list[dict]:
     ]
 
 
-def _request_frames(receipt: Path) -> list[dict]:
+def _request_frames(receipt: Path) -> list[dict[str, Any]]:
     """The host-to-core request frames the stub core recorded."""
     return [
         entry["frame"] for entry in _frames(receipt)
@@ -337,7 +347,7 @@ DISPATCH_STUB_TEXT = (
 )
 
 
-def _wait_native_result(receipt: Path, req_id: str, timeout: float = 5.0) -> dict:
+def _wait_native_result(receipt: Path, req_id: str, timeout: float = 5.0) -> dict[str, Any]:
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
         for entry in _frames(receipt):
@@ -352,7 +362,7 @@ def _wait_native_result(receipt: Path, req_id: str, timeout: float = 5.0) -> dic
     pytest.fail(f"stub core never received native_result {req_id!r}")
 
 
-def _native_results(receipt: Path, req_id: str) -> list[dict]:
+def _native_results(receipt: Path, req_id: str) -> list[dict[str, Any]]:
     """Every ``native_result`` already recorded for one request id.
 
     A delivery has exactly one reply, so an empty list here is the evidence
@@ -381,7 +391,7 @@ def _wait_injected(ctx: FakeCtx, count: int = 1, timeout: float = 5.0) -> None:
     pytest.fail(f"the host never scheduled {count} report injection(s)")
 
 
-def _wait_receipt_entry(receipt: Path, kind: str, timeout: float = 5.0) -> dict:
+def _wait_receipt_entry(receipt: Path, kind: str, timeout: float = 5.0) -> dict[str, Any]:
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
         for entry in _frames(receipt):
@@ -406,10 +416,10 @@ def install_bound_route(
     read."""
     pkg = types.ModuleType("gateway")
     mod = types.ModuleType("gateway.session_context")
-    mod.bound_session_key = route
+    setattr(mod, "bound_session_key", route)  # noqa: B010  # ModuleType has no declared attributes
     if session_env is not None:
-        mod.bound_session_env = session_env
-    pkg.session_context = mod
+        setattr(mod, "bound_session_env", session_env)  # noqa: B010  # ModuleType has no declared attributes
+    setattr(pkg, "session_context", mod)  # noqa: B010  # ModuleType has no declared attributes
     monkeypatch.setitem(sys.modules, "gateway", pkg)
     monkeypatch.setitem(sys.modules, "gateway.session_context", mod)
 
@@ -426,7 +436,7 @@ def install_profile_scope(
     (``_profile_runtime_scope(<profile home>)`` in ``gateway/session_open.py``),
     so every delivery this plugin's hooks see is scoped that way."""
     mod = types.ModuleType("hermes_constants")
-    mod.get_hermes_home_override = home
+    setattr(mod, "get_hermes_home_override", home)  # noqa: B010  # ModuleType has no declared attributes
     monkeypatch.setitem(sys.modules, "hermes_constants", mod)
 
 
@@ -462,7 +472,7 @@ def test_register_installs_the_attachment_hooks_and_the_orch_command() -> None:
 def test_same_session_mode_applies_guidance_only_to_the_native_system_layer(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
 ) -> None:
-    made: list[tuple[str, _host.SessionBridge]] = []
+    made: list[tuple[str, Any]] = []
     install_stub_factory(monkeypatch, tmp_path, made)
     install_bound_route(monkeypatch, lambda: "native-route")
     ctx = FakeCtx()
@@ -493,7 +503,7 @@ def test_same_session_mode_applies_guidance_only_to_the_native_system_layer(
 def test_mode_controls_native_tool_schema_and_execution(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
 ) -> None:
-    made: list[tuple[str, _host.SessionBridge]] = []
+    made: list[tuple[str, Any]] = []
     receipt_for = install_stub_factory(monkeypatch, tmp_path, made)
     install_bound_route(monkeypatch, lambda: "native-route")
     ctx = FakeCtx()
@@ -525,7 +535,7 @@ def test_mode_controls_native_tool_schema_and_execution(
 def test_open_attaches_one_bridge_bound_to_the_native_session(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
-    made: list[tuple[str, _host.SessionBridge]] = []
+    made: list[tuple[str, Any]] = []
     receipt_for = install_stub_factory(monkeypatch, tmp_path, made)
     install_bound_route(monkeypatch, lambda: "agent:main:local:dm:chat-42")
     ctx = FakeCtx()
@@ -546,10 +556,54 @@ def test_open_attaches_one_bridge_bound_to_the_native_session(
         _close_all(made)
 
 
+def test_status_updates_one_notice_in_the_originating_session(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    from contextvars import ContextVar
+
+    route: ContextVar[str] = ContextVar("route", default="")
+    notices = []
+
+    class Notice:
+        ok = True
+
+        def edit(self, text: str) -> dict[str, bool]:
+            notices.append(("edit", text))
+            return {"ok": True}
+
+    class StatusCtx(FakeCtx):
+        def post_message(self, text: str) -> Notice:
+            notices.append((route.get(), text))
+            return Notice()
+
+    made: list[tuple[str, Any]] = []
+    receipt_for = install_stub_factory(
+        monkeypatch, tmp_path, made, extra_env={"HOST_STUB_RUNNING_STATUS": "1"},
+    )
+    install_bound_route(monkeypatch, route.get)
+    ctx = StatusCtx()
+    _host.register(ctx)
+    token = route.set("agent:main:local:dm:chat-status")
+    try:
+        ctx.fire("on_session_open", session_id="status-session")
+    finally:
+        route.reset(token)
+    try:
+        # The same reader handles this request after all status frames.
+        _wait_native_result(receipt_for("status-session"), "ctx-1")
+        assert notices == [
+            ("agent:main:local:dm:chat-status", "2/3 dispatches running"),
+            ("edit", "1/3 dispatches running"),
+            ("edit", "0/3 dispatches running"),
+        ]
+    finally:
+        _close_all(made)
+
+
 def test_sessions_attach_isolated_and_finalize_closes_only_its_own(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
-    made: list[tuple[str, _host.SessionBridge]] = []
+    made: list[tuple[str, Any]] = []
     receipt_for = install_stub_factory(monkeypatch, tmp_path, made)
     routes = iter(["agent:main:local:dm:chat-a", "agent:main:local:dm:chat-b"])
     install_bound_route(monkeypatch, lambda: next(routes))
@@ -616,7 +670,7 @@ def test_marked_orchestra_child_does_not_attach(
     # The core-owned no-nesting rule (orchestra.dispatch_guard): a marked
     # Orchestra subagent starts no parent core connection.
     monkeypatch.setenv("ORCHESTRA_DISPATCH_BUDGET", "1")
-    made: list[tuple[str, _host.SessionBridge]] = []
+    made: list[tuple[str, Any]] = []
     receipt_for = install_stub_factory(monkeypatch, tmp_path, made)
     # A valid route is bound: the refusal must come from the marked-child
     # rule, not from a missing route.
@@ -624,14 +678,14 @@ def test_marked_orchestra_child_does_not_attach(
     # A marked child reads no core metadata either: a launched subagent starts
     # no core process, not even for a command surface it will not show.
     metadata_reads: list[dict[str, Any]] = []
-    monkeypatch.setattr(
-        _host,
-        "core_tool_info",
-        lambda: metadata_reads.append({}) or {
+    def counting_metadata_read() -> dict[str, Any]:
+        metadata_reads.append({})
+        return {
             "description": CORE_COMMAND_DESCRIPTION,
             "subcommands": list(CORE_SUBCOMMANDS),
-        },
-    )
+        }
+
+    monkeypatch.setattr(_host, "core_tool_info", counting_metadata_read)
     ctx = FakeCtx()
     _host.register(ctx)
     # The gate is a registration decision: nothing at all was installed to
@@ -662,14 +716,14 @@ def test_an_unusable_core_guard_registers_nothing(
 
     monkeypatch.setattr(_host, "_core_dispatch_guard", unusable_guard)
     metadata_reads: list[dict[str, Any]] = []
-    monkeypatch.setattr(
-        _host,
-        "core_tool_info",
-        lambda: metadata_reads.append({}) or {
+    def counting_metadata_read() -> dict[str, Any]:
+        metadata_reads.append({})
+        return {
             "description": CORE_COMMAND_DESCRIPTION,
             "subcommands": list(CORE_SUBCOMMANDS),
-        },
-    )
+        }
+
+    monkeypatch.setattr(_host, "core_tool_info", counting_metadata_read)
     ctx = FakeCtx()
     with caplog.at_level(logging.WARNING, logger=_host.__name__):
         _host.register(ctx)
@@ -690,7 +744,7 @@ def test_report_acceptance_is_relayed_from_the_session_bound_injector(
     # delivery is accepted only when the native session is observed showing
     # exactly that text, and a refused schedule stays refused however the
     # session behaves afterwards.
-    made: list[tuple[str, _host.SessionBridge]] = []
+    made: list[tuple[str, Any]] = []
     receipt_for = install_stub_factory(monkeypatch, tmp_path, made)
     install_bound_route(monkeypatch, lambda: "agent:main:local:dm:chat-7")
     ctx = FakeCtx(accept=accept)
@@ -766,13 +820,11 @@ def test_parent_context_capture_reads_the_bound_session_natively(
         yield _Store()
 
     fake = types.ModuleType("persistence_assembly")
-    fake.open_persistence_reader = _open_persistence_reader
-    fake.profile_scope = lambda profile=None, **kwargs: types.SimpleNamespace(
-        profile_dir=str(launch_home)
-    )
+    setattr(fake, "open_persistence_reader", _open_persistence_reader)  # noqa: B010  # ModuleType has no declared attributes
+    setattr(fake, "profile_scope", lambda profile=None, **kwargs: types.SimpleNamespace(profile_dir=str(launch_home)))  # noqa: B010
     monkeypatch.setitem(sys.modules, "persistence_assembly", fake)
 
-    made: list[tuple[str, _host.SessionBridge]] = []
+    made: list[tuple[str, Any]] = []
     receipt_for = install_stub_factory(monkeypatch, tmp_path, made)
     install_bound_route(monkeypatch, lambda: "agent:main:local:dm:chat-9")
     ctx = FakeCtx()
@@ -803,7 +855,7 @@ def test_open_without_a_bound_route_refuses_attachment(
     # bound_session_key() is "" when the gateway bound no route around the
     # hook delivery: the attachment is refused (no core process, no invented
     # fallback key) instead of guessing a delivery target.
-    made: list[tuple[str, _host.SessionBridge]] = []
+    made: list[tuple[str, Any]] = []
     receipt_for = install_stub_factory(monkeypatch, tmp_path, made)
     install_bound_route(monkeypatch, lambda: "")
     ctx = FakeCtx()
@@ -818,7 +870,7 @@ def test_open_without_a_bound_route_refuses_attachment(
 def _launched_hermes_home(receipt: Path) -> str:
     """The ``HERMES_HOME`` the launched core actually runs with, reported by the
     stub core from its own environment."""
-    return _wait_receipt_entry(receipt, "argv")["hermes_home"]
+    return cast(str, _wait_receipt_entry(receipt, "argv")["hermes_home"])
 
 
 def test_attached_core_runs_as_the_session_profile_not_the_host_default(
@@ -837,7 +889,7 @@ def test_attached_core_runs_as_the_session_profile_not_the_host_default(
     launch_home = tmp_path / "hermes-home" / "profiles" / "launch-profile"
     launch_home.mkdir(parents=True)
     monkeypatch.setenv("HERMES_HOME", str(launch_home))
-    made: list[tuple[str, _host.SessionBridge]] = []
+    made: list[tuple[str, Any]] = []
     receipt_for = install_stub_factory(monkeypatch, tmp_path, made)
     install_bound_route(monkeypatch, lambda: "agent:main:local:dm:chat-tori")
     install_profile_scope(monkeypatch, lambda: str(tori))
@@ -862,7 +914,7 @@ def test_open_without_a_bound_profile_scope_refuses_attachment(
     launch_home = tmp_path / "hermes-home" / "profiles" / "launch-profile"
     launch_home.mkdir(parents=True)
     monkeypatch.setenv("HERMES_HOME", str(launch_home))
-    made: list[tuple[str, _host.SessionBridge]] = []
+    made: list[tuple[str, Any]] = []
     receipt_for = install_stub_factory(monkeypatch, tmp_path, made)
     install_bound_route(monkeypatch, lambda: "agent:main:local:dm:chat-unbound")
     install_profile_scope(monkeypatch, lambda: None)
@@ -881,7 +933,7 @@ def test_open_refuses_a_profile_scope_naming_a_home_that_is_not_a_directory(
     # A scope naming a path that is not a directory is no usable profile: the
     # attachment is refused before any core is launched.
     missing = tmp_path / "hermes-home" / "profiles" / "never-created"
-    made: list[tuple[str, _host.SessionBridge]] = []
+    made: list[tuple[str, Any]] = []
     receipt_for = install_stub_factory(monkeypatch, tmp_path, made)
     install_bound_route(monkeypatch, lambda: "agent:main:local:dm:chat-ghost")
     install_profile_scope(monkeypatch, lambda: str(missing))
@@ -908,11 +960,11 @@ def test_profile_comes_from_the_bound_scope_and_never_a_session_var(
     decoy.mkdir()
     hermes_cli = types.ModuleType("hermes_cli")
     profiles = types.ModuleType("hermes_cli.profiles")
-    profiles.get_profile_dir = lambda name: decoy
-    hermes_cli.profiles = profiles
+    setattr(profiles, "get_profile_dir", lambda name: decoy)  # noqa: B010  # ModuleType has no declared attributes
+    setattr(hermes_cli, "profiles", profiles)  # noqa: B010  # ModuleType has no declared attributes
     monkeypatch.setitem(sys.modules, "hermes_cli", hermes_cli)
     monkeypatch.setitem(sys.modules, "hermes_cli.profiles", profiles)
-    made: list[tuple[str, _host.SessionBridge]] = []
+    made: list[tuple[str, Any]] = []
     receipt_for = install_stub_factory(monkeypatch, tmp_path, made)
     install_bound_route(
         monkeypatch,
@@ -955,13 +1007,11 @@ def test_report_delivery_targets_the_bound_route_not_the_session_id(
         yield _Store()
 
     fake = types.ModuleType("persistence_assembly")
-    fake.open_persistence_reader = _open_persistence_reader
-    fake.profile_scope = lambda profile=None, **kwargs: types.SimpleNamespace(
-        profile_dir="/fake/home"
-    )
+    setattr(fake, "open_persistence_reader", _open_persistence_reader)  # noqa: B010  # ModuleType has no declared attributes
+    setattr(fake, "profile_scope", lambda profile=None, **kwargs: types.SimpleNamespace(profile_dir="/fake/home"))  # noqa: B010
     monkeypatch.setitem(sys.modules, "persistence_assembly", fake)
 
-    made: list[tuple[str, _host.SessionBridge]] = []
+    made: list[tuple[str, Any]] = []
     receipt_for = install_stub_factory(monkeypatch, tmp_path, made)
     install_bound_route(monkeypatch, lambda: "agent:main:local:dm:chat-77")
     ctx = FakeCtx()
@@ -1004,7 +1054,7 @@ def test_pre_llm_call_observer_answers_natively_and_forwards_only_its_two_string
     # hook's own two strings are all that reaches the bridge, unchanged, so an
     # exact copy of the armed report text is what settles the delivery, and a
     # session with no bridge to observe forwards nothing.
-    made: list[tuple[str, _host.SessionBridge]] = []
+    made: list[tuple[str, Any]] = []
     receipt_for = install_stub_factory(monkeypatch, tmp_path, made)
     install_bound_route(monkeypatch, lambda: "agent:main:local:dm:chat-obs")
     ctx = FakeCtx()
@@ -1024,10 +1074,11 @@ def test_pre_llm_call_observer_answers_natively_and_forwards_only_its_two_string
         bridge = made[0][1]
         observed: list[dict[str, Any]] = []
         real_observe = bridge.observe_native_message
-        monkeypatch.setattr(
-            bridge, "observe_native_message",
-            lambda **kwargs: observed.append(kwargs) or real_observe(**kwargs),
-        )
+        def recording_observe(**kwargs: Any) -> Any:
+            observed.append(kwargs)
+            return real_observe(**kwargs)
+
+        monkeypatch.setattr(bridge, "observe_native_message", recording_observe)
         turn = {
             "session_id": "observer-session",
             "user_message": "ORCHESTRA REPORT BODY",
@@ -1071,7 +1122,7 @@ def test_orch_do_returns_the_core_ack_for_its_originating_session(
     # acknowledgement; a sibling session's attachment is untouched. The
     # originating identity is the native command context's session_id, and the
     # goal is the subcommand's argument text — no plugin-side parsing.
-    made: list[tuple[str, _host.SessionBridge]] = []
+    made: list[tuple[str, Any]] = []
     receipt_for = install_stub_factory(monkeypatch, tmp_path, made)
     routes = iter(["agent:main:local:dm:chat-d1", "agent:main:local:dm:chat-d2"])
     install_bound_route(monkeypatch, lambda: next(routes))
@@ -1116,7 +1167,7 @@ def test_orch_do_rejects_without_an_attached_core(
 ) -> None:
     # A session with no attached core gets the real refusal, not an
     # acknowledgement-shaped reply; no core process starts for the command.
-    made: list[tuple[str, _host.SessionBridge]] = []
+    made: list[tuple[str, Any]] = []
     receipt_for = install_stub_factory(monkeypatch, tmp_path, made)
     install_bound_route(monkeypatch, lambda: "agent:main:local:dm:chat-x")
     ctx = FakeCtx()
@@ -1133,7 +1184,7 @@ def test_orch_do_relays_the_core_rejection(
 ) -> None:
     # A core rejection reaches the user as the real failure, not an
     # acknowledgement suggesting work was accepted.
-    made: list[tuple[str, _host.SessionBridge]] = []
+    made: list[tuple[str, Any]] = []
     receipt_for = install_stub_factory(monkeypatch, tmp_path, made)
     install_bound_route(monkeypatch, lambda: "agent:main:local:dm:chat-e")
     ctx = FakeCtx()
@@ -1161,7 +1212,7 @@ def test_orch_do_passes_role_and_task_label_options_to_the_core(
     # options under the repository's existing names and cross as the core's
     # own payload keys; the remaining text is the goal and the acknowledgement
     # is still the core's.
-    made: list[tuple[str, _host.SessionBridge]] = []
+    made: list[tuple[str, Any]] = []
     receipt_for = install_stub_factory(monkeypatch, tmp_path, made)
     install_bound_route(monkeypatch, lambda: "agent:main:local:dm:chat-opt")
     ctx = FakeCtx()
@@ -1214,7 +1265,7 @@ def test_orch_do_keeps_the_assignment_verbatim_once_the_goal_opens(
 ) -> None:
     # The command's options are syntax only at the start of the text; from the
     # first goal token on, everything is data the core validates.
-    made: list[tuple[str, _host.SessionBridge]] = []
+    made: list[tuple[str, Any]] = []
     receipt_for = install_stub_factory(monkeypatch, tmp_path, made)
     install_bound_route(monkeypatch, lambda: "agent:main:local:dm:chat-verbatim")
     ctx = FakeCtx()
@@ -1252,7 +1303,7 @@ def test_control_command_routes_read_only_controls_to_the_originating_core(
     # returns the core's readable text as-is — never a JSON envelope. The
     # originating identity is the native command context's session_id; the
     # sibling session's attachment receives no control request.
-    made: list[tuple[str, _host.SessionBridge]] = []
+    made: list[tuple[str, Any]] = []
     receipt_for = install_stub_factory(monkeypatch, tmp_path, made)
     routes = iter(["agent:main:local:dm:chat-c1", "agent:main:local:dm:chat-c2"])
     install_bound_route(monkeypatch, lambda: next(routes))
@@ -1279,7 +1330,7 @@ def test_control_command_history_passes_its_optional_limit_as_an_integer(
 ) -> None:
     # /orch history N parses the limit token at the syntax boundary into the
     # core's integer argument; the core renders the readable history text.
-    made: list[tuple[str, _host.SessionBridge]] = []
+    made: list[tuple[str, Any]] = []
     receipt_for = install_stub_factory(monkeypatch, tmp_path, made)
     install_bound_route(monkeypatch, lambda: "agent:main:local:dm:chat-h1")
     ctx = FakeCtx()
@@ -1311,7 +1362,7 @@ def test_control_command_history_relays_the_core_limit_rejection(
     # The limit VALUE verdict is core-owned: a non-integer token reaches the
     # core as typed and a non-positive integer as an integer, and the core's
     # real rejection is relayed readably — never a success-shaped list.
-    made: list[tuple[str, _host.SessionBridge]] = []
+    made: list[tuple[str, Any]] = []
     install_stub_factory(monkeypatch, tmp_path, made)
     install_bound_route(monkeypatch, lambda: "agent:main:local:dm:chat-l1")
     ctx = FakeCtx()
@@ -1334,7 +1385,7 @@ def test_control_command_stop_routes_its_typed_run_id_to_the_originating_core(
     # attached core with the run id relayed as typed under the core's own
     # argument name, and the core's readable outcome is returned as-is. The
     # sibling session's attachment receives no request.
-    made: list[tuple[str, _host.SessionBridge]] = []
+    made: list[tuple[str, Any]] = []
     receipt_for = install_stub_factory(monkeypatch, tmp_path, made)
     routes = iter(["agent:main:local:dm:chat-s1", "agent:main:local:dm:chat-s2"])
     install_bound_route(monkeypatch, lambda: next(routes))
@@ -1369,7 +1420,7 @@ def test_control_command_stop_relays_the_core_stop_failure(
     # The host adds no ownership or terminality policy of its own: the core's
     # real stop failure reaches the user readably, never a success-shaped
     # "stopped" line.
-    made: list[tuple[str, _host.SessionBridge]] = []
+    made: list[tuple[str, Any]] = []
     install_stub_factory(monkeypatch, tmp_path, made)
     install_bound_route(monkeypatch, lambda: "agent:main:local:dm:chat-s3")
     ctx = FakeCtx()
@@ -1391,7 +1442,7 @@ def test_control_command_refuses_an_unknown_subcommand(
     # A name core does not list is refused readably with the command's usage
     # line rather than forwarded to core as a guessed operation, and no request
     # crosses for the refusal.
-    made: list[tuple[str, _host.SessionBridge]] = []
+    made: list[tuple[str, Any]] = []
     receipt_for = install_stub_factory(monkeypatch, tmp_path, made)
     install_bound_route(monkeypatch, lambda: "agent:main:local:dm:chat-u1")
     ctx = FakeCtx()
@@ -1413,7 +1464,7 @@ def test_control_command_rejects_without_an_attached_core(
 ) -> None:
     # A session with no attached core gets the real refusal for a known
     # control; no core process starts for the command.
-    made: list[tuple[str, _host.SessionBridge]] = []
+    made: list[tuple[str, Any]] = []
     receipt_for = install_stub_factory(monkeypatch, tmp_path, made)
     install_bound_route(monkeypatch, lambda: "agent:main:local:dm:chat-n1")
     ctx = FakeCtx()
@@ -1430,7 +1481,7 @@ def test_control_command_refuses_what_this_host_does_not_serve(
 ) -> None:
     # Without a renderer, liveview sends no request and stays out of usage.
     subcommand = "liveview"
-    made: list[tuple[str, _host.SessionBridge]] = []
+    made: list[tuple[str, Any]] = []
     receipt_for = install_stub_factory(monkeypatch, tmp_path, made)
     install_bound_route(monkeypatch, lambda: "agent:main:local:dm:chat-uns")
     ctx = FakeCtx()
@@ -1481,7 +1532,7 @@ def test_a_subcommand_is_forwarded_because_core_lists_it(
             "subcommands": [*CORE_SUBCOMMANDS, "sentinel-control"],
         },
     )
-    made: list[tuple[str, _host.SessionBridge]] = []
+    made: list[tuple[str, Any]] = []
     receipt_for = install_stub_factory(monkeypatch, tmp_path, made)
     install_bound_route(monkeypatch, lambda: "agent:main:local:dm:chat-meta")
     ctx = FakeCtx()
@@ -1507,7 +1558,7 @@ def test_control_command_reports_a_malformed_core_reply_readably(
 ) -> None:
     # A core reply without the readable text is named as malformed: the raw
     # JSON envelope is never shown to the user.
-    made: list[tuple[str, _host.SessionBridge]] = []
+    made: list[tuple[str, Any]] = []
     receipt_for = install_stub_factory(
         monkeypatch, tmp_path, made, extra_env={"HOST_STUB_TEXTLESS": "1"}
     )

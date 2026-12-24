@@ -34,12 +34,11 @@ import shutil
 import threading
 import time
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any, Literal, cast
 
 import pytest
 
-from orchestra import plugins
-from orchestra import results
+from orchestra import plugins, results
 from orchestra import session as session_mod
 from orchestra.config import load_orchestra_config
 from orchestra.dispatcher import record_response
@@ -203,10 +202,10 @@ def _config_dir(tmp_path: Path) -> Path:
     )
     (d / "agent-catalog.yaml").write_text(
         "default_role: builder\nmodel_limits: {}\nroles:\n"
-        "  builder:\n    enabled: manual\n    harness_config: pi\n"
+        "  builder:\n    enabled: true\n    harness_config: pi\n"
         '    model: "m1"\n    env: {}\n    skills: []\n'
         "    dispatch_hint: Build.\n    auto_verify: false\n"
-        "  cmd:\n    enabled: manual\n    harness_config: shell\n"
+        "  cmd:\n    enabled: true\n    harness_config: shell\n"
         '    model: "m1"\n    env: {}\n    skills: []\n'
         "    dispatch_hint: Run.\n    auto_verify: false\n",
         encoding="utf-8",
@@ -922,7 +921,7 @@ def test_on_demand_completed_reported_failure_shows_footer_and_never_closes(
 def _child_id(job_id: str) -> str:
     from orchestra.plugins import discover
 
-    return importlib.import_module(f"{discover()['pi'].__package__}.worker").worker_session_id(job_id)
+    return cast(str, importlib.import_module(f"{discover()['pi'].__package__}.worker").worker_session_id(job_id))
 
 
 def _open(h: Harness, target: str) -> dict[str, Any]:
@@ -1347,7 +1346,7 @@ def test_pi_viewer_command_appends_wait_only_when_requested() -> None:
 def _default_viewer() -> Path:
     from orchestra.plugins import discover
 
-    return importlib.import_module(f"{discover()['pi'].__package__}.worker")._default_viewer_path()
+    return cast(Path, importlib.import_module(f"{discover()['pi'].__package__}.worker")._default_viewer_path())
 
 
 @pytest.mark.parametrize("outcome", ["succeeded", "failed", "cancelled"])

@@ -12,7 +12,7 @@ roles:
   orchestrator:
     skills: [orch-orchestrator]
   intern:
-    enabled: manual
+    enabled: true
     dispatch_hint: >-
       Answer the assignment directly and concisely. Return only the requested
       result, with no extra commentary or unrequested detail.
@@ -25,7 +25,7 @@ roles:
     parent_context: true
     auto_verify: false
   appsec:
-    enabled: manual
+    enabled: true
     dispatch_hint: >-
       Run one capped security pass on the assigned scope. Report only
       validated HIGH or MEDIUM findings; for each, give the location, the
@@ -43,7 +43,7 @@ roles:
     parent_context: true
     auto_verify: false
   builder:
-    enabled: manual
+    enabled: true
     dispatch_hint: >-
       Implement only the assigned scope. Return a short list of the concrete
       changes made and the checks you ran; do not re-test work already proven.
@@ -56,7 +56,7 @@ roles:
     parent_context: true
     auto_verify: true
   verifier:
-    enabled: auto
+    enabled: internal
     dispatch_hint: >-
       Verify that the builder met its success criteria. Inspect the request,
       success criteria, in-scoped changed files/artifacts, scope-creep, and
@@ -82,7 +82,7 @@ roles:
     skills: []
     auto_verify: false
   reviewer:
-    enabled: manual
+    enabled: true
     dispatch_hint: >-
       Report review findings only. For each, give the location and impact; omit
       anything that is not a finding. Suggestions are welcome. Distinguish
@@ -98,7 +98,7 @@ roles:
     skills: []
     auto_verify: false
   planner:
-    enabled: disabled
+    enabled: false
     dispatch_hint: >-
       Return a concrete plan of ordered steps, files, and per-step
       verification; do not implement.
@@ -110,7 +110,7 @@ roles:
     parent_context: false
     auto_verify: false
   researcher:
-    enabled: manual
+    enabled: true
     dispatch_hint: >-
       Return concise findings, each backed by the evidence and sources that
       support it.

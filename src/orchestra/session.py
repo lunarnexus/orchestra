@@ -86,7 +86,7 @@ ACTIVE_WORK_INTERVAL = 10.0
 
 # Operations the core session runtime answers directly from the authoritative
 # queue snapshot. Read operations never mutate state; control operations reuse
-# the existing core operations (cli helpers / queue API) without copying an
+# the existing core operations (plugin_interface helpers / queue API) without copying an
 # action catalog. Execution (dispatch) launches independent workers.
 READ_OPERATIONS = frozenset({"snapshot", "status"})
 CONTROL_OPERATIONS = frozenset(
@@ -648,13 +648,13 @@ class SessionRuntime:
             if operation == "roles":
                 return self._reply(req_id, self._op_roles())
             if operation == "help":
-                from orchestra import cli
+                from orchestra import plugin_interface
 
-                return self._reply(req_id, {"text": cli.HELP_TEXT})
+                return self._reply(req_id, {"text": plugin_interface.HELP_TEXT})
             if operation == "doctor":
                 return self._reply(req_id, self._op_doctor())
             if operation == "initial-mode":
-                from orchestra import cli
+                from orchestra import plugin_interface
 
                 config = self._require_config()
                 mode = config.runtime.default_mode
@@ -665,7 +665,7 @@ class SessionRuntime:
                 # coordinator's cached availability once (the same result the
                 # automatic and manual open paths later reuse), never a second
                 # or per-request probe.
-                tools = cli.project_tool_metadata(
+                tools = plugin_interface.project_tool_metadata(
                     config, liveview_available=self._liveview_available()
                 )
                 return self._reply(
@@ -687,12 +687,12 @@ class SessionRuntime:
         )
 
     def _op_history(self, arguments: Mapping[str, Any]) -> dict[str, Any]:
-        from orchestra import cli
+        from orchestra import plugin_interface
 
         limit = arguments.get("limit")
         if limit is not None and not isinstance(limit, int):
             raise ValueError("history limit must be an integer")
-        entries, unresolved = cli.history_runs(
+        entries, unresolved = plugin_interface.history_runs(
             self._queue, self._state_dir, self._parent_session, limit
         )
         lines = ["Recent runs:"] if entries else ["No completed runs yet."]
@@ -704,33 +704,33 @@ class SessionRuntime:
         return {"runs": entries, "unresolved": unresolved, "text": "\n".join(lines) + "\n"}
 
     def _op_stop(self, arguments: Mapping[str, Any]) -> dict[str, Any]:
-        from orchestra import cli
+        from orchestra import plugin_interface
 
         # Frozen wire: the stop request argument is ``runId`` (camelCase), matching
         # the public tool field. The structured result keys stay core-owned.
         run_id = arguments.get("runId")
         if not isinstance(run_id, str) or not run_id:
             raise ValueError("stop requires a runId")
-        result = cli.control_stop(self._queue, self._state_dir, self._parent_session, run_id)
+        result = plugin_interface.control_stop(self._queue, self._state_dir, self._parent_session, run_id)
         # Cancellation changes durable state; wake the shared evaluator.
         self.request_evaluation()
         status = "stopped" if result["stopped"] else "stop requested"
         return {**result, "text": f"Run {run_id}: {status}.\n"}
 
     def _op_roles(self) -> dict[str, Any]:
-        from orchestra import cli
+        from orchestra import plugin_interface
 
         config = self._require_config()
-        catalog = cli.roles_catalog(config)
+        catalog = plugin_interface.roles_catalog(config)
         lines = [f"Default role: {config.catalog.default_role}", "Roles:"]
         for name, role in config.catalog.roles.items():
             lines.append(f"  {name} ({role.enabled}) model {role.model}")
         return {**catalog, "text": "\n".join(lines) + "\n"}
 
     def _op_doctor(self) -> dict[str, Any]:
-        from orchestra import cli
+        from orchestra import plugin_interface
 
-        lines, problems = cli.doctor_report(self._require_config())
+        lines, problems = plugin_interface.doctor_report(self._require_config())
         text = "\n".join(lines + [f"problem: {p}" for p in problems]) + "\n"
         return {"text": text, "problems": problems, "ok": not problems}
 
@@ -1022,9 +1022,8 @@ class SessionRuntime:
                 with suppress(Exception):  # a verdict read never fails settlement
                     if results.reports_failure(self._state_dir, run_id, job):
                         return True
-            elif job.status == "failed":
-                if not self._job_budget_exhausted(job):
-                    return True
+            elif job.status == "failed" and not self._job_budget_exhausted(job):
+                return True
         return False
 
     def _job_budget_exhausted(self, job: Any) -> bool:
@@ -1388,7 +1387,9 @@ class SessionRuntime:
         if runtime is None or runtime not in discover():
             return None
         entry = discover()[runtime]
-        native_session_id = getattr(entry, "native_session_id", None)
+        native_session_id: Callable[[str], str] | None = getattr(
+            entry, "native_session_id", None
+        )
         if native_session_id is None:
             return None
         return native_session_id(job.job_id)
@@ -1964,16 +1965,17 @@ class SessionRuntime:
             # snapshot: pass it to status so the meter is the same consistent read
             # that chose the ready runs, and on to assembly for the idle check.
             data = status_query(self._queue, self._parent_session, snapshot=snap)
-            self._emit(
-                {
-                    "kind": KIND_STATUS,
-                    "text": render_running_meter(data),
-                    "native_session_ids": self._native_session_ids(snap),
-                    "mode_text": f"(Orchestra: {self._mode})",
-                    "mode": self._mode,
-                    "running_roles": running_role_counts(data),
-                }
-            )
+            frame: dict[str, Any] = {
+                "kind": KIND_STATUS,
+                "text": render_running_meter(data),
+                "native_session_ids": self._native_session_ids(snap),
+                "mode_text": f"(Orchestra: {self._mode})",
+                "mode": self._mode,
+                "running_roles": running_role_counts(data),
+            }
+            if self._config is not None:
+                frame["concurrency_limit"] = self._config.runtime.concurrency.per_session_limit
+            self._emit(frame)
 
             if self._prepared is None and snap.ready and self._delivery_failure is None:
                 try:

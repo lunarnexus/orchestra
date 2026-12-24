@@ -183,7 +183,7 @@ def enable_spy(
     """Replace the installer's ``subprocess`` with a recorded success/verdict."""
     calls: list[list[str]] = []
 
-    def fake_run(command, **kwargs):
+    def fake_run(command: list[str], **kwargs: Any) -> Any:
         assert kwargs.get("capture_output") is True and kwargs.get("text") is True
         calls.append(list(command))
         return types.SimpleNamespace(returncode=returncode, stdout=stdout, stderr=stderr)
@@ -198,6 +198,7 @@ def test_handler_enables_the_plugin_through_hermes_itself(
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
+    monkeypatch.setattr(install, "ROOT", scratch_checkout)
     calls = enable_spy(monkeypatch, stdout="\u2713 Plugin orchestra-hermes enabled.\n")
 
     target = install.install_host(parse(["-p", "work"]))
@@ -224,6 +225,7 @@ def test_handler_fails_loudly_when_hermes_refuses_to_enable(
     hermes_home: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    monkeypatch.setattr(install, "ROOT", scratch_checkout)
     # An installed-but-inert bundle is the failure this handler exists to
     # prevent, so Hermes' own refusal (with its own words) fails the command;
     # the copied files stay for a retry.
@@ -241,9 +243,10 @@ def test_handler_reports_the_manual_command_when_hermes_is_absent(
     hermes_home: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    def missing(command, **kwargs):
+    def missing(command: list[str], **kwargs: Any) -> Any:
         raise FileNotFoundError(command)
 
+    monkeypatch.setattr(install, "ROOT", scratch_checkout)
     monkeypatch.setattr(install, "subprocess", types.SimpleNamespace(run=missing))
 
     with pytest.raises(install.InstallError, match="command was not found") as raised:
@@ -259,6 +262,7 @@ def test_handler_reports_a_manual_grant_edit_without_failing_the_install(
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
+    monkeypatch.setattr(install, "ROOT", scratch_checkout)
     # A config shape this edit cannot prove safe leaves the file untouched;
     # install and activation have already succeeded, so this is guidance.
     hermes_home.mkdir()
@@ -485,8 +489,7 @@ capture("may_attach", _module._may_attach)
 os.environ["ORCHESTRA_DISPATCH_BUDGET"] = "1"
 capture("marked_may_attach", _module._may_attach)
 del os.environ["ORCHESTRA_DISPATCH_BUDGET"]
-# The guard read is what makes the resolved source tree importable, so this is
-# checked after the reads that depend on it.
+# Guard loading must not expose the recorded core on the shared host path.
 capture("core_src_in_path", lambda: expected_core_src in sys.path)
 capture("argv", lambda: _bridge.default_argv("installed-native-1"))
 capture(
@@ -547,9 +550,9 @@ def test_installed_host_resolves_core_from_the_record_not_its_location(
     # An inherited ORCHESTRA_CONFIG still wins over the record, and the
     # recorded source tree still leads PYTHONPATH.
     assert report["config_inherited"] == "/inherited-config"
-    # The no-nesting guard reads the CORE-owned rule through the recorded
-    # root: importable from there, and still refusing a marked child.
-    assert report["core_src_in_path"] is True
+    # The pinned guard still refuses a marked child without adding its
+    # checkout to the host interpreter's import path.
+    assert report["core_src_in_path"] is False
     assert report["may_attach"] is True
     assert report["marked_may_attach"] is False
 
@@ -850,18 +853,17 @@ def test_installed_host_never_reads_the_guard_from_another_checkout(
     marker = tmp_path / "ambient-guard-evaluated.log"
 
     report = probe_installed_host_hooks(
-        target, ambient_fakes, marker, ambient="preimport"
+        target, ambient_fakes, marker, ambient="preimport", fail_launch=True
     )
 
-    # The usable record names a core, but that core is not the one already
-    # imported in the host process: the rule would have come from elsewhere, so
-    # the attachment is refused instead of governed by a foreign checkout.
-    assert report["hook_error"] is None, report
-    assert report["launches"] == [], report
-    assert not marker.exists()
-    assert any(str(ambient_fakes["core"]) in line for line in report["logs"]), report
-    # The record itself is fine: the launch defaults still resolve.
     assert report["register_error"] is None, report
+    assert report["hook_error"] is None, report
+    assert report["launches"] == [
+        [str(checkout / ".venv" / "bin" / "python"), "-m", "orchestra", "__session",
+         "--parent-session", "native-1"]
+    ], report
+    assert report["guard_origin"] == str(ambient_fakes["core"] / "orchestra" / "dispatch_guard.py")
+    assert not marker.exists()
 
 
 def test_installed_host_prefers_the_recorded_core_over_an_ambient_path(
@@ -876,11 +878,9 @@ def test_installed_host_prefers_the_recorded_core_over_an_ambient_path(
         target, ambient_fakes, marker, ambient="shadow", fail_launch=True
     )
 
-    # The no-nesting rule is read from the recorded checkout even though a
-    # foreign core is importable first on the host's own path.
-    assert report["guard_origin"] == str(
-        checkout / "src" / "orchestra" / "dispatch_guard.py"
-    ), report
+    # The guarded attachment proceeds without importing either checkout
+    # under the shared module name.
+    assert report["guard_origin"] is None, report
     assert not marker.exists()
     # Attachment still proceeds, against the recorded interpreter.
     assert report["launches"] == [

@@ -58,7 +58,7 @@ model_limits:
     concurrency: 2
 roles:
   builder:
-    enabled: manual
+    enabled: true
     dispatch_hint: build it
     harness_config: pi
     model: "example/model-a"
@@ -67,7 +67,7 @@ roles:
     skills: []
     auto_verify: true
   verifier:
-    enabled: auto
+    enabled: internal
     dispatch_hint: verify it
     harness_config: pi
     model: "example/model-a"
@@ -75,7 +75,7 @@ roles:
     skills: []
     auto_verify: false
   planner:
-    enabled: disabled
+    enabled: false
     dispatch_hint: plan it
     harness_config: pi
     model: "example/model-a"
@@ -234,7 +234,7 @@ def test_missing_config_directory_rejected(tmp_path: Path) -> None:
             CATALOG_YAML.replace(
                 "default_role: builder", "default_role: verifier"
             ),
-            "auto-only",
+            "internal",
         ),
     ],
 )
@@ -253,9 +253,9 @@ def test_role_tri_state_surfaced_distinctly(tmp_path: Path) -> None:
     catalog = load_agent_catalog(
         directory / "agent-catalog.yaml", directory / "harnesses.yaml"
     )
-    assert catalog.roles["builder"].enabled == "manual"
-    assert catalog.roles["verifier"].enabled == "auto"
-    assert catalog.roles["planner"].enabled == "disabled"
+    assert catalog.roles["builder"].enabled is True
+    assert catalog.roles["verifier"].enabled == "internal"
+    assert catalog.roles["planner"].enabled is False
 
 
 def test_missing_harness_reference_rejected(tmp_path: Path) -> None:
@@ -287,8 +287,8 @@ def test_role_missing_dispatch_hint_rejected(tmp_path: Path) -> None:
     directory = write_fixture(
         tmp_path,
         catalog_yaml=CATALOG_YAML.replace(
-            "  builder:\n    enabled: manual\n    dispatch_hint: build it\n",
-            "  builder:\n    enabled: manual\n",
+            "  builder:\n    enabled: true\n    dispatch_hint: build it\n",
+            "  builder:\n    enabled: true\n",
         ),
     )
     with pytest.raises(ConfigError, match="dispatch_hint"):

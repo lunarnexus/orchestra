@@ -20,7 +20,7 @@ import subprocess
 import sys
 import threading
 import time
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -42,8 +42,7 @@ SESSION = "pi:EXEC1"
 
 
 def _config_dir(tmp_path: Path, *, delay: float = 0.3) -> Path:
-    d = tmp_path / "config"
-    d.mkdir()
+    d = tmp_path
     shutil.copy(REPO_ROOT / "prompts.yaml", d / "prompts.yaml")
     (d / "config.yaml").write_text(
         f"state_dir: {tmp_path / 'state'}\nlog_dir: {tmp_path / 'logs'}\n"
@@ -82,7 +81,7 @@ def _config_dir(tmp_path: Path, *, delay: float = 0.3) -> Path:
     )
     (d / "agent-catalog.yaml").write_text(
         "default_role: builder\nmodel_limits: {}\nroles:\n"
-        "  builder:\n    enabled: manual\n    harness_config: pi\n"
+        "  builder:\n    enabled: true\n    harness_config: pi\n"
         '    model: "m1"\n    env: {}\n    skills: []\n'
         "    dispatch_hint: Build.\n    auto_verify: false\n"
         "    parent_context: true\n",
@@ -162,8 +161,10 @@ class _RecordingSend:
 # ---------------------------------------------------------------------------
 
 
+@pytest.mark.parametrize("invalid_token", [False, True], ids=["prunes-history", "prune-error"])
 def test_full_dispatch_delivery_journey(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture,
+    invalid_token: bool,
 ) -> None:
     """Real dispatch → native context → __run worker → succeeded → delivery → ack."""
     config_dir = _config_dir(tmp_path, delay=0.5)
@@ -180,6 +181,17 @@ def test_full_dispatch_delivery_journey(
 
     config = load_orchestra_config()
     queue = JobQueue(db)
+    historical = queue.add_job(run_id="historical", parent_session=SESSION, role="builder", model="m1")
+    assert queue.claim_next(global_limit=1, per_session_limit=1, run_id=historical.run_id)
+    queue.complete_job(historical.job_id, "succeeded")
+    timestamp = (datetime.now(UTC) - timedelta(days=config.runtime.retention_days + 1)).isoformat()
+    with sqlite3.connect(db) as conn:
+        conn.execute("UPDATE jobs SET finished_at = ? WHERE job_id = ?", (timestamp, historical.job_id))
+    artifact = config.runtime.state_dir / "artifacts" / f"{historical.run_id}.jsonl"
+    artifact.parent.mkdir()
+    artifact.touch()
+    if invalid_token:
+        (config.runtime.state_dir / "prune.lock").write_text("invalid", encoding="utf-8")
     recorder = _RecordingSend()
     runtime = SessionRuntime(
         queue=queue,
@@ -275,6 +287,13 @@ def test_full_dispatch_delivery_journey(
             and m.get("operation") == "deliver_report"
         ]
         assert len(deliver_frames) == 1, "exactly one delivery request"
+        if invalid_token:
+            assert "invalid prune token" in caplog.text
+            assert _queue_status(db, historical.run_id) == "succeeded"
+            assert artifact.exists()
+        else:
+            assert _queue_status(db, historical.run_id) is None
+            assert not artifact.exists()
     finally:
         runtime.close()
         queue.close()

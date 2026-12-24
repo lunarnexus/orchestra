@@ -23,7 +23,7 @@ from typing import Any
 import pytest
 import yaml
 
-from orchestra import cli
+from orchestra import plugin_interface
 from orchestra.artifacts import Response, append
 from orchestra.config import load_orchestra_config
 from orchestra.plugins import discover
@@ -64,7 +64,7 @@ def _config_dir(tmp_path: Path) -> Path:
     )
     (d / "agent-catalog.yaml").write_text(
         "default_role: builder\nmodel_limits: {}\nroles:\n"
-        "  builder:\n    enabled: manual\n    harness_config: pi\n"
+        "  builder:\n    enabled: true\n    harness_config: pi\n"
         '    model: "m1"\n    env: {}\n    skills: []\n'
         "    dispatch_hint: Build.\n    auto_verify: false\n",
         encoding="utf-8",
@@ -674,7 +674,7 @@ def test_session_transport_entry_serves_snapshot(
     )
     monkeypatch.setattr("sys.stdin", io.StringIO(frame + "\n"))
 
-    assert cli.main(["__session", "--parent-session", SESSION]) == 0
+    assert plugin_interface.main(["__session", "--parent-session", SESSION]) == 0
 
     lines = [line for line in capsys.readouterr().out.splitlines() if line.strip()]
     # The opening evaluation emits a status frame before the reply arrives.
@@ -1076,6 +1076,8 @@ def test_status_frame_carries_native_ids_and_mode_text(tmp_path: Path) -> None:
     assert frame["native_session_ids"] == [worker_session_id(job.job_id)]
     assert worker_session_id(job.job_id) == "orchestra-worker-r1-1"
     assert frame["mode_text"] == "(Orchestra: on)"
+    config = load_orchestra_config(tmp_path / "config")
+    assert frame["concurrency_limit"] == config.runtime.concurrency.per_session_limit
     rt.close()
     queue.close()
 

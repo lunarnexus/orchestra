@@ -41,7 +41,7 @@ import threading
 import time
 from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 import pytest
 
@@ -328,7 +328,7 @@ class _GuardedSubprocess:
     def __init__(self) -> None:
         self.attempts: list[tuple[list[str], dict[str, Any]]] = []
 
-    def Popen(self, argv, **kwargs):  # stand-in for subprocess.Popen
+    def Popen(self, argv: list[str], **kwargs: Any) -> Any:  # stand-in for subprocess.Popen
         self.attempts.append((list(argv), kwargs))
         raise OSError("guarded launch: this test never starts a child")
 
@@ -342,7 +342,7 @@ class _GuardedSubprocess:
 
     @property
     def env(self) -> dict[str, str]:
-        return self._one()[1]["env"]
+        return cast(dict[str, str], self._one()[1]["env"])
 
 
 @pytest.fixture()
@@ -566,7 +566,7 @@ def test_a_recorded_interpreter_that_is_absent_is_refused_by_name(
     # no repair, no second location searched, and no child.
     gone = tmp_path / "removed-runtime-env"
     stage_hermes_runtime(hermes_runtime.home, install_id="install-one", environment=gone)
-    plan = _plan(profile_home, tmp_path / "no-hermes", receipt)
+    plan = _plan(profile_home, tmp_path / "no-hermes", tmp_path / "receipt.jsonl")
     with pytest.raises(HarnessError, match="not a file") as raised:
         HermesHarness({"j1": plan}, BUDGET_PROMPT).execute(
             CommandJob("j1", ("DO THE THING",)), Budgets()

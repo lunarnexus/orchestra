@@ -215,7 +215,7 @@ def _report_gateway_injection_grant(profile: str | None) -> None:
         print(
             f"Orchestra could not add the gateway-injection grant to {path}\n"
             "safely, so the file was left untouched. The plugin is installed\n"
-            "and enabled, and reports reach live CLI sessions; delivering\n"
+            "and enabled, and reports reach live terminal sessions; delivering\n"
             "into a gateway-served chat needs this grant added by hand:\n\n"
             f"  file: {path}\n\n"
             "  plugins:\n    entries:\n"

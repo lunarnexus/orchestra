@@ -13,9 +13,9 @@ from orchestra.artifacts import Response, Task, recall, render_reference, scoped
 from orchestra.config import OrchestraConfig, load_orchestra_config
 from orchestra.dispatcher import recorded_reasons, run
 from orchestra.guidance import BUDGET_EXHAUSTED
-from orchestra.results import assemble
 from orchestra.harness import CommandJob, Handle, Outcome
 from orchestra.queue import JobQueue, JobSpec, QueueError
+from orchestra.results import assemble
 from orchestra.shell import ShellHarness
 from orchestra.submit import Assignment, Submission, SubmitError, submit
 
@@ -29,7 +29,7 @@ model_limits:
     concurrency: 3
 roles:
   builder:
-    enabled: manual
+    enabled: true
     dispatch_hint: Return builder changes.
     harness_config: pi
     model: "m1"
@@ -38,7 +38,7 @@ roles:
     auto_verify: true
     parent_context: true
   verifier:
-    enabled: auto
+    enabled: internal
     dispatch_hint: Return verdict and evidence.
     harness_config: pi
     model: "m1"
@@ -46,7 +46,7 @@ roles:
     skills: []
     auto_verify: false
   plain:
-    enabled: manual
+    enabled: true
     dispatch_hint: Return plain result.
     harness_config: pi
     model: "m1"
@@ -54,7 +54,7 @@ roles:
     skills: []
     auto_verify: false
   locked:
-    enabled: disabled
+    enabled: false
     dispatch_hint: Return locked result.
     harness_config: pi
     model: "m1"
@@ -62,7 +62,7 @@ roles:
     skills: []
     auto_verify: false
   skilled:
-    enabled: manual
+    enabled: true
     dispatch_hint: Return skilled changes.
     harness_config: pi
     model: "m1"
@@ -107,7 +107,7 @@ model_limits:
     concurrency: 3
 roles:
   nosuchruntime_agent:
-    enabled: manual
+    enabled: true
     dispatch_hint: Return nosuchruntime result.
     harness_config: nosuchruntime
     model: "m1"
@@ -124,7 +124,7 @@ model_limits:
     concurrency: 3
 roles:
   builder:
-    enabled: manual
+    enabled: true
     dispatch_hint: Return builder changes.
     harness_config: pi
     model: "m1"
@@ -133,7 +133,7 @@ roles:
     auto_verify: true
     parent_context: true
   verifier:
-    enabled: auto
+    enabled: internal
     dispatch_hint: Return verdict and evidence.
     harness_config: nosuchruntime
     model: "m1"
@@ -246,7 +246,7 @@ model_limits:
     concurrency: 3
 roles:
   builder:
-    enabled: manual
+    enabled: true
     dispatch_hint: Return builder changes.
     harness_config: pi
     model: "m1"
@@ -254,7 +254,7 @@ roles:
     skills: []
     auto_verify: false
   default:
-    enabled: manual
+    enabled: true
     dispatch_hint: Return the real default-role result.
     harness_config: pi
     model: "m1"
@@ -410,7 +410,7 @@ def test_recursive_verifier_is_not_created(
 ) -> None:
     """A verifier role with auto_verify=true must not gain its own verifier.
 
-    When the catalog's single auto-enabled verifier role also sets
+    When the catalog's single internal verifier role also sets
     ``auto_verify: true``, submission still completes with exactly one
     builder and one verifier follow-up: no recursive verifier is queued.
     """
@@ -419,7 +419,7 @@ def test_recursive_verifier_is_not_created(
     (directory / "agent-catalog.yaml").write_text(
         ROLES_YAML.replace(
             '''  verifier:
-    enabled: auto
+    enabled: internal
     dispatch_hint: Return verdict and evidence.
     harness_config: pi
     model: "m1"
@@ -427,7 +427,7 @@ def test_recursive_verifier_is_not_created(
     skills: []
     auto_verify: false''',
             '''  verifier:
-    enabled: auto
+    enabled: internal
     dispatch_hint: Return verdict and evidence.
     harness_config: pi
     model: "m1"
@@ -909,7 +909,7 @@ def test_raw_argv_is_not_a_submission_channel(
     queues for itself alike.
     """
     with pytest.raises(TypeError, match="payload"):
-        Assignment(goal="run it", role="plain", payload=("echo", "hello"))
+        Assignment(goal="run it", role="plain", payload=("echo", "hello"))  # type: ignore[call-arg]
 
     submission = _submit(queue, config, Assignment(goal="build it"))
     builder_job, verifier_job = queue.list_jobs(submission.run_id)
@@ -1243,7 +1243,7 @@ def test_auto_verifier_uses_its_own_role_skills_and_budgets(
     (directory / "agent-catalog.yaml").write_text(
         ROLES_YAML.replace(
             """  verifier:
-    enabled: auto
+    enabled: internal
     dispatch_hint: Return verdict and evidence.
     harness_config: pi
     model: "m1"
@@ -1251,7 +1251,7 @@ def test_auto_verifier_uses_its_own_role_skills_and_budgets(
     skills: []
     auto_verify: false""",
             """  verifier:
-    enabled: auto
+    enabled: internal
     dispatch_hint: Return verdict and evidence.
     harness_config: pi
     model: "m2"

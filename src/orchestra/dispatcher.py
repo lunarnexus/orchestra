@@ -21,7 +21,8 @@ Submit, not here.
 from __future__ import annotations
 
 import threading
-from collections.abc import Callable, Mapping, Sequence, Set
+from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Set as AbstractSet
 from contextlib import suppress
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -29,7 +30,12 @@ from pathlib import Path
 from typing import Literal
 
 from orchestra.artifacts import Response, append, recall
-from orchestra.guidance import CANCEL_REASON_MARK, HARD_FAILURE, VERIFICATION_DISAGREEMENT, VERIFIER_ROLE
+from orchestra.guidance import (
+    CANCEL_REASON_MARK,
+    HARD_FAILURE,
+    VERIFICATION_DISAGREEMENT,
+    VERIFIER_ROLE,
+)
 from orchestra.harness import Budgets, CommandJob, Handle, Harness, HarnessError, Outcome
 from orchestra.queue import Job, JobQueue, Status
 from orchestra.task_status import task_status
@@ -299,7 +305,7 @@ def run(
     stop_event: threading.Event | None = None,
     on_event: Callable[[JobEvent], None] | None = None,
     dispatcher_token: str | None = None,
-    agent_job_ids: Set[str] = frozenset(),
+    agent_job_ids: AbstractSet[str] = frozenset(),
     job_harnesses: Mapping[str, Harness] | None = None,
 ) -> None:
     """Execute every queued job of ``run_id`` to a terminal state.

@@ -107,7 +107,7 @@ default_role: drop_in
 model_limits: {}
 roles:
   drop_in:
-    enabled: manual
+    enabled: true
     harness_config: plugin_drop_in
     model: "fixture-model"
     env: {}
