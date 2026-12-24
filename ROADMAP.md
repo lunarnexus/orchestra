@@ -4,12 +4,6 @@ Future work only. Completed items belong in `CHANGELOG.md`.
 
 ## TODO
 
-- [ ] Measure role usefulness and benchmark coverage: track real-world failed verifications, builder failures, and Reviewer/Appsec revisions to assess role value beyond benchmarks. Coordinate with the `orchestra-bench` agent so accepted/rejected dispatches and active/completed jobs match Orchestra lifecycle evidence; implementation and verification belong in the benchmark repository. Evaluate the next benchmark for delegated-scope ownership, prompt-return delivery without blocking sleeps, and trust in successful builder or combined builder/verifier results. Confirm automatic verification starts only after covered builder jobs succeed and never recurs on verifiers; keep review inputs stable; require user authorization before implementing scope-expanding suggestions. See [metricsFeature.md](docs/research/metricsFeature.md).
-
-- [ ] Rename catalog role-state values `manual` → `true` and `disabled` → `false`; choose a precise replacement for `auto` with the owner before implementation. Preserve the distinction between directly dispatchable, disabled, and automation-only roles. Defer naming and configuration/parser/test updates until dispatch-control fixes are verified, committed, and pushed for test-server validation.
-
-- [ ] Skill enhancement workflow: verifier decided (no skill, hint-only); appsec alignment next, then SDD/TDD builder trials, planner, reviewer, researcher methodology. See `docs/skill_workflow.md`.
-
 ### Wishlist
 
 - [ ] **Git hooks:** configurable pre-commit/pre-merge hooks (e.g. fast
