@@ -2,6 +2,37 @@
 
 Notable user-facing changes to Orchestra are recorded here.
 
+## v0.9.4
+
+### Features
+
+- **Automatic run pruning:** expired Orchestra runs are pruned after each
+  dispatch, keeping state bounded. Default retention drops from 90 to 30 days.
+
+### Fixes
+
+- **Hermes dispatch count:** Hermes sessions show a live "N/M dispatches
+  running" count while work is in flight.
+- **Hermes plugin activation at install:** installing the Hermes bundle now
+  enables the plugin and grants gateway message injection, so report delivery
+  works without manual configuration.
+- **Planner role on Hermes:** the planner role runs on the Hermes harness;
+  the separate `hermes-tori` role is removed.
+- Isolated the Hermes host dispatch-guard imports for cleaner host wiring.
+
+### Configuration
+
+- **Catalog role states simplified:** `enabled` now takes `true`, `false`, or
+  `internal` (previously `manual`, `disabled`, `auto`). `internal` marks roles
+  the orchestrator dispatches automatically, such as the verifier.
+
+### Improvements
+
+- Renamed the plugin-facing command module to `plugin_interface`.
+- Cleared strict mypy and ruff findings; added coverage for run pruning,
+  installed Pi subagent isolation, and the Hermes host, and stabilized the
+  Pi LiveView checks.
+
 ## v0.9.3
 
 ### Features
