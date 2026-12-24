@@ -4,6 +4,11 @@ Future work only. Completed items belong in `CHANGELOG.md`.
 
 ## TODO
 
+- [ ] **Orchestra metrics:** track real-world verification and builder
+      outcomes to assess role value beyond benchmarks; implementation and
+      verification live in the `orchestra-bench` repository. See
+      [metricsFeature.md](docs/research/metricsFeature.md).
+
 ### Wishlist
 
 - [ ] **Git hooks:** configurable pre-commit/pre-merge hooks (e.g. fast
