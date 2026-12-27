@@ -465,15 +465,18 @@ def _session_root() -> Path | None:
 def _session_source_matches(session_id: str) -> list[Path]:
     """One bounded, single-pass listing of saved sources for ``session_id``.
 
-    Matches the ``*_<session_id>.jsonl`` Pi session-file naming (shared by
-    worker and arbitrary sessions). Performs a single glob with no sleep, so it
-    is safe for the fail-fast live-view resolver; the transcript finder loops
-    over this helper for its own retry budget.
+    Matches the ``*_<native_id>.jsonl`` Pi session-file naming (shared by
+    worker and arbitrary sessions), where a leading ``pi:`` adapter prefix on
+    the supplied session id is stripped for the filename lookup (worker ids
+    without ``pi:`` pass through unchanged). Performs a single glob with no
+    sleep, so it is safe for the fail-fast live-view resolver; the transcript
+    finder loops over this helper for its own retry budget.
     """
     root = _session_root()
     if root is None:
         return []
-    return list(root.rglob(f"*_{session_id}.jsonl"))
+    native_id = session_id.removeprefix("pi:")
+    return list(root.rglob(f"*_{native_id}.jsonl"))
 
 
 def _find_transcript(worker_session_id: str) -> Path | None:
@@ -488,6 +491,63 @@ def _find_transcript(worker_session_id: str) -> Path | None:
             return max(matches, key=lambda path: path.stat().st_mtime)
         time.sleep(_TRANSCRIPT_RETRY_SECONDS)
     return None
+
+
+def worker_session_usage(session_id: str) -> dict[str, float | int | None] | None:
+    """Normalized usage totals for one native Pi session, or None.
+
+    Finds ``*_<native_id>.jsonl`` transcripts through the shared lookup
+    helpers (``_session_root`` / ``_session_source_matches``), where a leading
+    ``pi:`` adapter prefix on the supplied session id is stripped for the
+    filename lookup (worker ids without ``pi:`` pass through unchanged), and
+    sums each entry's ``message.usage`` fields, mirroring the Node adapter's
+    ``readWorkerUsage``: absent optional fields inside an existing usage
+    object count as 0 for that entry, and ``total_tokens`` is input +
+    output + cache read + cache write with reasoning reported separately.
+    ``provider_calls`` is omitted because Pi does not expose it. Returns
+    None when no matching transcript exists; raises simply on malformed
+    JSON (no estimation, no silent fallback).
+    """
+    matches = _session_source_matches(session_id)
+    if not matches:
+        return None
+    totals = {
+        "input": 0,
+        "output": 0,
+        "cache_read": 0,
+        "cache_write": 0,
+        "reasoning": 0,
+        "cost": 0.0,
+    }
+    for transcript in matches:
+        with transcript.open(encoding="utf-8") as handle:
+            for line in handle:
+                if not line.strip():
+                    continue
+                entry = json.loads(line)
+                message = entry.get("message") if isinstance(entry, dict) else None
+                usage = message.get("usage") if isinstance(message, dict) else None
+                if not isinstance(usage, dict):
+                    continue
+                totals["input"] += usage.get("input") or 0
+                totals["output"] += usage.get("output") or 0
+                totals["cache_read"] += usage.get("cacheRead") or 0
+                totals["cache_write"] += usage.get("cacheWrite") or 0
+                totals["reasoning"] += usage.get("reasoning") or 0
+                cost = usage.get("cost")
+                if isinstance(cost, dict):
+                    totals["cost"] += cost.get("total") or 0
+    return {
+        "input_tokens": totals["input"],
+        "output_tokens": totals["output"],
+        "cache_read_tokens": totals["cache_read"],
+        "cache_write_tokens": totals["cache_write"],
+        "reasoning_tokens": totals["reasoning"],
+        "total_tokens": (
+            totals["input"] + totals["output"] + totals["cache_read"] + totals["cache_write"]
+        ),
+        "cost_usd": totals["cost"],
+    }
 
 
 def _default_viewer_path() -> Path:

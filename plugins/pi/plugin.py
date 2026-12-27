@@ -10,6 +10,10 @@ Live view reaches this bundle through the same entry: ``make_renderer`` returns
 the renderer that opens a pi session read-only, and ``native_session_id`` names
 the session a job's worker runs under. Core therefore selects and names pi
 sessions without importing pi or naming it.
+
+The optional plugin metrics contract is also exported here: ``session_usage``
+returns normalized usage numbers for one native pi session (see
+``contracts/plugin-usage.md``), implemented by the sibling ``worker`` module.
 """
 
 from __future__ import annotations
@@ -18,7 +22,13 @@ from collections.abc import Mapping
 
 from orchestra.harness import AgentPlan, Harness
 from orchestra.liveview import RendererAdapter
-from .worker import PiHarness, PiLiveViewRenderer, worker_session_id
+
+from .worker import (
+    PiHarness,
+    PiLiveViewRenderer,
+    worker_session_id,
+    worker_session_usage,
+)
 
 
 def make_harness(plans: Mapping[str, AgentPlan], budget_prompt: str) -> Harness:
@@ -34,3 +44,15 @@ def make_renderer() -> RendererAdapter:
 def native_session_id(job_id: str) -> str:
     """The pi session id the worker for ``job_id`` runs its model under."""
     return worker_session_id(job_id)
+
+
+def session_usage(session_id: str) -> dict[str, float | int | None] | None:
+    """Optional plugin metrics contract: usage observation for one pi session.
+
+    Returns canonical usage numbers (``input_tokens``, ``output_tokens``,
+    ``cache_read_tokens``, ``cache_write_tokens``, ``reasoning_tokens``,
+    ``total_tokens``, ``cost_usd``) summed from the native session's saved
+    transcripts, or None when pi has no session source for that ID.
+    ``provider_calls`` is omitted; core reports it as unavailable.
+    """
+    return worker_session_usage(session_id)
