@@ -53,6 +53,7 @@ def session_usage(session_id: str) -> dict[str, float | int | None] | None:
     ``cache_read_tokens``, ``cache_write_tokens``, ``reasoning_tokens``,
     ``total_tokens``, ``cost_usd``) summed from the native session's saved
     transcripts, or None when pi has no session source for that ID.
-    ``provider_calls`` is omitted; core reports it as unavailable.
+    ``provider_calls`` is omitted; core reports it as unavailable because Pi
+    transcripts do not expose an authoritative provider-call count.
     """
     return worker_session_usage(session_id)

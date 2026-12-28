@@ -500,13 +500,16 @@ def worker_session_usage(session_id: str) -> dict[str, float | int | None] | Non
     helpers (``_session_root`` / ``_session_source_matches``), where a leading
     ``pi:`` adapter prefix on the supplied session id is stripped for the
     filename lookup (worker ids without ``pi:`` pass through unchanged), and
-    sums each entry's ``message.usage`` fields, mirroring the Node adapter's
-    ``readWorkerUsage``: absent optional fields inside an existing usage
-    object count as 0 for that entry, and ``total_tokens`` is input +
-    output + cache read + cache write with reasoning reported separately.
-    ``provider_calls`` is omitted because Pi does not expose it. Returns
-    None when no matching transcript exists; raises simply on malformed
-    JSON (no estimation, no silent fallback).
+    sums recorded usage from assistant and toolResult ``message.usage``
+    fields, top-level ``compaction``/``branch_summary`` usage, and standalone
+    ``usage`` entries, matching the installed Pi session statistics. Absent
+    optional fields inside an existing usage object count as 0 for that entry,
+    and ``total_tokens`` is input + output + cache read + cache write with
+    reasoning reported separately. Raw tool content is not tokenized, and
+    non-dict usage values are ignored. ``provider_calls`` is omitted because
+    Pi does not expose an authoritative provider-call count. Returns None
+    when no matching transcript exists; raises simply on malformed JSON (no
+    estimation, no silent fallback).
     """
     matches = _session_source_matches(session_id)
     if not matches:
@@ -525,8 +528,18 @@ def worker_session_usage(session_id: str) -> dict[str, float | int | None] | Non
                 if not line.strip():
                     continue
                 entry = json.loads(line)
-                message = entry.get("message") if isinstance(entry, dict) else None
-                usage = message.get("usage") if isinstance(message, dict) else None
+                if not isinstance(entry, dict):
+                    continue
+                entry_type = entry.get("type")
+                message = entry.get("message")
+                if entry_type == "message" and isinstance(message, dict):
+                    if message.get("role") not in ("assistant", "toolResult"):
+                        continue
+                    usage = message.get("usage")
+                elif entry_type in ("compaction", "branch_summary", "usage"):
+                    usage = entry.get("usage")
+                else:
+                    continue
                 if not isinstance(usage, dict):
                     continue
                 totals["input"] += usage.get("input") or 0

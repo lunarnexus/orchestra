@@ -3,8 +3,9 @@
 Drives one real builder submission through the real Submit/queue/dispatcher
 path with a stub Pi script that speaks the Pi RPC protocol over stdin/stdout,
 honors ``--session-id``, and writes a native session transcript JSONL under
-``PI_CODING_AGENT_SESSION_DIR`` whose entries carry ``message.usage`` so
-usage is observable through the real plugin ``session_usage`` export.
+``PI_CODING_AGENT_SESSION_DIR`` with real message roles and native usage
+entries so totals are observable through the real plugin ``session_usage``
+export. ``provider_calls`` remains unavailable through the real metrics path.
 
 The builder role has ``auto_verify`` enabled, so Submit queues the automatic
 verifier follow-up itself; the stub answers the verifier with a non-success
@@ -37,25 +38,27 @@ from tests.test_config import CATALOG_YAML, CONFIG_YAML, PROMPTS_YAML
 PARENT_NATIVE = "sess-connected-parent"
 PARENT = f"pi:{PARENT_NATIVE}"
 
-# One usage entry per worker session; total_tokens = input + output +
-# cacheRead + cacheWrite (reasoning excluded, per the Pi usage convention).
-EXPECTED_INPUT = 120
-EXPECTED_OUTPUT = 80
-EXPECTED_CACHE_READ = 10
-EXPECTED_CACHE_WRITE = 5
-EXPECTED_REASONING = 20
-EXPECTED_TOTAL = 215  # 120 + 80 + 10 cacheRead + 5 cacheWrite
-EXPECTED_COST = 0.01
+# Each worker transcript combines recorded usage from an assistant message,
+# a tool that explicitly reported model usage, compaction, a branch summary,
+# and standalone cache-warming usage. Raw tool output is not tokenized.
+EXPECTED_INPUT = 260
+EXPECTED_OUTPUT = 134
+EXPECTED_CACHE_READ = 14
+EXPECTED_CACHE_WRITE = 13
+EXPECTED_REASONING = 42
+EXPECTED_TOTAL = 421  # input + output + cacheRead + cacheWrite
+EXPECTED_COST = 0.15
 
 # Parent orchestrator transcript lives under the native id (no ``pi:`` prefix),
-# matching Pi's ``*_<id>.jsonl`` naming on disk.
-PARENT_INPUT = 40
-PARENT_OUTPUT = 30
-PARENT_CACHE_READ = 2
-PARENT_CACHE_WRITE = 3
-PARENT_REASONING = 5
-PARENT_TOTAL = 75  # 40 + 30 + 2 + 3 cacheRead + cacheWrite
-PARENT_COST = 0.02
+# matching Pi's ``*_<id>.jsonl`` naming on disk. Its top-level compaction usage
+# is included just like Pi's native session totals.
+PARENT_INPUT = 70
+PARENT_OUTPUT = 41
+PARENT_CACHE_READ = 5
+PARENT_CACHE_WRITE = 8
+PARENT_REASONING = 13
+PARENT_TOTAL = 124  # 70 + 41 + 5 + 8 cacheRead + cacheWrite
+PARENT_COST = 0.05
 
 # Exact detail-only key sets of the approved report shape: no duplicated
 # map-key fields, no task usage, no summaries, counts, or aggregates.
@@ -91,8 +94,8 @@ USAGE_KEYS = {
 
 # Stub Pi RPC script mirroring tests/test_pi_harness.py: answers ``prompt``,
 # emits one assistant turn ending in a stop message_end, settles, answers
-# ``get_last_assistant_text``, and writes a native session transcript whose
-# second entry carries a ``message.usage`` object for metrics observation.
+# ``get_last_assistant_text``, and writes a native session transcript with
+# real message roles and the native entry categories used for usage totals.
 STUB_PI = r"""
 import json, os, sys
 
@@ -103,9 +106,20 @@ if session_dir:
     path = os.path.join(session_dir, "2025-01-01T00-00-00-000Z_" + sid + ".jsonl")
     with open(path, "w") as f:
         f.write(json.dumps({"session_id": sid}) + "\n")
-        f.write(json.dumps({"message": {"role": "assistant", "usage": {
+        f.write(json.dumps({"type": "message", "message": {"role": "assistant", "usage": {
             "input": 120, "output": 80, "cacheRead": 10, "cacheWrite": 5,
             "reasoning": 20, "cost": {"total": 0.01}}}}) + "\n")
+        f.write(json.dumps({"type": "message", "message": {"role": "toolResult", "usage": {
+            "input": 20, "output": 7, "cacheRead": 4, "cacheWrite": 8,
+            "reasoning": 9, "cost": {"total": 0.02}}}}) + "\n")
+        f.write(json.dumps({"type": "message", "message": {"role": "toolResult",
+            "content": [{"type": "text", "text": "raw output is not token usage"}]}}) + "\n")
+        f.write(json.dumps({"type": "compaction", "usage": {
+            "input": 30, "output": 11, "reasoning": 13, "cost": {"total": 0.03}}}) + "\n")
+        f.write(json.dumps({"type": "branch_summary", "usage": {
+            "input": 40, "output": 17, "cost": {"total": 0.04}}}) + "\n")
+        f.write(json.dumps({"type": "usage", "kind": "cache_warm", "usage": {
+            "input": 50, "output": 19, "cost": {"total": 0.05}}}) + "\n")
 text = os.environ.get("STUB_TEXT", "stub ok")
 
 
@@ -147,11 +161,34 @@ def dispatch_connected(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Simpl
     (session_dir / f"2025-01-01T00-00-00-000Z_{PARENT_NATIVE}.jsonl").write_text(
         json.dumps({"session_id": PARENT_NATIVE})
         + "\n"
-        + json.dumps({"message": {"role": "assistant", "usage": {
-            "input": PARENT_INPUT, "output": PARENT_OUTPUT,
-            "cacheRead": PARENT_CACHE_READ, "cacheWrite": PARENT_CACHE_WRITE,
-            "reasoning": PARENT_REASONING, "cost": {"total": PARENT_COST},
-        }}})
+        + json.dumps(
+            {
+                "type": "message",
+                "message": {
+                    "role": "assistant",
+                    "usage": {
+                        "input": 40,
+                        "output": 30,
+                        "cacheRead": PARENT_CACHE_READ,
+                        "cacheWrite": PARENT_CACHE_WRITE,
+                        "reasoning": 5,
+                        "cost": {"total": 0.02},
+                    },
+                },
+            }
+        )
+        + "\n"
+        + json.dumps(
+            {
+                "type": "compaction",
+                "usage": {
+                    "input": PARENT_INPUT - 40,
+                    "output": PARENT_OUTPUT - 30,
+                    "reasoning": PARENT_REASONING - 5,
+                    "cost": {"total": PARENT_COST - 0.02},
+                },
+            }
+        )
         + "\n",
         encoding="utf-8",
     )
@@ -252,7 +289,7 @@ def test_parent_query_returns_tree_usage_and_disagreement(
     assert root["usage"]["cache_write_tokens"] == PARENT_CACHE_WRITE
     assert root["usage"]["reasoning_tokens"] == PARENT_REASONING
     assert root["usage"]["total_tokens"] == PARENT_TOTAL
-    assert root["usage"]["cost_usd"] == PARENT_COST
+    assert root["usage"]["cost_usd"] == pytest.approx(PARENT_COST)
     assert root["usage"]["provider_calls"] is None
     for session_id in (builder_session, verifier_session):
         node = report["sessions"][session_id]
@@ -264,8 +301,8 @@ def test_parent_query_returns_tree_usage_and_disagreement(
         assert node["usage"]["cache_write_tokens"] == EXPECTED_CACHE_WRITE
         assert node["usage"]["reasoning_tokens"] == EXPECTED_REASONING
         assert node["usage"]["total_tokens"] == EXPECTED_TOTAL
-        assert node["usage"]["cost_usd"] == EXPECTED_COST
-        # Pi does not expose provider call counts: unavailable, never zero.
+        assert node["usage"]["cost_usd"] == pytest.approx(EXPECTED_COST)
+        # Pi transcripts do not provide an authoritative provider-call count.
         assert node["usage"]["provider_calls"] is None
 
     # Tasks live only in runs, grouped once in sequence order. Each task's
