@@ -1,0 +1,12 @@
+{
+  "name": "orchestra",
+  "description": "Orchestra, loaded in place from this checkout.",
+  "owner": { "name": "Orchestra" },
+  "plugins": [
+    {
+      "name": "orchestra",
+      "source": "./host",
+      "description": "Dispatch work to Orchestra subagents and receive one consolidated report."
+    }
+  ]
+}

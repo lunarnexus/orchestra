@@ -1,6 +1,6 @@
 # Orchestra
 
-Orchestra is an orchestration layer focused on the benchmark prooven benefits of subagents.  Orchestra is meant to be agent agnostic, but early development is mainly on Pi and Hermes.
+Orchestra is an orchestration layer focused on the benchmark prooven benefits of subagents.  Orchestra is meant to be agent agnostic.  Early development is done on pi.
 
 It grew out of trying to improve quality, cost, speed, and main-session context
 use through parallel execution, concise handoffs, context engineering, and
@@ -35,12 +35,12 @@ All design and features are actually tested and benchmarked to prevent gimicky o
 
 ## Feature matrix
 
-| Features | Pi | Hermes |
-|---|---|---|
-| Installation | `./orchestra init pi` | `./orchestra init hermes` |
-| Orchestrator | ✓ | Experimental |
-| Subagent | ✓ | Experimental |
-| Live view | ✓ | ✗ |
+| Features | Pi | Hermes | Claude Code |
+|---|---|---|---|
+| Installation | `./orchestra init pi` | `./orchestra init hermes` | `./orchestra init claude` |
+| Orchestrator | ✓ | Experimental | Experimental |
+| Subagent | ✓ | Experimental | ✗ |
+| Live view | ✓ | ✗ | ✗ |
 
 Hermes automatic replies are visible on Desktop and `--tui`; classic chat does not display them ([#171844](https://github.com/NousResearch/hermes-agent/issues/171844)).
 

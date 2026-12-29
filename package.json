@@ -2,7 +2,7 @@
   "name": "orchestra-development",
   "private": true,
   "scripts": {
-    "test": "python3 -m pytest && node --test --test-concurrency=1 tests/pi-*.test.mjs",
+    "test": "python3 -m pytest && node --test --test-concurrency=1 tests/*.test.mjs",
     "typecheck": "tsc -p plugins/pi/orchestra/tsconfig.json"
   },
   "devDependencies": {

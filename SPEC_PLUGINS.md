@@ -2,7 +2,7 @@
 
 ## Purpose and scope
 
-Define the features and user-visible outcomes a harness integration must provide. Different harnesses may use different APIs, commands, tools, and UI surfaces to accomplish the same functionality.
+Define the features and user-visible outcomes a harness integration must provide, organized into four modules: Installation, Orchestrator, Subagent, and Live view. Different harnesses may use different APIs, commands, tools, and UI surfaces to accomplish the same functionality.
 
 `SPEC.md` defines core functionality and guarantees. This document defines the plugin side of those contracts, native presentation, and acceptance criteria. It does not transfer core functionality into plugins.
 

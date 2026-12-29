@@ -1,0 +1,4 @@
+{
+  "name": "orchestra",
+  "description": "Dispatch work to Orchestra subagents and receive one consolidated report."
+}
