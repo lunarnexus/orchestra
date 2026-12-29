@@ -66,6 +66,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         "initial-mode": _cmd_initial_mode,
         "tool-info": _cmd_tool_info,
         "__session": _cmd_session,
+        "mcp": _cmd_mcp,
     }[args.command]
     try:
         handler(args)
@@ -103,6 +104,21 @@ def _build_parser() -> argparse.ArgumentParser:
     subparsers.add_parser("doctor", help="check Orchestra setup and report findings")
     subparsers.add_parser("initial-mode", help="print the configured initial session mode")
     subparsers.add_parser("tool-info", help="emit core tool metadata JSON for host registration")
+    mcp = subparsers.add_parser("mcp", help="serve one session's tools over MCP stdio")
+    mcp.add_argument(
+        "--parent-session-env",
+        required=True,
+        help="environment variable in which the harness supplies the native session id",
+    )
+    mcp.add_argument(
+        "--control-dir", help="directory for the socket the harness's hooks connect to"
+    )
+    mcp.add_argument(
+        "--context-command",
+        nargs="+",
+        default=[],
+        help="program that prints parent context, given the harness's transcript reference",
+    )
     # Internal transport entry: the core session connection loop for one attached
     # native session. Hidden from help; it is not a user-facing command. The
     # owning session identity is bound from native adapter arguments and is
@@ -406,6 +422,13 @@ def _cmd_session(args: argparse.Namespace) -> None:
         runtime.serve(FrameSource(sys.stdin))
     finally:
         queue.close()
+
+
+def _cmd_mcp(args: argparse.Namespace) -> None:
+    """Serve the reusable MCP server for one attached native session."""
+    from orchestra.mcp_server import run
+
+    run(_load(args), args.parent_session_env, args.control_dir, args.context_command)
 
 
 def _cmd_session_return(args: argparse.Namespace) -> None:
