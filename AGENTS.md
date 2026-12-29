@@ -1,5 +1,8 @@
 # Agent Rules
 
+When asked to create a feature worktree or branch, read and follow
+`~/workspace/ai-skills/new-worktree/SKILL.md`.
+
 ## 1. Keep it minimal and simple
 
 Do not overcomplicate. Use the simplest solution that satisfies the spec. If you encounter an edge case you think needs handling beyond the spec, ask before implementing it.
